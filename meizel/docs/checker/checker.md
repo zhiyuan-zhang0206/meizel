@@ -11,6 +11,10 @@ decision and its rationale live in
 The checker never executes inspected source. Tracked files come from `git ls-files -z`
 (untracked source/manifest files trigger a `stderr` warning suggesting `git add -N`);
 scan results are cached by content digest in `<git-common-dir>/meizel-scan-cache-v1.sqlite3`.
+The cache uses a 256 MiB disk budget by default. Set `MEIZEL_SCAN_CACHE_MAX_MB` to a
+positive integer in MiB to override it. When the cache grows past its budget, it evicts
+least recently used scan entries before cached test passes and returns free pages to disk
+with incremental reclamation. Legacy cache files are rebuilt on the next cache write.
 Comment scans use the same cache across linked worktrees and commands. Each entry holds the
 parsed blocks, links, and parse diagnostics for the exact source bytes, path, language,
 parser runtime, and comment options. Link targets and baselines are checked against the

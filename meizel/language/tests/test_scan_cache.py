@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 import hashlib
+import os
+import sqlite3
 import subprocess
+import sys
 import tracemalloc
 from collections.abc import Callable, Collection, Generator, Mapping
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
@@ -475,3 +478,172 @@ def test_comment_cache_hashes_large_sources_with_bounded_memory(tmp_path: Path) 
     assert len(scans) == len(files)
     assert all(len(scan.blocks) == 1 for scan in scans.values())
     assert peak < 16 * 1024 * 1024
+
+
+@pytest.fixture
+def scan_cache(tmp_path: Path) -> tuple[GitRepo, Path]:
+    root = _init_git_repo(tmp_path, {})
+    return GitRepo(root), root / ".git" / "meizel-scan-cache-v1.sqlite3"
+
+
+def _scan_entries(prefix: str, count: int) -> dict[str, str]:
+    return {f"{prefix}:{idx}": "汉" * 2000 for idx in range(count)}
+
+
+def _cache_disk_bytes(db_path: Path) -> int:
+    wal = db_path.with_name(f"{db_path.name}-wal")
+    return db_path.stat().st_size + (wal.stat().st_size if wal.exists() else 0)
+
+
+def test_cache_trims_disk_and_keeps_recently_used_rows(scan_cache: tuple[GitRepo, Path]) -> None:
+    repo, db_path = scan_cache
+    max_bytes = 128 * 1024
+    old = _scan_entries("old", 14)
+    repo.cache_put_many(old, max_bytes=max_bytes)
+    with closing(sqlite3.connect(db_path)) as conn, conn:
+        conn.execute("UPDATE scan_cache SET used_at = unixepoch() - 7200")
+    assert repo.cache_get_many(["old:0"]) == {"old:0": old["old:0"]}
+    with closing(sqlite3.connect(db_path)) as conn:
+        assert (
+            conn.execute(
+                "SELECT unixepoch() - used_at FROM scan_cache WHERE k = 'old:0'"
+            ).fetchone()[0]
+            < 60
+        )
+
+    recent = _scan_entries("recent", 8)
+    repo.cache_put_many(recent, max_bytes=max_bytes)
+    hits = repo.cache_get_many([*old, *recent])
+    assert hits["old:0"] == old["old:0"]
+    assert recent.items() <= hits.items()
+    assert len(hits) < len(old) + len(recent)
+    assert _cache_disk_bytes(db_path) <= max_bytes
+
+
+def test_trim_preserves_pass_results_before_scan_rows(scan_cache: tuple[GitRepo, Path]) -> None:
+    repo, db_path = scan_cache
+    max_bytes = 128 * 1024
+    passes = _scan_entries("pass", 6)
+    repo.cache_put_many(passes, max_bytes=max_bytes)
+    with closing(sqlite3.connect(db_path)) as conn, conn:
+        conn.execute("UPDATE scan_cache SET used_at = unixepoch() - 7200")
+    rows = _scan_entries("scan", 20)
+    repo.cache_put_many(rows, max_bytes=max_bytes)
+    assert repo.cache_get_many(passes) == passes
+    assert len(repo.cache_get_many(rows)) < len(rows)
+    assert _cache_disk_bytes(db_path) <= max_bytes
+
+
+def test_cache_migrates_legacy_database_and_salvages_pass_results(
+    scan_cache: tuple[GitRepo, Path],
+) -> None:
+    repo, db_path = scan_cache
+    with closing(sqlite3.connect(db_path)) as conn, conn:
+        conn.execute("CREATE TABLE scan_cache (k TEXT PRIMARY KEY, v TEXT NOT NULL) WITHOUT ROWID")
+        conn.executemany(
+            "INSERT INTO scan_cache VALUES (?, ?)",
+            {"pass:old": "ok", **_scan_entries("old", 50)}.items(),
+        )
+    assert repo.cache_get_many(["pass:old"]) == {"pass:old": "ok"}
+    max_bytes = 128 * 1024
+    assert _cache_disk_bytes(db_path) > 2 * max_bytes
+
+    repo.cache_put_many({"scan:new": "answer"}, max_bytes=max_bytes)
+    assert repo.cache_get_many(["pass:old", "old:0", "scan:new"]) == {
+        "pass:old": "ok",
+        "scan:new": "answer",
+    }
+    with closing(sqlite3.connect(db_path)) as conn:
+        assert conn.execute("PRAGMA auto_vacuum").fetchone() == (2,)
+        assert {row[1] for row in conn.execute("PRAGMA table_info(scan_cache)")} == {
+            "k",
+            "v",
+            "used_at",
+            "sz",
+        }
+    assert _cache_disk_bytes(db_path) <= max_bytes
+
+
+def test_cache_recovers_on_write_after_corrupt_header(scan_cache: tuple[GitRepo, Path]) -> None:
+    repo, db_path = scan_cache
+    db_path.write_bytes(b"corrupt sqlite header bytes")
+    assert repo.cache_get_many(["scan:new"]) == {}
+    repo.cache_put_many({"scan:new": "answer"})
+    assert repo.cache_get_many(["scan:new"]) == {"scan:new": "answer"}
+
+
+@pytest.mark.parametrize(
+    ("value", "keeps_large_row"), [("1", False), ("invalid", True), ("0", True), ("-1", True)]
+)
+def test_cache_size_environment(
+    scan_cache: tuple[GitRepo, Path], value: str, keeps_large_row: bool
+) -> None:
+    repo, db_path = scan_cache
+    # The child starts with the configured environment at the cache boundary.
+    subprocess.run(  # noqa: S603
+        [sys.executable, str(Path(__file__).resolve())],
+        cwd=repo.root,
+        env={**os.environ, "MEIZEL_SCAN_CACHE_MAX_MB": value},
+        check=True,
+    )
+    assert ("scan:large" in repo.cache_get_many(["scan:large"])) is keeps_large_row
+    assert (_cache_disk_bytes(db_path) > 1024 * 1024) is keeps_large_row
+
+
+def test_cache_delete_reclaims_pruned_pages(scan_cache: tuple[GitRepo, Path]) -> None:
+    repo, db_path = scan_cache
+    rows = _scan_entries("pass", 300)
+    repo.cache_put_many(rows, max_bytes=8 * 1024 * 1024)
+    before = _cache_disk_bytes(db_path)
+    repo.cache_delete_many([key for key in rows if key != "pass:0"])
+    assert repo.cache_items("pass:") == {"pass:0": rows["pass:0"]}
+    assert _cache_disk_bytes(db_path) < before - 1024 * 1024
+
+
+def test_cache_defers_migration_while_legacy_wal_is_open(scan_cache: tuple[GitRepo, Path]) -> None:
+    repo, db_path = scan_cache
+    with closing(sqlite3.connect(db_path)) as legacy:
+        legacy.execute("PRAGMA journal_mode=WAL")
+        legacy.execute("CREATE TABLE scan_cache (k TEXT PRIMARY KEY, v TEXT NOT NULL)")
+        with legacy:
+            legacy.execute("INSERT INTO scan_cache VALUES ('pass:old', 'ok')")
+        repo.cache_put_many({"scan:new": "answer"})
+        assert legacy.execute("SELECT k, v FROM scan_cache").fetchall() == [("pass:old", "ok")]
+        assert repo.cache_get_many(["scan:new"]) == {}
+
+    repo.cache_put_many({"scan:new": "answer"})
+    assert repo.cache_get_many(["pass:old", "scan:new"]) == {
+        "pass:old": "ok",
+        "scan:new": "answer",
+    }
+
+
+def test_cache_rebuilds_oversized_current_schema(scan_cache: tuple[GitRepo, Path]) -> None:
+    repo, db_path = scan_cache
+    repo.cache_put_many({"pass:old": "ok", **_scan_entries("scan", 60)}, max_bytes=1024 * 1024)
+    max_bytes = 128 * 1024
+    assert _cache_disk_bytes(db_path) > 2 * max_bytes
+    repo.cache_put_many({"scan:new": "answer"}, max_bytes=max_bytes)
+    assert repo.cache_get_many(["pass:old", "scan:0", "scan:new"]) == {
+        "pass:old": "ok",
+        "scan:new": "answer",
+    }
+    assert _cache_disk_bytes(db_path) <= max_bytes
+
+
+def test_trim_retains_pass_rows_when_they_fit_the_budget(scan_cache: tuple[GitRepo, Path]) -> None:
+    repo, db_path = scan_cache
+    max_bytes = 128 * 1024
+    passes = _scan_entries("pass", 15)
+    repo.cache_put_many(passes, max_bytes=max_bytes)
+    assert _cache_disk_bytes(db_path) <= max_bytes
+    assert _cache_disk_bytes(db_path) > max_bytes * 3 // 4
+    rows = _scan_entries("scan", 10)
+    repo.cache_put_many(rows, max_bytes=max_bytes)
+    assert repo.cache_get_many(passes) == passes
+    assert repo.cache_get_many(rows) == {}
+    assert _cache_disk_bytes(db_path) <= max_bytes
+
+
+if __name__ == "__main__":
+    GitRepo(Path()).cache_put_many({"scan:large": "x" * (2 * 1024 * 1024)})
