@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import errno
+import fcntl
 import hashlib
 import json
 import os
@@ -336,36 +337,33 @@ class GitRepo:
         try:
             if not db_path.is_file():
                 return {}
-            with closing(sqlite3.connect(db_path, timeout=5.0)) as conn:
-                rows = object_of(conn.execute(_CACHE_GET_SQL, (json.dumps(unique),)).fetchall)
-            return {str(key): str(val) for key, val in object_pairs(rows)}
+            with _cache_lock(db_path, fcntl.LOCK_SH):
+                return _read_cache(db_path, json.dumps(unique))
         except (sqlite3.Error, OSError):
             return {}
 
-    def cache_put_many(self, entries: Mapping[str, str]) -> None:
+    def cache_put_many(self, entries: Mapping[str, str], *, max_bytes: int | None = None) -> None:
         if not entries:
             return
         common = _common_git_dir(self.root)
         if common is None:
             return
-        db_path = common / _CACHE_DB
-        with (
-            suppress(sqlite3.Error, OSError),
-            closing(sqlite3.connect(db_path, timeout=5.0)) as conn,
-        ):
-            conn.execute("PRAGMA journal_mode=WAL")
-            conn.execute("PRAGMA synchronous=NORMAL")
-            conn.execute(_CACHE_DDL)
-            with conn:
-                conn.executemany(_CACHE_PUT_SQL, entries.items())
+        with suppress(sqlite3.Error, OSError):
+            _write_cache(common / _CACHE_DB, entries, max_bytes=max_bytes or _cache_max_bytes())
 
     # The entries whose key starts with `prefix`, read from the same file as `cache_get_many`.
     def cache_items(self, prefix: str) -> dict[str, str]:
         common = _common_git_dir(self.root)
-        if common is None or not (common / _CACHE_DB).is_file():
+        if common is None:
+            return {}
+        db_path = common / _CACHE_DB
+        if not db_path.is_file():
             return {}
         try:
-            with closing(sqlite3.connect(common / _CACHE_DB, timeout=5.0)) as conn:
+            with (
+                _cache_lock(db_path, fcntl.LOCK_SH),
+                closing(sqlite3.connect(db_path, timeout=5.0)) as conn,
+            ):
                 rows = object_of(conn.execute(_CACHE_LIST_SQL, (len(prefix), prefix)).fetchall)
             return {str(key): str(val) for key, val in object_pairs(rows)}
         except (sqlite3.Error, OSError):
@@ -373,14 +371,24 @@ class GitRepo:
 
     def cache_delete_many(self, keys: Collection[str]) -> None:
         common = _common_git_dir(self.root)
-        if not keys or common is None or not (common / _CACHE_DB).is_file():
+        if not keys or common is None:
+            return
+        db_path = common / _CACHE_DB
+        if not db_path.is_file():
             return
         with (
             suppress(sqlite3.Error, OSError),
-            closing(sqlite3.connect(common / _CACHE_DB, timeout=5.0)) as conn,
-            conn,
+            _cache_lock(db_path, fcntl.LOCK_SH),
+            closing(sqlite3.connect(db_path, timeout=5.0)) as conn,
         ):
-            conn.executemany(_CACHE_DELETE_SQL, [(key,) for key in keys])
+            with conn:
+                conn.executemany(_CACHE_DELETE_SQL, [(key,) for key in keys])
+            if (
+                _cache_pragma(conn, "PRAGMA freelist_count")
+                * _cache_pragma(conn, "PRAGMA page_size")
+                >= _MIB
+            ):
+                _reclaim_cache_pages(conn)
 
     def memo_get(self, key: str) -> object | None:
         return self._memo.get(key)
@@ -538,13 +546,222 @@ def load_universe(
 
 
 _CACHE_DB = "meizel-scan-cache-v1.sqlite3"
+# Holds roughly two to three large-repo snapshots alongside shared content-addressed
+# comments:, pyimp:, pytest-facts: and pass: entries, with a per-clone disk budget.
+_CACHE_DEFAULT_MAX_MB = 256
+_CACHE_TOUCH_INTERVAL_S = 3600
+_MIB = 1024 * 1024
 _CACHE_DDL = (
-    "CREATE TABLE IF NOT EXISTS scan_cache (k TEXT PRIMARY KEY, v TEXT NOT NULL) WITHOUT ROWID"
+    "CREATE TABLE scan_cache (k TEXT PRIMARY KEY, v TEXT NOT NULL, "
+    "used_at INTEGER NOT NULL, sz INTEGER NOT NULL)"
 )
-_CACHE_GET_SQL = "SELECT s.k, s.v FROM scan_cache AS s JOIN json_each(?) AS j ON s.k = j.value"
-_CACHE_PUT_SQL = "INSERT OR REPLACE INTO scan_cache (k, v) VALUES (?, ?)"
+_CACHE_LEGACY_GET_SQL = (
+    "SELECT s.k, s.v FROM scan_cache AS s JOIN json_each(?) AS j ON s.k = j.value"
+)
+_CACHE_GET_SQL = (
+    "SELECT s.k, s.v, (unixepoch() - s.used_at) > ? "
+    "FROM scan_cache AS s JOIN json_each(?) AS j ON s.k = j.value"
+)
+_CACHE_TOUCH_SQL = (
+    "UPDATE scan_cache SET used_at = unixepoch() WHERE k IN (SELECT value FROM json_each(?))"
+)
+_CACHE_PUT_SQL = (
+    "INSERT OR REPLACE INTO scan_cache (k, v, used_at, sz) VALUES (?, ?, unixepoch(), ?)"
+)
 _CACHE_LIST_SQL = "SELECT k, v FROM scan_cache WHERE substr(k, 1, ?) = ?"
 _CACHE_DELETE_SQL = "DELETE FROM scan_cache WHERE k = ?"
+_CACHE_EVICT_SQL = (
+    "SELECT rowid, sz FROM scan_cache WHERE (substr(k, 1, 5) = 'pass:') = ? "
+    "ORDER BY used_at, rowid LIMIT 256"
+)
+
+
+def _cache_max_bytes() -> int:
+    with suppress(ValueError):
+        mib = int(os.environ.get("MEIZEL_SCAN_CACHE_MAX_MB", ""))
+        if mib >= 1:
+            return mib * _MIB
+    return _CACHE_DEFAULT_MAX_MB * _MIB
+
+
+def _cache_trim_target_bytes(max_bytes: int) -> int:
+    return max(1, max_bytes * 3 // 4)
+
+
+def _cache_file_bytes(db_path: Path) -> int:
+    total = 0
+    for path in (db_path, db_path.with_name(f"{db_path.name}-wal")):
+        with suppress(FileNotFoundError):
+            total += path.stat().st_size
+    return total
+
+
+@contextmanager
+def _cache_lock(db_path: Path, mode: int) -> Generator[None]:
+    # All SQLite connections hold a shared lock for their lifetime so a rebuild
+    # cannot unlink WAL sidecars or replace the database under an open connection.
+    lock_path = db_path.with_name(f"{db_path.name}.lock")
+    with lock_path.open("ab") as lock:
+        fcntl.flock(lock.fileno(), mode | fcntl.LOCK_NB)
+        yield
+
+
+def _cache_pragma(conn: sqlite3.Connection, sql: str) -> int:
+    return int(conn.execute(sql).fetchone()[0])
+
+
+def _read_cache(db_path: Path, keys: str) -> dict[str, str]:
+    with closing(sqlite3.connect(db_path, timeout=0.5)) as conn:
+        try:
+            rows = conn.execute(_CACHE_GET_SQL, (_CACHE_TOUCH_INTERVAL_S, keys)).fetchall()
+        except sqlite3.OperationalError:
+            legacy = object_of(conn.execute(_CACHE_LEGACY_GET_SQL, (keys,)).fetchall)
+            return {str(key): str(val) for key, val in object_pairs(legacy)}
+        stale = [str(key) for key, _, touch in rows if touch]
+        if stale:
+            with suppress(sqlite3.Error, OSError), conn:
+                conn.execute(_CACHE_TOUCH_SQL, (json.dumps(stale),))
+    return {str(key): str(val) for key, val, _ in rows}
+
+
+def _cache_row(key: str, value: str) -> tuple[str, str, int]:
+    return key, value, len(key.encode("utf-8")) + len(value.encode("utf-8"))
+
+
+def _cache_is_corrupt(error: sqlite3.DatabaseError) -> bool:
+    primary_code = getattr(error, "sqlite_errorcode", 0) & 0xFF
+    return primary_code in (sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB)
+
+
+def _write_cache(db_path: Path, entries: Mapping[str, str], *, max_bytes: int) -> None:
+    with _cache_lock(db_path, fcntl.LOCK_SH):
+        ready = _put_cache_entries(db_path, entries, max_bytes=max_bytes)
+    if ready and _cache_file_bytes(db_path) <= max_bytes:
+        return
+    with _cache_lock(db_path, fcntl.LOCK_EX):
+        # Another checkout can finish the repair or trim while we switch locks.
+        if not ready and not _put_cache_entries(db_path, entries, max_bytes=max_bytes):
+            _rebuild_cache_db(db_path, max_bytes)
+            _put_cache_entries(db_path, entries, max_bytes=max_bytes)
+        if _cache_file_bytes(db_path) > max_bytes:
+            with closing(sqlite3.connect(db_path, timeout=0.5)) as conn:
+                conn.execute("PRAGMA synchronous=NORMAL")
+                _trim_cache_db(conn, db_path, max_bytes=max_bytes)
+            if _cache_file_bytes(db_path) * 2 > max_bytes * 3:
+                _rebuild_cache_db(db_path, max_bytes)
+
+
+def _put_cache_entries(db_path: Path, entries: Mapping[str, str], *, max_bytes: int) -> bool:
+    if not db_path.is_file() or _cache_file_bytes(db_path) > max_bytes * 2:
+        return False
+    try:
+        with closing(sqlite3.connect(db_path, timeout=5.0)) as conn:
+            columns = {row[1] for row in conn.execute("PRAGMA table_info(scan_cache)")}
+            if not {"used_at", "sz"} <= columns or _cache_pragma(conn, "PRAGMA auto_vacuum") != 2:
+                return False
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA synchronous=NORMAL")
+            with conn:
+                conn.executemany(_CACHE_PUT_SQL, (_cache_row(k, v) for k, v in entries.items()))
+    except sqlite3.DatabaseError as error:
+        if _cache_is_corrupt(error):
+            return False
+        raise
+    return True
+
+
+def _salvage_cache_passes(db_path: Path, max_bytes: int) -> Generator[tuple[str, str, int]]:
+    if not db_path.is_file():
+        return
+    # Range on the primary key avoids walking the legacy scan rows of a multi-GiB cache.
+    with suppress(sqlite3.Error), closing(sqlite3.connect(db_path, timeout=0.5)) as source:
+        remaining = _cache_trim_target_bytes(max_bytes)
+        for key, value in source.execute(
+            "SELECT k, v FROM scan_cache WHERE k >= 'pass:' AND k < 'pass;' LIMIT 50000"
+        ):
+            row = _cache_row(str(key), str(value))
+            remaining -= row[2]
+            if remaining < 0:
+                break
+            yield row
+
+
+def _rebuild_cache_db(db_path: Path, max_bytes: int) -> None:
+    # The replacement contains only a bounded set of pass rows, so even a large old
+    # database can be discarded with little spare disk.
+    # The exclusive cache lock gives the temporary path one owner and lets a retry
+    # reuse it after a process exits mid-rebuild.
+    tmp_path = db_path.with_name(f".{db_path.name}.rebuild")
+    try:
+        tmp_path.unlink(missing_ok=True)
+        with closing(sqlite3.connect(tmp_path, timeout=0.5)) as conn:
+            conn.execute("PRAGMA auto_vacuum=INCREMENTAL")
+            conn.execute("PRAGMA journal_mode=DELETE")
+            conn.execute(_CACHE_DDL)
+            conn.execute("CREATE INDEX scan_cache_used_at ON scan_cache (used_at)")
+            with conn:
+                conn.executemany(_CACHE_PUT_SQL, _salvage_cache_passes(db_path, max_bytes))
+            _trim_cache_db(conn, tmp_path, max_bytes=max_bytes)
+        # Pre-upgrade callers have no flock. Leaving WAL mode requires SQLite's
+        # exclusive lock, so an already-open legacy connection defers migration.
+        wal_path = db_path.with_name(f"{db_path.name}-wal")
+        if wal_path.exists():
+            try:
+                with closing(sqlite3.connect(db_path, timeout=0.5)) as source:
+                    if source.execute("PRAGMA journal_mode=DELETE").fetchone() != ("delete",):
+                        raise sqlite3.OperationalError("scan cache is still in use")
+            except sqlite3.DatabaseError as error:
+                if not _cache_is_corrupt(error):
+                    raise
+        for suffix in ("-wal", "-shm", "-journal"):
+            db_path.with_name(f"{db_path.name}{suffix}").unlink(missing_ok=True)
+        tmp_path.replace(db_path)
+    finally:
+        tmp_path.unlink(missing_ok=True)
+
+
+def _reclaim_cache_pages(conn: sqlite3.Connection) -> None:
+    # Stepping the entire PRAGMA statement releases all free pages.
+    conn.execute("PRAGMA incremental_vacuum").fetchall()
+    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
+
+
+def _evict_cache_rows(conn: sqlite3.Connection, excess_bytes: int, *, pass_rows: bool) -> int:
+    while excess_bytes > 0:
+        victims: list[tuple[int]] = []
+        for rowid, size in conn.execute(_CACHE_EVICT_SQL, (pass_rows,)):
+            victims.append((int(rowid),))
+            excess_bytes -= int(size)
+            if excess_bytes <= 0:
+                break
+        if not victims:
+            break
+        conn.executemany("DELETE FROM scan_cache WHERE rowid = ?", victims)
+    return excess_bytes
+
+
+def _trim_cache_db(conn: sqlite3.Connection, db_path: Path, *, max_bytes: int) -> None:
+    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
+    _reclaim_cache_pages(conn)
+    for _ in range(3):
+        if _cache_file_bytes(db_path) <= max_bytes:
+            return
+        pages = _cache_pragma(conn, "PRAGMA page_count") - _cache_pragma(
+            conn, "PRAGMA freelist_count"
+        )
+        active_bytes = pages * _cache_pragma(conn, "PRAGMA page_size")
+        total_size = _cache_pragma(conn, "SELECT COALESCE(SUM(sz), 0) FROM scan_cache")
+        ratio = max(1.0, active_bytes / max(total_size, 1))
+        target_size = int(_cache_trim_target_bytes(max_bytes) / ratio)
+        with conn:
+            excess = _evict_cache_rows(conn, total_size - target_size, pass_rows=False)
+        _reclaim_cache_pages(conn)
+        if excess > 0 and _cache_file_bytes(db_path) > max_bytes:
+            with conn:
+                _evict_cache_rows(conn, excess, pass_rows=True)
+            _reclaim_cache_pages(conn)
+
+
 _COMMON_DIRS: dict[tuple[Path, int], Path] = {}
 
 
