@@ -22,7 +22,7 @@ def _repo(root: Path, files: dict[str, int]) -> Path:
     return root
 
 
-@pytest.mark.parametrize(("lines", "flagged"), [(800, False), (801, True)])
+@pytest.mark.parametrize(("lines", "flagged"), [(1000, False), (1001, True)])
 def test_a_file_over_the_ceiling_is_flagged(tmp_path: Path, lines: int, flagged: bool) -> None:
     repo = _repo(tmp_path, {"base/big.py": lines})
     errors, _ = limits.check([repo / "base"], [repo], repo, _STRUCTURE)
@@ -30,7 +30,7 @@ def test_a_file_over_the_ceiling_is_flagged(tmp_path: Path, lines: int, flagged:
     if flagged:
         [error] = errors
         assert error.startswith(
-            f"base/big.py:{lines}: file is {lines} lines, over the 800-line hard ceiling — "
+            f"base/big.py:{lines}: file is {lines} lines, over the 1000-line hard ceiling — "
         )
         assert "cohesive subpackage" in error
         assert "pure decisions from I/O" in error
@@ -53,19 +53,19 @@ def test_a_directory_over_the_cap_is_flagged(tmp_path: Path, entries: int, flagg
 # The band reaches the shell with the run's changed paths and comes back beside the violations, so a
 # caller can print one and fail on the other: a file the change does not touch is never named here.
 def test_the_band_names_a_changed_file_beside_the_violations(tmp_path: Path) -> None:
-    repo = _repo(tmp_path, {"base/near.py": 795, "base/far.py": 700})
+    repo = _repo(tmp_path, {"base/near.py": 995, "base/far.py": 700})
     violations, warnings = limits.check(
         [repo / "base"], [repo], repo, _STRUCTURE, changed={"base/near.py"}
     )
     assert violations == []
     [warning] = warnings
-    assert "| python-lines | base/near.py | 795 | 800 | 5 | **yes** |" in warning
+    assert "| python-lines | base/near.py | 995 | 1000 | 5 | **yes** |" in warning
 
 
 def test_the_file_scope_skips_hidden_cache_and_migration_directories(tmp_path: Path) -> None:
     repo = _repo(
         tmp_path,
-        {"base/ok.py": 1, "base/.hidden/big.py": 900, "base/migrations/big.py": 900},
+        {"base/ok.py": 1, "base/.hidden/big.py": 1100, "base/migrations/big.py": 1100},
     )
     assert limits.budget_files([repo / "base"], repo, _STRUCTURE) == {repo / "base" / "ok.py"}
 

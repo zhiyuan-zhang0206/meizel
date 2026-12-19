@@ -27,22 +27,24 @@ def _report(texts: dict[Path, str], judged: dict[str, int] | None = None) -> lis
     return violations
 
 
-@pytest.mark.parametrize(("lines", "flagged"), [(800, False), (801, True)])
+@pytest.mark.parametrize(("lines", "flagged"), [(1000, False), (1001, True)])
 def test_a_file_is_flagged_only_over_the_hard_ceiling(lines: int, flagged: bool) -> None:
     report = _report({_PACKAGE / "big.py": _text(lines)})
     assert bool(report) is flagged
 
 
 def test_a_file_is_counted_in_the_lines_it_has_not_the_newline_it_ends_with() -> None:
-    assert _report({_PACKAGE / "a.py": _text(800)}) == []
-    assert _report({_PACKAGE / "a.py": _text(801)}) != []
+    assert _report({_PACKAGE / "a.py": _text(1000)}) == []
+    assert _report({_PACKAGE / "a.py": _text(1001)}) != []
 
 
 # The line names the file, the count and the repair; the reason the ceiling exists, what the author
 # now owns and the document that states it follow, so the number arrives with its argument.
 def test_a_file_violation_names_the_path_the_count_and_the_guidance() -> None:
-    [error] = _report({_PACKAGE / "big.py": _text(801)})
-    assert error.startswith("app/big.py:801: file is 801 lines, over the 800-line hard ceiling — ")
+    [error] = _report({_PACKAGE / "big.py": _text(1001)})
+    assert error.startswith(
+        "app/big.py:1001: file is 1001 lines, over the 1000-line hard ceiling — "
+    )
     assert "cohesive subpackage" in error
     assert "one reader, one diff and one test run have to hold" in error
     assert "owns finding that boundary" in error
@@ -71,9 +73,9 @@ def test_a_directory_violation_names_the_path_the_count_and_the_guidance() -> No
 
 def test_the_report_orders_files_by_path_parts_then_directories_by_name() -> None:
     texts = {
-        _PACKAGE / "c.py": _text(801),
-        _PACKAGE / "a.py": _text(801),
-        _PACKAGE / "a" / "b.py": _text(801),
+        _PACKAGE / "c.py": _text(1001),
+        _PACKAGE / "a.py": _text(1001),
+        _PACKAGE / "a" / "b.py": _text(1001),
     }
     report = _report(texts, {"app/z": 21, "app/a": 21})
     assert [line.split(":")[0] for line in report] == [
@@ -90,19 +92,19 @@ def test_a_report_with_nothing_over_a_ceiling_is_empty() -> None:
 
 
 # The band below the ceiling, and the condition that keeps it quiet: a file is named only when this
-# run's change touches it. A repository where hundreds of files already sit at 795 would otherwise
+# run's change touches it. A repository where hundreds of files already sit at 995 would otherwise
 # warn on every run about code nobody is editing, and over the ceiling the violation already speaks.
 @pytest.mark.parametrize(
     ("lines", "touched", "warns"),
     [
-        (719, True, False),
-        (720, True, True),
-        (790, True, True),
-        (791, True, True),
-        (799, True, True),
-        (800, True, True),
-        (799, False, False),
-        (801, True, True),
+        (899, True, False),
+        (900, True, True),
+        (990, True, True),
+        (991, True, True),
+        (999, True, True),
+        (1000, True, True),
+        (999, False, False),
+        (1001, True, True),
     ],
 )
 def test_the_band_names_a_file_only_when_the_change_touches_it(
@@ -117,9 +119,9 @@ def test_the_band_names_a_file_only_when_the_change_touches_it(
 
 def test_the_shared_table_names_the_path_count_limit_and_remaining() -> None:
     [report] = budget_plans.ceiling_report(
-        {_PACKAGE / "near.py": _text(795)}, _ROOT, {}, {"app/near.py"}
+        {_PACKAGE / "near.py": _text(995)}, _ROOT, {}, {"app/near.py"}
     )[1]
-    assert "| python-lines | app/near.py | 795 | 800 | 5 | **yes** |" in report
+    assert "| python-lines | app/near.py | 995 | 1000 | 5 | **yes** |" in report
 
 
 @pytest.mark.parametrize(
