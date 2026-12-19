@@ -157,7 +157,7 @@ keep production governance separate from the root distribution environment.
   detection, scan-root resolution and the `--only` changed-files mode, over the
   `SourceTree` its caller built. Changed-files runs widen to a full scan when
   the lockfile that pins the checker changes, because that changes the verdict of untouched files.
-- `budgets/` — the 800-line file ceiling and the 20-entry directory cap: every
+- `budgets/` — the 1000-line file ceiling and the 20-entry directory cap: every
   judgment is in `budget_plans.py` (both ceilings, which directory entries are
   candidates, what counts as a Python file, which of a target and a structure
   directory is judged, which directories a target selects with their entry counts,

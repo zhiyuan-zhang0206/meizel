@@ -23,7 +23,7 @@ __all__ = [
     "tracked_children",
 ]
 
-HARD_CEILING = 800
+HARD_CEILING = 1000
 DIRECTORY_CEILING = 20
 _PYTHON_SUFFIX = ".py"
 _MANIFEST = "meizel.toml"

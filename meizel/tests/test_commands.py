@@ -493,17 +493,17 @@ def test_check_reports_changed_headroom_without_a_new_failure(
 ) -> None:
     root = make_repo(
         {
-            "app/edited.py": "VALUE = 1\n" * 720,
-            "app/untouched.py": "VALUE = 1\n" * 799,
+            "app/edited.py": "VALUE = 1\n" * 920,
+            "app/untouched.py": "VALUE = 1\n" * 999,
             "meizel.toml": '[roles]\napplication = ["app"]\n',
         }
     )
     assert run(root, "check", "--limit", "0", "--changed", "app/edited.py") == 0
     captured = capsys.readouterr()
-    assert "| python-lines | app/edited.py | 720 | 800 | 80 | **yes** |" in captured.err
+    assert "| python-lines | app/edited.py | 920 | 1000 | 80 | **yes** |" in captured.err
     assert "app/untouched.py" not in captured.err
     table = (root / ".cache/meizel/budgets.md").read_text()
-    assert "| python-lines | app/untouched.py | 799 | 800 | 1 | no |" in table
+    assert "| python-lines | app/untouched.py | 999 | 1000 | 1 | no |" in table
     assert run(root, "check", "--changed", "app/untouched.py") == 0
     assert "app/edited.py" not in capsys.readouterr().err
 

@@ -13,11 +13,11 @@ from meizel.budgets.snapshot import decode_snapshot
 @pytest.mark.parametrize(
     ("current", "changed", "expected"),
     [
-        (719, True, False),
-        (720, True, True),
-        (800, True, True),
-        (801, True, True),
-        (799, False, False),
+        (899, True, False),
+        (900, True, True),
+        (1000, True, True),
+        (1001, True, True),
+        (999, False, False),
     ],
 )
 def test_attention_is_changed_and_at_most_ten_percent_remaining(
@@ -25,14 +25,14 @@ def test_attention_is_changed_and_at_most_ten_percent_remaining(
     changed: bool,
     expected: bool,
 ) -> None:
-    assert BudgetRow("lines", "x.py", current, 800, changed).attention is expected
+    assert BudgetRow("lines", "x.py", current, 1000, changed).attention is expected
 
 
 def test_six_historical_locations_share_one_table_without_a_row_limit() -> None:
     rows = [
         BudgetRow("memory-markdown-files", "agents/rulings", 21, 20, True),
         BudgetRow("directory-entries", "meizel/docs/checker", 20, 20, True),
-        BudgetRow("python-lines", "meizel/language/scan.py", 800, 800, True),
+        BudgetRow("python-lines", "meizel/language/scan.py", 1000, 1000, True),
         BudgetRow("directory-entries", "scripts/lint/tests", 20, 20, True),
         BudgetRow("note-characters", "scripts/lint/docs/lint.meiva.okf.md", 8187, 8000, True),
         BudgetRow("note-characters", "harness-attach.meiva.okf.md", 7999, 8000, False),
