@@ -93,9 +93,9 @@ Downstream projects managed by `uv` can pin the prebuilt GitHub Release wheels d
 ```toml
 [dependency-groups]
 dev = [
-    "meizel @ https://github.com/zhiyuan-zhang0206/meizel/releases/download/v0.15.0/meizel-0.15.0-py3-none-macosx_11_0_arm64.whl ; sys_platform == 'darwin' and platform_machine == 'arm64'",
-    "meizel @ https://github.com/zhiyuan-zhang0206/meizel/releases/download/v0.15.0/meizel-0.15.0-py3-none-manylinux_2_28_x86_64.whl ; sys_platform == 'linux' and platform_machine == 'x86_64'",
-    "meizel @ https://github.com/zhiyuan-zhang0206/meizel/releases/download/v0.15.0/meizel-0.15.0-py3-none-manylinux_2_28_aarch64.whl ; sys_platform == 'linux' and platform_machine == 'aarch64'",
+    "meizel @ https://github.com/zhiyuan-zhang0206/meizel/releases/download/v0.16.0/meizel-0.16.0-py3-none-macosx_11_0_arm64.whl ; sys_platform == 'darwin' and platform_machine == 'arm64'",
+    "meizel @ https://github.com/zhiyuan-zhang0206/meizel/releases/download/v0.16.0/meizel-0.16.0-py3-none-manylinux_2_28_x86_64.whl ; sys_platform == 'linux' and platform_machine == 'x86_64'",
+    "meizel @ https://github.com/zhiyuan-zhang0206/meizel/releases/download/v0.16.0/meizel-0.16.0-py3-none-manylinux_2_28_aarch64.whl ; sys_platform == 'linux' and platform_machine == 'aarch64'",
 ]
 ```
 
@@ -103,7 +103,7 @@ To build from source instead (requires `rustc`/`cargo` >= 1.95), keep using the 
 
 ```toml
 [dependency-groups]
-dev = ["meizel @ git+https://github.com/zhiyuan-zhang0206/meizel@v0.15.0"]
+dev = ["meizel @ git+https://github.com/zhiyuan-zhang0206/meizel@v0.16.0"]
 ```
 
 ## De-Dual-Engine Deletion Checklist

@@ -116,7 +116,7 @@ pub struct Analysis {
 }
 
 pub fn analyze(universe: &Universe, only: Option<&FxHashSet<String>>) -> Result<Analysis, String> {
-    analyze_with_cache(universe, only, None, None).map(|(analysis, _, _)| analysis)
+    analyze_with_cache(universe, only, None, None).map(|(analysis, _)| analysis)
 }
 
 type PyShards = Vec<Option<BTreeMap<String, CachedPyScan>>>;
@@ -496,7 +496,7 @@ fn scan_typescript_sharded(
 }
 
 type BudgetEmitOut = (Vec<String>, Vec<String>, Option<String>);
-type ScanPhaseOut = (BTreeMap<String, FileScan>, Vec<Diagnostic>, bool);
+type ScanPhaseOut = (BTreeMap<String, FileScan>, Vec<Diagnostic>);
 
 #[allow(clippy::too_many_lines)]
 fn analyze_with_cache(
@@ -504,7 +504,7 @@ fn analyze_with_cache(
     only: Option<&FxHashSet<String>>,
     cache: Option<&ScanCacheContext>,
     budget_inputs: Option<&[String]>,
-) -> Result<(Analysis, bool, Option<BudgetEmitOut>), String> {
+) -> Result<(Analysis, Option<BudgetEmitOut>), String> {
     let (policy, policy_diags) = load_policy(universe);
     let enabled = policy.enabled_languages()?;
     let (manifests, mut diagnostics) = load_manifests(universe, &policy.state_kinds);
@@ -613,7 +613,6 @@ fn analyze_with_cache(
     let scan_phase = || -> Result<ScanPhaseOut, String> {
         let mut scans = BTreeMap::new();
         let mut diagnostics = Vec::new();
-        let mut scans_updated = false;
         if cache_enabled {
             let prev_exists = prev_loaded.is_some();
             let (prev_index, mut prev_py_shards, mut prev_ts_shards): (
@@ -737,7 +736,6 @@ fn analyze_with_cache(
             if let Some(cache_ctx) = cache
                 && (!dirty_shards.is_empty() || !prev_exists)
             {
-                scans_updated = true;
                 let to_write: Vec<(usize, ScansShard)> = dirty_shards
                     .iter()
                     .map(|&idx| {
@@ -911,7 +909,7 @@ fn analyze_with_cache(
                 scans.insert(p, s);
             }
         }
-        Ok((scans, diagnostics, scans_updated))
+        Ok((scans, diagnostics))
     };
     let (scan_phase_res, budget_out) = match budget_inputs {
         Some(inputs) => {
@@ -928,7 +926,7 @@ fn analyze_with_cache(
         }
         None => (scan_phase(), None),
     };
-    let (scans, extra_diags, scans_updated) = scan_phase_res?;
+    let (scans, extra_diags) = scan_phase_res?;
     diagnostics.extend(extra_diags);
 
     let judged_paths: Vec<String> = scans
@@ -1038,7 +1036,6 @@ fn analyze_with_cache(
             verdict,
             inert,
         },
-        scans_updated,
         budget_out,
     ))
 }
@@ -1094,12 +1091,12 @@ pub fn run_check_with_cache(
     want_parity: bool,
     want_facts_full: bool,
     cache: &ScanCacheContext,
-) -> Result<(CheckOutcome, bool), String> {
+) -> Result<CheckOutcome, String> {
     let (analysis_res, untracked_raw) = rayon::join(
         || analyze_with_cache(universe, only, Some(cache), Some(budget_inputs)),
         || universe.untracked_files(SOURCE_EXTENSIONS),
     );
-    let (analysis, scans_updated, budget_out) = analysis_res?;
+    let (analysis, budget_out) = analysis_res?;
     let Analysis {
         manifests,
         scans,
@@ -1291,15 +1288,12 @@ pub fn run_check_with_cache(
         None
     };
 
-    Ok((
-        CheckOutcome {
-            exit_code,
-            stdout,
-            stderr,
-            budget_markdown,
-            parity,
-            facts_full,
-        },
-        scans_updated,
-    ))
+    Ok(CheckOutcome {
+        exit_code,
+        stdout,
+        stderr,
+        budget_markdown,
+        parity,
+        facts_full,
+    })
 }

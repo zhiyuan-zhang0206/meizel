@@ -348,7 +348,7 @@ impl LineTable {
 }
 
 pub fn extract_ts_enums(path: &str, text: &str) -> Vec<String> {
-    if !text.contains("enum ") {
+    if !text.contains("enum") {
         return Vec::new();
     }
     let alloc = Allocator::default();

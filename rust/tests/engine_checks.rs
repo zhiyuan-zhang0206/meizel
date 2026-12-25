@@ -978,3 +978,88 @@ fn facts_include_untracked_respects_gitignore_non_git_and_bypasses_cache() {
     }
     let _ = fs::remove_dir_all(&outside);
 }
+
+#[test]
+fn facts_explicit_target_invalidates_on_cross_file_dep_and_ts_tsconfig_variants() {
+    let repo = TempRepo::new(
+        "facts-target-deps",
+        &[
+            (
+                "meizel.toml",
+                "[roles]\napplication = [\"pkg\"]\ntests = [\"tests\"]\n",
+            ),
+            ("pkg/__init__.py", ""),
+            ("pkg/b.py", "VALUE = 1\n"),
+            (
+                "tests/test_target.py",
+                "from unittest.mock import patch\nfrom pkg import b\n\ndef test_p() -> None:\n    with patch.object(b, \"VALUE\", 3):\n        pass\n",
+            ),
+        ],
+    );
+    assert_eq!(
+        repo.run(&["facts", "--lang", "python", "--json"])
+            .status
+            .code(),
+        Some(0)
+    );
+    fs::write(repo.0.join("pkg/b.py"), "OTHER = 1\n").unwrap();
+    let updated = repo.run(&[
+        "facts",
+        "--lang",
+        "python",
+        "--json",
+        "tests/test_target.py",
+    ]);
+    let uncached = repo.run(&[
+        "--no-cache",
+        "facts",
+        "--lang",
+        "python",
+        "--json",
+        "tests/test_target.py",
+    ]);
+    assert_eq!(updated.status.code(), Some(0));
+    assert_eq!(updated.stdout, uncached.stdout);
+
+    // Verify tsconfig.base.json changes and `enum\n` declarations invalidate TS scans.
+    let ts_repo = TempRepo::new(
+        "ts-base-and-enum-ws",
+        &[
+            (
+                "meizel.policy.toml",
+                "[languages]\nenabled = [\"typescript\"]\n",
+            ),
+            (
+                "ui/tsconfig.base.json",
+                "{\"compilerOptions\":{\"baseUrl\":\".\",\"paths\":{\"@m/*\":[\"src/*\"]}}}\n",
+            ),
+            (
+                "ui/tsconfig.json",
+                "{\"extends\":\"./tsconfig.base.json\"}\n",
+            ),
+            ("ui/meizel.toml", "exports = [\"src/a.ts\", \"src/e.ts\"]\n"),
+            ("ui/src/e.ts", "export enum\nMode {\n  A,\n  B,\n}\n"),
+            (
+                "ui/src/a.ts",
+                "import { Mode } from \"@m/e\";\nexport function pick(m: Mode): boolean {\n  return m === Mode.A || m === Mode.B;\n}\n",
+            ),
+            (
+                "ui/alt/e.ts",
+                "export const Mode = { A: 0, B: 1 } as const;\nexport type Mode = number;\n",
+            ),
+        ],
+    );
+    assert_matches_no_cache(&ts_repo, "ts-base-initial");
+    fs::write(
+        ts_repo.0.join("ui/tsconfig.base.json"),
+        "{\"compilerOptions\":{\"baseUrl\":\".\",\"paths\":{\"@m/*\":[\"alt/*\"]}}}\n",
+    )
+    .unwrap();
+    assert_matches_no_cache(&ts_repo, "ts-base-changed");
+    fs::write(
+        ts_repo.0.join("ui/src/e.ts"),
+        "export const Mode = { A: 0, B: 1 } as const;\nexport type Mode = number;\n",
+    )
+    .unwrap();
+    assert_matches_no_cache(&ts_repo, "ts-enum-newline-removed");
+}

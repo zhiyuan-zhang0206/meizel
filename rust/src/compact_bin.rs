@@ -161,7 +161,8 @@ impl ser::Serializer for &mut Encoder {
 
     fn serialize_char(self, v: char) -> Result<()> {
         let mut buf = [0u8; 4];
-        self.serialize_str(v.encode_utf8(&mut buf))
+        self.write_bytes(v.encode_utf8(&mut buf).as_bytes());
+        Ok(())
     }
 
     fn serialize_str(self, v: &str) -> Result<()> {
@@ -717,6 +718,30 @@ mod tests {
         );
         let decoded: Vec<String> = decode(&encoded).unwrap();
         assert_eq!(decoded, data);
+    }
+
+    #[test]
+    fn roundtrips_ascii_and_unicode_chars() {
+        #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+        struct Sample {
+            a: char,
+            b: char,
+            c: char,
+            d: char,
+            e: char,
+            text: String,
+        }
+        let value = Sample {
+            a: 'x',
+            b: '\n',
+            c: 'é',
+            d: '中',
+            e: '🦀',
+            text: "ok".to_string(),
+        };
+        let encoded = encode(&value).unwrap();
+        let decoded: Sample = decode(&encoded).unwrap();
+        assert_eq!(decoded, value);
     }
 
     #[test]

@@ -71,11 +71,8 @@ pub fn hash_ts_layout(universe: &Universe) -> String {
     for p in &universe.files_sorted {
         buf.extend_from_slice(p.as_bytes());
         buf.push(0);
-        if p == "tsconfig.json"
-            || p.ends_with("/tsconfig.json")
-            || p == "package.json"
-            || p.ends_with("/package.json")
-        {
+        let name = basename(p);
+        if (name.starts_with("tsconfig") && name.ends_with(".json")) || name == "package.json" {
             buf.extend_from_slice(universe.load_text(p).unwrap_or_default().as_bytes());
             buf.push(0);
         }
@@ -225,53 +222,22 @@ pub fn run_facts(
     }
 
     let mut scans_to_use = BTreeMap::new();
-    let mut dirty_py: FxHashSet<String> = FxHashSet::default();
     let mut dirty_shards = if reuse_existing {
         missing_shards
     } else {
         [true; SHARD_COUNT]
     };
-    if reuse_existing {
-        let all_py_set: FxHashSet<&str> = all_py.iter().map(String::as_str).collect();
-        let removed: Vec<String> = cached_map
-            .keys()
-            .filter(|old| !all_py_set.contains(old.as_str()))
-            .cloned()
-            .collect();
-        for old in removed {
-            dirty_shards[shard_of(&old)] = true;
-            cached_map.remove(&old);
-            dirty_py.insert(old);
-        }
-    }
-    for path in &selected {
-        let full = universe.root.join(path);
-        let cur_sig = file_sig(&full);
-        let is_clean = reuse_existing
-            && matches!(
-                (cached_map.get(path), cur_sig),
-                (Some(hit), Some(sig))
-                    if sig == hit.sig
-                        && (sig.mtime_ns() < cached_saved_at - RACY_WINDOW_NS
-                            || (!hit.sha256.is_empty()
-                                && sha256_file(&full).as_deref() == Some(hit.sha256.as_str())))
-            );
-        if !is_clean {
-            dirty_py.insert(path.clone());
-        }
-    }
-    let mut to_scan = Vec::new();
-    for path in &selected {
-        if dirty_py.contains(path) {
-            to_scan.push(path.clone());
-            continue;
-        }
-        let hit = &cached_map[path];
-        if hit.deps.iter().any(|d| dirty_py.contains(d)) {
-            to_scan.push(path.clone());
-        } else {
-            scans_to_use.insert(path.clone(), hit.scan.clone());
-        }
+    let (to_scan, cached_hits) = select_py_scans(
+        universe,
+        &all_py,
+        &selected,
+        reuse_existing,
+        cached_saved_at,
+        &mut cached_map,
+        &mut dirty_shards,
+    );
+    for (path, scan) in cached_hits {
+        scans_to_use.insert(path, scan);
     }
 
     if !to_scan.is_empty() {
@@ -466,4 +432,156 @@ fn write_str_array<'a>(out: &mut String, items: impl Iterator<Item = &'a str>, i
     out.push('\n');
     out.push_str(indent);
     out.push(']');
+}
+
+fn select_py_scans(
+    universe: &Universe,
+    all_py: &[String],
+    selected: &[String],
+    reuse_existing: bool,
+    cached_saved_at: i128,
+    cached_map: &mut BTreeMap<String, CachedPyScan>,
+    dirty_shards: &mut [bool; SHARD_COUNT],
+) -> (Vec<String>, Vec<(String, crate::model::FileScan)>) {
+    let mut dirty_py: FxHashSet<String> = FxHashSet::default();
+    if reuse_existing {
+        let all_py_set: FxHashSet<&str> = all_py.iter().map(String::as_str).collect();
+        let removed: Vec<String> = cached_map
+            .keys()
+            .filter(|old| !all_py_set.contains(old.as_str()))
+            .cloned()
+            .collect();
+        for old in removed {
+            dirty_shards[shard_of(&old)] = true;
+            cached_map.remove(&old);
+            dirty_py.insert(old);
+        }
+    }
+    let mut checked_clean: FxHashSet<String> = FxHashSet::default();
+    let is_entry_clean = |path: &str, saved_at: i128| -> bool {
+        let Some(hit) = cached_map.get(path) else {
+            return false;
+        };
+        let full = universe.root.join(path);
+        let Some(sig) = file_sig(&full) else {
+            return false;
+        };
+        sig == hit.sig
+            && (sig.mtime_ns() < saved_at - RACY_WINDOW_NS
+                || (!hit.sha256.is_empty()
+                    && sha256_file(&full).as_deref() == Some(hit.sha256.as_str())))
+    };
+    for path in selected {
+        if reuse_existing && is_entry_clean(path, cached_saved_at) {
+            checked_clean.insert(path.clone());
+        } else {
+            dirty_py.insert(path.clone());
+        }
+    }
+    let mut to_scan = Vec::new();
+    let mut hits = Vec::new();
+    for path in selected {
+        if dirty_py.contains(path) {
+            to_scan.push(path.clone());
+            continue;
+        }
+        let dep_dirty = {
+            let deps = cached_map[path].deps.clone();
+            let mut found_dirty = false;
+            for dep in deps {
+                if dirty_py.contains(&dep) {
+                    found_dirty = true;
+                    break;
+                }
+                if checked_clean.contains(&dep) {
+                    continue;
+                }
+                if is_entry_clean(&dep, cached_saved_at) {
+                    checked_clean.insert(dep);
+                } else {
+                    dirty_py.insert(dep);
+                    found_dirty = true;
+                    break;
+                }
+            }
+            found_dirty
+        };
+        if dep_dirty {
+            to_scan.push(path.clone());
+        } else {
+            hits.push((path.clone(), cached_map[path].scan.clone()));
+        }
+    }
+    (to_scan, hits)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{FileScan, Language};
+
+    #[test]
+    fn explicit_target_invalidates_when_cross_file_dep_changes() {
+        let dir =
+            std::env::temp_dir().join(format!("meizel-facts-dep-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("pkg")).unwrap();
+        let a_path = dir.join("pkg/a.py");
+        let b_path = dir.join("pkg/b.py");
+        std::fs::write(&a_path, "from pkg import b\n").unwrap();
+        std::fs::write(&b_path, "VALUE = 1\n").unwrap();
+
+        let all_py = vec!["pkg/a.py".to_string(), "pkg/b.py".to_string()];
+        let universe = Universe::from_parts(dir.clone(), Vec::new(), all_py.clone());
+        let saved_at = now_ns();
+        let mut cached_map = BTreeMap::from([
+            (
+                "pkg/a.py".to_string(),
+                CachedPyScan {
+                    sig: file_sig(&a_path).unwrap(),
+                    sha256: sha256_file(&a_path).unwrap(),
+                    deps: vec!["pkg/b.py".to_string()],
+                    scan: FileScan::empty("pkg/a.py".to_string(), Language::Python),
+                },
+            ),
+            (
+                "pkg/b.py".to_string(),
+                CachedPyScan {
+                    sig: file_sig(&b_path).unwrap(),
+                    sha256: sha256_file(&b_path).unwrap(),
+                    deps: Vec::new(),
+                    scan: FileScan::empty("pkg/b.py".to_string(), Language::Python),
+                },
+            ),
+        ]);
+
+        let selected = vec!["pkg/a.py".to_string()];
+        let mut dirty_shards = [false; SHARD_COUNT];
+        let (to_scan, hits) = select_py_scans(
+            &universe,
+            &all_py,
+            &selected,
+            true,
+            saved_at,
+            &mut cached_map,
+            &mut dirty_shards,
+        );
+        assert!(to_scan.is_empty());
+        assert_eq!(hits.len(), 1);
+
+        // Same-length modification of dependency pkg/b.py without touching pkg/a.py.
+        std::fs::write(&b_path, "VALUE = 2\n").unwrap();
+        let (to_scan_after, hits_after) = select_py_scans(
+            &universe,
+            &all_py,
+            &selected,
+            true,
+            saved_at,
+            &mut cached_map,
+            &mut dirty_shards,
+        );
+        assert_eq!(to_scan_after, vec!["pkg/a.py".to_string()]);
+        assert!(hits_after.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -548,7 +548,7 @@ fn run() -> Result<i32, String> {
                     return Err(format!("{raw}: not a tracked file or directory"));
                 }
             }
-            let (outcome, check_dirty) = engine::run_check_with_cache(
+            let outcome = engine::run_check_with_cache(
                 &universe,
                 &targets,
                 only.as_ref(),
@@ -565,7 +565,6 @@ fn run() -> Result<i32, String> {
                 && !dump_json
                 && dump_facts.is_none()
             {
-                let _ = check_dirty;
                 engine::save_check_cache(&universe, &outcome, &cache);
             }
             if let Some(ref fpath) = dump_facts {
