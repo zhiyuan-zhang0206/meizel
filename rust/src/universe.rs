@@ -210,4 +210,181 @@ impl Universe {
             _ => "not-provided".to_string(),
         }
     }
+
+    pub fn run_git(&self, args: &[&str]) -> Result<Vec<u8>> {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&self.root)
+            .args(args)
+            .output()
+            .with_context(|| format!("failed to run git {args:?}"))?;
+        if !out.status.success() {
+            bail!(
+                "git {} failed: {}",
+                args.join(" "),
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        Ok(out.stdout)
+    }
+
+    pub fn run_git_text(&self, args: &[&str]) -> Result<String> {
+        let bytes = self.run_git(args)?;
+        String::from_utf8(bytes).context("non-UTF-8 git output")
+    }
+
+    pub fn git_common_dir(&self) -> Option<PathBuf> {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&self.root)
+            .args(["rev-parse", "--git-common-dir"])
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let raw = String::from_utf8(out.stdout).ok()?.trim().to_string();
+        if raw.is_empty() {
+            return None;
+        }
+        let p = PathBuf::from(&raw);
+        let full = if p.is_absolute() {
+            p
+        } else {
+            self.root.join(p)
+        };
+        full.is_dir().then_some(full)
+    }
+
+    pub fn git_show(&self, rev: &str, rel: &str) -> Option<String> {
+        let spec = format!("{rev}:{rel}");
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&self.root)
+            .args(["show", &spec])
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        String::from_utf8(out.stdout).ok()
+    }
+
+    pub fn grep_files(&self, marker: &str, suffixes: &[&str]) -> Vec<String> {
+        let mut args = vec!["grep", "-l", "-F", "-z", "--", marker];
+        let globs: Vec<String> = suffixes.iter().map(|s| format!("*{s}")).collect();
+        for g in &globs {
+            args.push(g.as_str());
+        }
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&self.root)
+            .args(&args)
+            .output();
+        let Ok(out) = out else {
+            return Vec::new();
+        };
+        if !out.status.success() && out.status.code() != Some(1) {
+            return Vec::new();
+        }
+        let mut found: Vec<String> = out
+            .stdout
+            .split(|&b| b == 0)
+            .filter(|s| !s.is_empty())
+            .filter_map(|s| String::from_utf8(s.to_vec()).ok())
+            .filter(|p| self.files.contains(p))
+            .collect();
+        found.sort();
+        found.dedup();
+        found
+    }
+
+    pub fn write_text(&self, rel: &str, text: &str) -> std::io::Result<()> {
+        let full = self.root.join(rel);
+        if let Some(parent) = full.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(full, text)
+    }
+
+    pub fn apply_writes(
+        &self,
+        writes: &std::collections::BTreeMap<PathBuf, String>,
+        deletes: &[PathBuf],
+    ) -> std::io::Result<()> {
+        for (path, text) in writes {
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::write(path, text)?;
+        }
+        for path in deletes {
+            if path.exists() {
+                fs::remove_file(path)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn checkout_worktree(&self, git_ref: &str) -> Result<TempWorktree> {
+        if git_ref.starts_with('-') {
+            bail!("{git_ref}: not a git ref");
+        }
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let parent =
+            std::env::temp_dir().join(format!("meizel-base-{}-{nanos}", std::process::id()));
+        let target = parent.join("base");
+        fs::create_dir_all(&parent)?;
+        let res = self.run_git(&[
+            "worktree",
+            "add",
+            "--detach",
+            &target.to_string_lossy(),
+            git_ref,
+        ]);
+        if let Err(e) = res {
+            let _ = fs::remove_dir_all(&parent);
+            return Err(e);
+        }
+        let universe = match Universe::from_repo(&target) {
+            Ok(u) => u,
+            Err(e) => {
+                let _ = self.run_git(&["worktree", "remove", "--force", &target.to_string_lossy()]);
+                let _ = fs::remove_dir_all(&parent);
+                return Err(e);
+            }
+        };
+        Ok(TempWorktree {
+            repo_root: self.root.clone(),
+            parent,
+            target,
+            universe,
+        })
+    }
+}
+
+pub struct TempWorktree {
+    repo_root: PathBuf,
+    parent: PathBuf,
+    target: PathBuf,
+    pub universe: Universe,
+}
+
+impl Drop for TempWorktree {
+    fn drop(&mut self) {
+        let _ = Command::new("git")
+            .arg("-C")
+            .arg(&self.repo_root)
+            .args([
+                "worktree",
+                "remove",
+                "--force",
+                &self.target.to_string_lossy(),
+            ])
+            .output();
+        let _ = fs::remove_dir_all(&self.parent);
+    }
 }

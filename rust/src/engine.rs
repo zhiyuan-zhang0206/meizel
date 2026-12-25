@@ -90,13 +90,24 @@ fn distinct_diagnostics(diags: Vec<Diagnostic>) -> Vec<Diagnostic> {
     seen.into_values().collect()
 }
 
-pub fn run_check(
-    universe: &Universe,
-    targets: &[String],
-    only: Option<&FxHashSet<String>>,
-    limit: Option<usize>,
-    budget_inputs: &[String],
-) -> Result<CheckOutcome, String> {
+pub struct Analysis {
+    #[allow(dead_code)]
+    pub policy: crate::policy::Policy,
+    pub enabled: Vec<String>,
+    pub manifests: BTreeMap<String, crate::manifest::Manifest>,
+    pub py_texts: FxHashMap<String, String>,
+    pub scans: BTreeMap<String, FileScan>,
+    pub facts: Vec<Fact>,
+    pub needed: crate::rule::NeededMap,
+    pub projections: Vec<crate::rule::Projection>,
+    pub diagnostics: Vec<Diagnostic>,
+    #[allow(dead_code)]
+    pub purity_diags: Vec<Diagnostic>,
+    pub verdict: Vec<Diagnostic>,
+    pub inert: Vec<(String, String)>,
+}
+
+pub fn analyze(universe: &Universe, only: Option<&FxHashSet<String>>) -> Result<Analysis, String> {
     let (policy, policy_diags) = load_policy(universe);
     let enabled = policy.enabled_languages()?;
     let (manifests, mut diagnostics) = load_manifests(universe, &policy.state_kinds);
@@ -389,11 +400,48 @@ pub fn run_check(
         diagnostics.extend(paid_ratchet(&manifests, &purity_diags));
     }
     diagnostics.extend(comments::check_comments(universe, &policy, only));
-    diagnostics.extend(purity_diags);
-    let distinct = distinct_diagnostics(diagnostics);
+    let mut all_diags = diagnostics.clone();
+    all_diags.extend(purity_diags.iter().cloned());
+    let distinct = distinct_diagnostics(all_diags);
     let verdict = ledger::reconcile(&distinct, &manifests, &|path| {
         only.is_none_or(|c| c.contains(path))
     });
+
+    Ok(Analysis {
+        policy,
+        enabled,
+        manifests,
+        py_texts,
+        scans,
+        facts,
+        needed,
+        projections,
+        diagnostics: distinct,
+        purity_diags,
+        verdict,
+        inert,
+    })
+}
+
+pub fn run_check(
+    universe: &Universe,
+    targets: &[String],
+    only: Option<&FxHashSet<String>>,
+    limit: Option<usize>,
+    budget_inputs: &[String],
+) -> Result<CheckOutcome, String> {
+    let analysis = analyze(universe, only)?;
+    let Analysis {
+        manifests,
+        py_texts,
+        scans,
+        facts,
+        verdict,
+        inert,
+        ..
+    } = analysis;
+    let root_roles = manifests.get("").map(|m| &m.roles);
+    let empty_roles = BTreeMap::new();
 
     // Build output lines matching Python meizel check byte-for-byte
     let mut stdout = Vec::new();

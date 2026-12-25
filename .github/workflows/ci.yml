@@ -83,8 +83,22 @@ jobs:
       - name: Parity check (Python vs Rust)
         run: |
           PY_OUT=$(mktemp); PY_ERR=$(mktemp); RS_OUT=$(mktemp); RS_ERR=$(mktemp)
-          MEIZEL_ENGINE=python uv run python -m meizel check > "$PY_OUT" 2> "$PY_ERR"
-          ./rust/target/release/meizel-rs check > "$RS_OUT" 2> "$RS_ERR"
-          diff -u "$PY_OUT" "$RS_OUT"
-          diff -u "$PY_ERR" "$RS_ERR"
-          MEIZEL_ENGINE=rust uv run pytest -n auto meizel/tests/test_commands.py
+          for args in \
+            "check" \
+            "reachability" \
+            "reachability --json" \
+            "roles check" \
+            "comments corpus --format jsonl" \
+            "debt" \
+            "debt --json" \
+            "debt approved" \
+            "debt propagation --top 10"; do
+            # shellcheck disable=SC2086
+            MEIZEL_ENGINE=python uv run python -m meizel $args > "$PY_OUT" 2> "$PY_ERR"
+            # shellcheck disable=SC2086
+            ./rust/target/release/meizel-rs $args > "$RS_OUT" 2> "$RS_ERR"
+            diff -u "$PY_OUT" "$RS_OUT"
+            diff -u "$PY_ERR" "$RS_ERR"
+          done
+          MEIZEL_ENGINE=rust uv run pytest -n auto
+
