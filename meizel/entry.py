@@ -10,6 +10,7 @@ import platform
 import shutil
 import subprocess
 import sys
+import sysconfig
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -20,7 +21,7 @@ from meizel.contracts import cli
 from meizel.frontend_deps import FrontendDepsError
 from meizel.graph.model import MeizelError
 
-__all__ = ["main", "open_repository"]
+__all__ = ["main", "open_repository", "resolve_rust_binary"]
 
 
 # The repository handle the commands are handed, over `root`. The entry owns this seat: a caller
@@ -90,16 +91,47 @@ def unsupported_python(version: tuple[int, int]) -> str | None:
     )
 
 
-def _find_rust_binary() -> Path | None:
-    explicit = os.environ.get("MEIZEL_RS_BIN")
+def _is_executable(path: Path) -> bool:
+    return path.is_file() and os.access(path, os.X_OK)
+
+
+def resolve_rust_binary(
+    *,
+    explicit: str | None,
+    scripts_dir: str | None,
+    executable: str,
+    which: Callable[[str], str | None],
+    dev_binary: Path,
+) -> Path | None:
     if explicit:
         path = Path(explicit)
-        return path if path.is_file() and os.access(path, os.X_OK) else None
-    bundled = Path(__file__).resolve().parent.parent / "rust" / "target" / "release" / "meizel-rs"
-    if bundled.is_file() and os.access(bundled, os.X_OK):
-        return bundled
-    found = shutil.which("meizel-rs")
-    return Path(found) if found else None
+        return path if _is_executable(path) else None
+    candidates: list[Path] = []
+    if scripts_dir:
+        candidates.append(Path(scripts_dir) / "meizel-rs")
+    if executable:
+        candidates.append(Path(executable).parent / "meizel-rs")
+    for candidate in candidates:
+        if _is_executable(candidate):
+            return candidate
+    found = which("meizel-rs")
+    if found:
+        return Path(found)
+    return dev_binary if _is_executable(dev_binary) else None
+
+
+def _find_rust_binary() -> Path | None:
+    return resolve_rust_binary(
+        explicit=os.environ.get("MEIZEL_RS_BIN"),
+        scripts_dir=sysconfig.get_path("scripts"),
+        executable=sys.executable,
+        which=shutil.which,
+        dev_binary=Path(__file__).resolve().parent.parent
+        / "rust"
+        / "target"
+        / "release"
+        / "meizel-rs",
+    )
 
 
 def _rust_env(command: str, options: _EntryOptions) -> dict[str, str]:

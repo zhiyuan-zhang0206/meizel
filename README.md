@@ -37,13 +37,18 @@ modules are the standard library's, and what each public name of `os`, `time`, `
 are judged on that interpreter, and it refuses to run on another rather than judge new names by a
 default.
 
-meizel is not on PyPI. Use it as a git dependency pinned to a release tag or commit, for example in
-a project managed by uv:
+meizel is not on PyPI. Prefer the prebuilt GitHub Release wheels (which bundle `meizel-rs` and need no `cargo` at install time), pinned by platform marker in a project managed by uv:
 
 ```toml
 [dependency-groups]
-dev = ["meizel @ git+https://github.com/zhiyuan-zhang0206/meizel@v0.12.2"]
+dev = [
+    "meizel @ https://github.com/zhiyuan-zhang0206/meizel/releases/download/v0.14.0/meizel-0.14.0-py3-none-macosx_11_0_arm64.whl ; sys_platform == 'darwin' and platform_machine == 'arm64'",
+    "meizel @ https://github.com/zhiyuan-zhang0206/meizel/releases/download/v0.14.0/meizel-0.14.0-py3-none-manylinux_2_28_x86_64.whl ; sys_platform == 'linux' and platform_machine == 'x86_64'",
+    "meizel @ https://github.com/zhiyuan-zhang0206/meizel/releases/download/v0.14.0/meizel-0.14.0-py3-none-manylinux_2_28_aarch64.whl ; sys_platform == 'linux' and platform_machine == 'aarch64'",
+]
 ```
+
+See `rust/README.md` for SHA-256 verification (`SHA256SUMS.txt`), `MEIZEL_ENGINE` selection, and building from a git source dependency (requires Rust >= 1.95).
 
 ## Use
 
