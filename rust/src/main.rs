@@ -1,4 +1,10 @@
 mod budgets;
+mod cmd_comments;
+mod cmd_debt;
+mod cmd_policy;
+mod cmd_query;
+mod cmd_sync;
+mod cmd_tests;
 mod comments;
 mod debt;
 mod engine;
@@ -22,12 +28,17 @@ mod ts_config;
 mod ts_scanner;
 mod universe;
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use clap::{Parser, Subcommand};
 use rustc_hash::FxHashSet;
 
+use crate::cmd_debt::DebtCmd;
+use crate::cmd_query::ReachabilityOpts;
+use crate::cmd_tests::{TestCacheCmd, TestsOpts};
 use crate::universe::Universe;
 
 #[derive(Parser)]
@@ -75,6 +86,228 @@ enum Commands {
         #[arg(long = "dump-facts")]
         dump_facts: Option<PathBuf>,
     },
+    /// Show a node's view of the graph
+    Explain { path: String },
+    /// Print tracked Python files in the reverse-import closure of changed files
+    Impacted {
+        /// Select Python reverse-import closure (default)
+        #[arg(long)]
+        python: bool,
+        /// Changed repository paths
+        paths: Vec<String>,
+    },
+    /// Query derived static/native test lanes and changed-file impacted tests
+    Tests {
+        #[arg(long, value_parser = ["static", "native"])]
+        lane: Option<String>,
+        #[arg(long, num_args = 0..)]
+        changed: Option<Vec<String>>,
+        #[arg(long = "changed-files")]
+        changed_files: Option<String>,
+        #[arg(long = "base-ref")]
+        base_ref: Option<String>,
+        #[arg(long = "json")]
+        as_json: bool,
+    },
+    /// Maintain manifests
+    Sync {
+        #[arg(long)]
+        prune: bool,
+        #[arg(long)]
+        declare: bool,
+        paths: Vec<String>,
+    },
+    /// Reuse a test file's passing result while nothing it reads has changed
+    #[command(name = "test-cache")]
+    TestCache {
+        #[command(subcommand)]
+        mode: TestCacheSubcommand,
+    },
+    /// Generate manifests from current facts
+    Bootstrap {
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Manage the [comments] ratchet baseline and inspect remaining comment blocks
+    Comments {
+        #[command(subcommand)]
+        mode: CommentsSubcommand,
+    },
+    /// Recorded locality debt (alone: a read-only summary)
+    Debt {
+        #[arg(long)]
+        json: bool,
+        #[arg(long)]
+        unowned: bool,
+        #[command(subcommand)]
+        mode: Option<DebtSubcommand>,
+    },
+    /// The allowance lists in meizel.policy.toml
+    Policy {
+        #[command(subcommand)]
+        mode: PolicySubcommand,
+    },
+    /// The declared top-level packages and their copies
+    Roles {
+        #[command(subcommand)]
+        mode: RolesSubcommand,
+    },
+    /// Reachability analysis: identify disconnected islands and fake-test-only islands from [roots]
+    Reachability {
+        paths: Vec<String>,
+        #[arg(long = "json")]
+        as_json: bool,
+        #[arg(long)]
+        check: bool,
+        #[arg(long, num_args = 1..)]
+        roots: Option<Vec<String>>,
+        #[arg(long = "include-inits")]
+        include_inits: bool,
+        #[arg(long)]
+        limit: Option<usize>,
+    },
+}
+
+#[derive(Subcommand)]
+enum TestCacheSubcommand {
+    Plan {
+        #[arg(long, default_value = "static", value_parser = ["static", "native"])]
+        lane: String,
+        #[arg(long = "tests-file")]
+        tests_file: Option<String>,
+        #[arg(long = "closures-file")]
+        closures_file: Option<String>,
+        #[arg(long = "pytest-arg", default_values_t = Vec::<String>::new())]
+        pytest_arg: Vec<String>,
+        #[arg(long = "env", default_values_t = Vec::<String>::new())]
+        env: Vec<String>,
+        #[arg(long = "ttl-days", allow_hyphen_values = true, default_value_t = 14)]
+        ttl_days: i64,
+    },
+    Record {
+        #[arg(long)]
+        plan: String,
+        #[arg(long = "junit", default_values_t = Vec::<String>::new())]
+        junit: Vec<String>,
+        #[arg(long, default_value = "")]
+        run: String,
+    },
+    Report {
+        #[arg(long)]
+        plan: String,
+        #[arg(long = "junit", default_values_t = Vec::<String>::new())]
+        junit: Vec<String>,
+        #[arg(long)]
+        durations: Option<String>,
+        #[arg(long)]
+        strict: bool,
+    },
+    Export {
+        #[arg(long = "ttl-days", allow_hyphen_values = true, default_value_t = 14)]
+        ttl_days: i64,
+    },
+    Import {
+        file: String,
+        #[arg(long = "ttl-days", allow_hyphen_values = true, default_value_t = 14)]
+        ttl_days: i64,
+    },
+    Prune {
+        #[arg(long = "ttl-days", allow_hyphen_values = true, default_value_t = 14)]
+        ttl_days: i64,
+    },
+}
+
+#[derive(Subcommand)]
+enum CommentsSubcommand {
+    Record,
+    Prune,
+    Corpus {
+        #[arg(long = "format", default_value = "jsonl", value_parser = ["jsonl", "markdown"])]
+        output_format: String,
+        #[arg(long = "path")]
+        path_prefix: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum DebtSubcommand {
+    Record {
+        #[arg(required = true)]
+        paths: Vec<String>,
+        #[arg(long, default_value = "")]
+        owner: String,
+        #[arg(long, default_value = "")]
+        until: String,
+    },
+    Prune,
+    Resolve {
+        #[arg(required = true)]
+        paths: Vec<String>,
+    },
+    Carry {
+        #[arg(long = "rename-target", default_values_t = Vec::<String>::new())]
+        rename_target: Vec<String>,
+        #[arg(long = "move-symbol", default_values_t = Vec::<String>::new())]
+        move_symbol: Vec<String>,
+        #[arg(long)]
+        base: Option<String>,
+    },
+    Sites {
+        #[arg(long)]
+        code: String,
+        #[arg(long = "target-prefix", default_values_t = Vec::<String>::new())]
+        target_prefix: Vec<String>,
+        #[arg(long = "json")]
+        as_json: bool,
+        paths: Vec<String>,
+    },
+    Propagation {
+        #[arg(long, default_value_t = 10)]
+        top: usize,
+    },
+    Approved {
+        #[arg(long = "json")]
+        as_json: bool,
+    },
+    Diff {
+        #[arg(long)]
+        against: String,
+        #[arg(long = "on-growth", value_parser = ["fail", "warn"])]
+        on_growth: String,
+        #[arg(long = "by-target")]
+        by_target: bool,
+        #[arg(long = "target-prefix", default_values_t = Vec::<String>::new())]
+        target_prefix: Vec<String>,
+        #[arg(long, default_value_t = 3)]
+        depth: usize,
+        #[arg(long = "symbol-moves-file")]
+        symbol_moves_file: Option<String>,
+        #[arg(long = "waive-if-changed", num_args = 1..)]
+        waive_if_changed: Vec<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum PolicySubcommand {
+    Diff {
+        #[arg(long)]
+        against: String,
+    },
+    Surface {
+        #[arg(long)]
+        against: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum RolesSubcommand {
+    List {
+        #[arg(required = true)]
+        role_names: Vec<String>,
+    },
+    Projects,
+    Check,
+    Write,
 }
 
 fn relative_target(root: &Path, base: &Path, raw: &str) -> Result<String, String> {
@@ -87,6 +320,64 @@ fn relative_target(root: &Path, base: &Path, raw: &str) -> Result<String, String
         .map_err(|_| format!("{raw}: outside the repository {}", root.display()))?;
     let s = rel.to_string_lossy().replace('\\', "/");
     Ok(if s == "." { String::new() } else { s })
+}
+
+fn today_utc() -> String {
+    if let Ok(override_day) = std::env::var("MEIZEL_TODAY")
+        && !override_day.trim().is_empty()
+    {
+        return override_day.trim().to_string();
+    }
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let z = secs.div_euclid(86_400) + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    format!("{year:04}-{m:02}-{d:02}")
+}
+
+fn default_host_env() -> BTreeMap<String, String> {
+    if let Ok(raw) = std::env::var("MEIZEL_HOST_ENV_JSON")
+        && let Ok(parsed) = serde_json::from_str::<BTreeMap<String, String>>(&raw)
+    {
+        return parsed;
+    }
+    let mut env = BTreeMap::new();
+    env.insert("python".to_string(), "3.12".to_string());
+    env.insert("implementation".to_string(), "cpython".to_string());
+    let platform = match std::env::consts::OS {
+        "macos" => "Darwin",
+        "linux" => "Linux",
+        "windows" => "Windows",
+        other => other,
+    };
+    let machine = match std::env::consts::ARCH {
+        "aarch64" => "arm64",
+        other => other,
+    };
+    env.insert("platform".to_string(), platform.to_string());
+    env.insert("machine".to_string(), machine.to_string());
+    env
+}
+
+fn emit_tuple(res: (i32, Vec<String>, Vec<String>)) -> i32 {
+    let (code, stdout, stderr) = res;
+    for line in stdout {
+        println!("{line}");
+    }
+    for line in stderr {
+        eprintln!("{line}");
+    }
+    code
 }
 
 fn run() -> Result<i32, String> {
@@ -107,6 +398,7 @@ fn run() -> Result<i32, String> {
         Some(_) => base.clone(),
         None => Universe::git_toplevel(&base).map_err(|e| e.to_string())?,
     };
+    let universe = Universe::from_repo(&root).map_err(|e| e.to_string())?;
 
     match cli.command {
         Commands::Check {
@@ -135,7 +427,6 @@ fn run() -> Result<i32, String> {
                         .collect::<Result<FxHashSet<_>, _>>()?,
                 ),
             };
-            let universe = Universe::from_repo(&root).map_err(|e| e.to_string())?;
             for (raw, target) in paths.iter().zip(targets.iter()) {
                 if !target.is_empty()
                     && !universe.files.contains(target)
@@ -156,15 +447,277 @@ fn run() -> Result<i32, String> {
                     "{}",
                     serde_json::to_string_pretty(&outcome.parity).map_err(|e| e.to_string())?
                 );
+                Ok(outcome.exit_code)
             } else {
-                for line in &outcome.stdout {
-                    println!("{line}");
+                Ok(emit_tuple((
+                    outcome.exit_code,
+                    outcome.stdout,
+                    outcome.stderr,
+                )))
+            }
+        }
+        Commands::Explain { path } => {
+            let rel = relative_target(&root, &base, &path)?;
+            println!("{}", cmd_query::run_explain(&universe, &rel)?);
+            Ok(0)
+        }
+        Commands::Impacted { python: _, paths } => {
+            let targets: Vec<String> = paths
+                .iter()
+                .map(|raw| relative_target(&root, &base, raw))
+                .collect::<Result<_, _>>()?;
+            for item in cmd_query::run_impacted(&universe, &targets)? {
+                println!("{item}");
+            }
+            Ok(0)
+        }
+        Commands::Tests {
+            lane,
+            changed,
+            changed_files,
+            base_ref,
+            as_json,
+        } => {
+            let opts = TestsOpts {
+                lane,
+                changed,
+                changed_files,
+                base_ref,
+                as_json,
+            };
+            Ok(emit_tuple(cmd_tests::run_tests(&universe, &base, &opts)?))
+        }
+        Commands::Sync {
+            prune,
+            declare,
+            paths,
+        } => {
+            if !(prune || declare) {
+                return Err("sync needs --prune or --declare".to_string());
+            }
+            if !paths.is_empty() && !declare {
+                return Err("paths narrow --declare only".to_string());
+            }
+            let targets = if paths.is_empty() {
+                None
+            } else {
+                Some(
+                    paths
+                        .iter()
+                        .map(|raw| relative_target(&root, &base, raw))
+                        .collect::<Result<Vec<_>, _>>()?,
+                )
+            };
+            Ok(emit_tuple(cmd_sync::run_sync(
+                &universe,
+                targets.as_deref(),
+                declare,
+            )?))
+        }
+        Commands::TestCache { mode } => {
+            let cmd = match mode {
+                TestCacheSubcommand::Plan {
+                    lane,
+                    tests_file,
+                    closures_file,
+                    pytest_arg,
+                    env,
+                    ttl_days,
+                } => TestCacheCmd::Plan {
+                    lane,
+                    tests_file,
+                    closures_file,
+                    pytest_arg,
+                    env,
+                    ttl_days,
+                },
+                TestCacheSubcommand::Record { plan, junit, run } => {
+                    TestCacheCmd::Record { plan, junit, run }
                 }
-                for line in &outcome.stderr {
-                    eprintln!("{line}");
+                TestCacheSubcommand::Report {
+                    plan,
+                    junit,
+                    durations,
+                    strict,
+                } => TestCacheCmd::Report {
+                    plan,
+                    junit,
+                    durations,
+                    strict,
+                },
+                TestCacheSubcommand::Export { ttl_days } => TestCacheCmd::Export { ttl_days },
+                TestCacheSubcommand::Import { file, ttl_days } => {
+                    TestCacheCmd::Import { file, ttl_days }
+                }
+                TestCacheSubcommand::Prune { ttl_days } => TestCacheCmd::Prune { ttl_days },
+            };
+            let today = today_utc();
+            let host_env = default_host_env();
+            let scanner_digest = std::env::var("MEIZEL_SCANNER_DIGEST").unwrap_or_default();
+            Ok(emit_tuple(cmd_tests::run_test_cache(
+                &universe,
+                &base,
+                &cmd,
+                &today,
+                &host_env,
+                &scanner_digest,
+            )?))
+        }
+        Commands::Bootstrap { out } => {
+            let out_dir = if out.is_absolute() {
+                out
+            } else {
+                base.join(out)
+            };
+            println!("{}", cmd_sync::run_bootstrap(&universe, &out_dir)?);
+            Ok(0)
+        }
+        Commands::Comments { mode } => {
+            let (m, fmt, prefix) = match mode {
+                CommentsSubcommand::Record => ("record", "jsonl".to_string(), None),
+                CommentsSubcommand::Prune => ("prune", "jsonl".to_string(), None),
+                CommentsSubcommand::Corpus {
+                    output_format,
+                    path_prefix,
+                } => ("corpus", output_format, path_prefix),
+            };
+            Ok(emit_tuple(cmd_comments::run_comments(
+                &universe,
+                m,
+                &fmt,
+                prefix.as_deref(),
+            )?))
+        }
+        Commands::Debt {
+            json,
+            unowned,
+            mode,
+        } => {
+            if !matches!(mode, None | Some(DebtSubcommand::Propagation { .. })) {
+                for (flag, asked) in [("json", json), ("unowned", unowned)] {
+                    if asked {
+                        return Err(format!(
+                            "--{flag} belongs to the summary: `meizel debt --{flag}`"
+                        ));
+                    }
                 }
             }
-            Ok(outcome.exit_code)
+            let cmd = match mode {
+                None => DebtCmd::Summary {
+                    as_json: json,
+                    unowned,
+                },
+                Some(DebtSubcommand::Record {
+                    paths,
+                    owner,
+                    until,
+                }) => {
+                    let rels = paths
+                        .iter()
+                        .map(|raw| relative_target(&root, &base, raw))
+                        .collect::<Result<Vec<_>, _>>()?;
+                    DebtCmd::Record {
+                        paths: rels,
+                        owner,
+                        until,
+                    }
+                }
+                Some(DebtSubcommand::Prune) => DebtCmd::Prune,
+                Some(DebtSubcommand::Resolve { paths }) => {
+                    let rels = paths
+                        .iter()
+                        .map(|raw| relative_target(&root, &base, raw))
+                        .collect::<Result<Vec<_>, _>>()?;
+                    DebtCmd::Resolve { paths: rels }
+                }
+                Some(DebtSubcommand::Carry {
+                    rename_target,
+                    move_symbol,
+                    base: base_ref,
+                }) => DebtCmd::Carry {
+                    rename_target,
+                    move_symbol,
+                    base: base_ref,
+                },
+                Some(DebtSubcommand::Sites {
+                    code,
+                    target_prefix,
+                    as_json,
+                    paths,
+                }) => {
+                    let rels = paths
+                        .iter()
+                        .map(|raw| relative_target(&root, &base, raw))
+                        .collect::<Result<Vec<_>, _>>()?;
+                    DebtCmd::Sites {
+                        code,
+                        target_prefix,
+                        as_json,
+                        paths: rels,
+                    }
+                }
+                Some(DebtSubcommand::Propagation { top }) => DebtCmd::Propagation { top },
+                Some(DebtSubcommand::Approved { as_json }) => DebtCmd::Approved { as_json },
+                Some(DebtSubcommand::Diff {
+                    against,
+                    on_growth,
+                    by_target,
+                    target_prefix,
+                    depth,
+                    symbol_moves_file,
+                    waive_if_changed,
+                }) => DebtCmd::Diff {
+                    against,
+                    on_growth,
+                    by_target,
+                    target_prefix,
+                    depth,
+                    symbol_moves_file,
+                    waive_if_changed,
+                },
+            };
+            let today = today_utc();
+            Ok(emit_tuple(cmd_debt::run_debt(
+                &universe, &base, &cmd, &today,
+            )?))
+        }
+        Commands::Policy { mode } => {
+            let (m, against) = match mode {
+                PolicySubcommand::Diff { against } => ("diff", against),
+                PolicySubcommand::Surface { against } => ("surface", against),
+            };
+            Ok(emit_tuple(cmd_policy::run_policy(&universe, m, &against)?))
+        }
+        Commands::Roles { mode } => {
+            let (m, names) = match mode {
+                RolesSubcommand::List { role_names } => ("list", role_names),
+                RolesSubcommand::Projects => ("projects", Vec::new()),
+                RolesSubcommand::Check => ("check", Vec::new()),
+                RolesSubcommand::Write => ("write", Vec::new()),
+            };
+            Ok(emit_tuple(roles::run_roles_cmd(&universe, m, &names)?))
+        }
+        Commands::Reachability {
+            paths,
+            as_json,
+            check,
+            roots,
+            include_inits,
+            limit,
+        } => {
+            let targets = paths
+                .iter()
+                .map(|raw| relative_target(&root, &base, raw))
+                .collect::<Result<Vec<_>, _>>()?;
+            let opts = ReachabilityOpts {
+                targets,
+                as_json,
+                check,
+                roots,
+                include_inits,
+                limit,
+            };
+            Ok(emit_tuple(cmd_query::run_reachability(&universe, &opts)?))
         }
     }
 }

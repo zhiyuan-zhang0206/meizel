@@ -2381,7 +2381,22 @@ impl<'a, 'u> PyScanner<'a, 'u> {
             if let ast::Expr::Call(c) = &deco.expression {
                 for kw in &c.arguments.keywords {
                     if kw.arg.as_deref() == Some("name") {
-                        return Some(const_str(Some(&kw.value)).unwrap_or("").to_string());
+                        let val = match &kw.value {
+                            ast::Expr::StringLiteral(sl) => Some(sl.value.to_str().to_string()),
+                            ast::Expr::BooleanLiteral(b) => {
+                                Some(if b.value { "True" } else { "False" }.to_string())
+                            }
+                            ast::Expr::NoneLiteral(_) => Some("None".to_string()),
+                            ast::Expr::NumberLiteral(n) => Some(match &n.value {
+                                ast::Number::Int(i) => i.to_string(),
+                                ast::Number::Float(fl) => fl.to_string(),
+                                ast::Number::Complex { real, imag } => format!("({real}+{imag}j)"),
+                            }),
+                            _ => None,
+                        };
+                        if let Some(v) = val {
+                            return Some(v);
+                        }
                     }
                 }
             }

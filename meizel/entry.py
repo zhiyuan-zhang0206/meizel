@@ -4,6 +4,7 @@
 # names). Everything below it takes those values.
 from __future__ import annotations
 
+import json
 import os
 import platform
 import shutil
@@ -101,9 +102,24 @@ def _find_rust_binary() -> Path | None:
     return Path(found) if found else None
 
 
-def _dispatch_rust(argv: Sequence[str], command: str) -> int | None:
+def _rust_env(command: str, options: _EntryOptions) -> dict[str, str]:
+    env = dict(os.environ)
+    env.setdefault("MEIZEL_TODAY", datetime.now(UTC).date().isoformat())
+    if command == "test-cache":
+        env.setdefault("MEIZEL_HOST_ENV_JSON", json.dumps(host_environment(())))
+        base = options.repo if options.repo is not None else Path.cwd()
+        try:
+            root = options.repo if options.repo is not None else toplevel(base)
+            env.setdefault("MEIZEL_SCANNER_DIGEST", open_repository(root).scanner_digest())
+        except MeizelError:
+            # Let meizel-rs report invalid repository paths with its own exit status.
+            return env
+    return env
+
+
+def _dispatch_rust(argv: Sequence[str], command: str, options: _EntryOptions) -> int | None:
     engine = os.environ.get("MEIZEL_ENGINE", "auto").strip().lower()
-    if engine == "python" or command != "check":
+    if engine == "python":
         return None
     if engine not in {"auto", "rust"}:
         print(
@@ -121,7 +137,11 @@ def _dispatch_rust(argv: Sequence[str], command: str) -> int | None:
             return 2
         return None
     result = subprocess.run(  # noqa: S603
-        [str(binary), *argv], capture_output=True, text=True, check=False
+        [str(binary), *argv],
+        env=_rust_env(command, options),
+        capture_output=True,
+        text=True,
+        check=False,
     )
     if result.stdout:
         sys.stdout.write(result.stdout)
@@ -137,9 +157,9 @@ def main(argv: list[str]) -> int:
         print(f"meizel: {refused}", file=sys.stderr)
         return 2
     command = cli.read_args(args, _CommandName).command
-    if (rust_status := _dispatch_rust(argv, command)) is not None:
-        return rust_status
     options = cli.read_args(args, _EntryOptions)
+    if (rust_status := _dispatch_rust(argv, command, options)) is not None:
+        return rust_status
     # The one place the processor count is read: below the entry, `jobs=None` is serial.
     jobs = options.jobs if options.jobs is not None else min(os.cpu_count() or 1, 8)
     args.jobs = jobs

@@ -153,7 +153,12 @@ def test_comment_cache_preserves_warning_policy_and_prune(
             cwd=root,
             capture_output=True,
             check=True,
-            env={**os.environ, "PYTHONWARNINGS": f"{mode}::SyntaxWarning"},
+            env={
+                **os.environ,
+                "PYTHONWARNINGS": f"{mode}::SyntaxWarning",
+                # Python-frontend CommentCache warning-policy contract (ruff_python_parser emits no CPython SyntaxWarning).
+                "MEIZEL_ENGINE": "python",
+            },
         )
 
     def expect_corpus(mode: str) -> tuple[bytes, bytes]:
