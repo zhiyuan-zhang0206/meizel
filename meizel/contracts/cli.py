@@ -39,7 +39,7 @@ from meizel.contracts.policy import changes as policy_changes
 from meizel.contracts.sync import Sync, sync_manifests
 from meizel.graph import ReachabilityScope, reachability_analysis
 from meizel.graph.model import Diagnostic, MeizelError
-from meizel.graph.universe import Checkout, SourceTree
+from meizel.graph.universe import Checkout, SourceTree, Universe
 from meizel.language import PACKAGE_INITS, SOURCE_EXTENSIONS, facts_report, reverse_closure
 from meizel.roles import select_packages
 from meizel.test_graph.model import TestLanes, TestSelection
@@ -62,6 +62,8 @@ _DEBT_MODES_WITH_PATHS = frozenset({"record", "resolve", "sites"})
 # query is added here, beside the two commands that ask it, so `graph` does not depend on
 # `test_graph` for a signature.
 class Repository(Checkout, test_cache.CacheRepository, Protocol):
+    def universe(self, *, include_untracked: bool = False) -> Universe: ...
+
     def test_lanes(self) -> TestLanes: ...
 
     def select_tests(
@@ -486,6 +488,11 @@ def _add_query_parsers(commands: argparse._SubParsersAction[argparse.ArgumentPar
     facts_cmd = commands.add_parser("facts", help="export resolved per-file facts as JSON")
     facts_cmd.add_argument("--lang", choices=["python"], required=True)
     facts_cmd.add_argument("paths", nargs="*", help="optional target paths")
+    facts_cmd.add_argument(
+        "--include-untracked",
+        action="store_true",
+        help="include non-ignored untracked Python files (and walk non-git directories)",
+    )
     facts_cmd.add_argument("--json", dest="as_json", action="store_true", help="print JSON")
 
 
@@ -765,6 +772,7 @@ def _run_budgets(repo: Repository, base: Path, args: argparse.Namespace, deps: C
 class FactsQuery:
     lang: str
     paths: Sequence[str]
+    include_untracked: bool
     as_json: bool
     jobs: int | None
 
@@ -772,10 +780,11 @@ class FactsQuery:
 def _run_facts(repo: Repository, args: argparse.Namespace, deps: CommandDeps) -> int:
     opts = read_args(args, FactsQuery)
     targets = [deps.relative_target(p) for p in opts.paths]
-    universe = repo.universe()
+    universe = repo.universe(include_untracked=opts.include_untracked)
     for raw, target in zip(opts.paths, targets, strict=True):
         if target and target not in universe.files and target not in universe.dirs:
-            raise MeizelError(f"{raw}: not a tracked file or directory")
+            label = "file or directory" if opts.include_untracked else "tracked file or directory"
+            raise MeizelError(f"{raw}: not a {label}")
     policy, policy_problems = load_policy(universe)
     manifests, manifest_problems = load_manifests(universe, policy.state_kinds)
     problems = [*manifest_problems, *policy_problems]

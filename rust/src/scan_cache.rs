@@ -7,13 +7,24 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::compact_bin;
 use crate::model::FileScan;
 use crate::universe::fast_git_common_dir;
 
 pub const CACHE_DIR_NAME: &str = "meizel-rs-cache-v1";
-const SCHEMA_VERSION: u32 = 1;
+const SCHEMA_VERSION: u32 = 2;
+pub const SHARD_COUNT: usize = 16;
 // Same conservative racy-timestamp guard used by git index checks.
-const RACY_WINDOW_NS: i128 = 2_000_000_000;
+pub const RACY_WINDOW_NS: i128 = 2_000_000_000;
+
+pub fn shard_of(path: &str) -> usize {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in path.bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    (h as usize) & (SHARD_COUNT - 1)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileSig {
@@ -79,6 +90,15 @@ pub struct LanesCacheEntry {
 pub struct CachedPyScan {
     pub sig: FileSig,
     pub sha256: String,
+    pub deps: Vec<String>,
+    pub scan: FileScan,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CachedTsScan {
+    pub sig: FileSig,
+    pub sha256: String,
+    pub enums: Vec<String>,
     pub scan: FileScan,
 }
 
@@ -139,8 +159,16 @@ impl ScanCacheContext {
         self.dir.as_ref().map(|d| d.join("facts-out.json"))
     }
 
-    pub fn scans_path(&self) -> Option<PathBuf> {
-        self.dir.as_ref().map(|d| d.join("scans.json"))
+    pub fn scans_dir(&self) -> Option<PathBuf> {
+        self.dir.as_ref().map(|d| d.join("scans-v2"))
+    }
+
+    pub fn scans_index_path(&self) -> Option<PathBuf> {
+        self.scans_dir().map(|d| d.join("index.bin"))
+    }
+
+    pub fn scans_shard_path(&self, shard: usize) -> Option<PathBuf> {
+        self.scans_dir().map(|d| d.join(format!("{shard:02x}.bin")))
     }
 }
 
@@ -382,16 +410,13 @@ pub fn capture_files_no_hash(
         .collect()
 }
 
-fn atomic_write_json<T: Serialize>(path: &Path, value: &T) {
+fn atomic_write_bytes(path: &Path, bytes: &[u8]) {
     let Some(parent) = path.parent() else {
         return;
     };
     if fs::create_dir_all(parent).is_err() {
         return;
     }
-    let Ok(bytes) = serde_json::to_vec(value) else {
-        return;
-    };
     let tmp = parent.join(format!(
         ".{}.{}.{}.tmp",
         path.file_name().and_then(|n| n.to_str()).unwrap_or("cache"),
@@ -405,6 +430,20 @@ fn atomic_write_json<T: Serialize>(path: &Path, value: &T) {
     } else {
         let _ = fs::remove_file(&tmp);
     }
+}
+
+fn atomic_write_json<T: Serialize>(path: &Path, value: &T) {
+    let Ok(bytes) = serde_json::to_vec(value) else {
+        return;
+    };
+    atomic_write_bytes(path, &bytes);
+}
+
+fn atomic_write_bin<T: Serialize>(path: &Path, value: &T) {
+    let Ok(bytes) = compact_bin::encode(value) else {
+        return;
+    };
+    atomic_write_bytes(path, &bytes);
 }
 
 pub fn load_valid_lanes(ctx: &ScanCacheContext, root: &Path) -> Option<LanesCacheEntry> {
@@ -556,35 +595,100 @@ pub fn save_facts_out(
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ScansCacheEntry {
+pub struct ScansIndex {
     pub version: u32,
     pub exe_sig: FileSig,
     pub saved_at_ns: i128,
-    pub meta: MetaStamp,
-    pub dirs: Vec<DirStamp>,
-    pub tracked_files: Vec<FileStamp>,
     pub policy_sha256: String,
     pub manifests_sha256: String,
     pub py_layout_sha256: String,
-    pub py_scans: BTreeMap<String, CachedPyScan>,
+    pub sources_sha256: String,
+    pub ts_layout_sha256: String,
 }
 
-pub fn load_scans_raw(ctx: &ScanCacheContext) -> Option<ScansCacheEntry> {
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ScansShard {
+    pub py: BTreeMap<String, CachedPyScan>,
+    pub ts: BTreeMap<String, CachedTsScan>,
+}
+
+pub struct LoadedScans {
+    pub index: ScansIndex,
+    pub shards: Vec<Option<ScansShard>>,
+}
+
+pub fn load_scans_index(ctx: &ScanCacheContext) -> Option<ScansIndex> {
     if !ctx.enabled {
         return None;
     }
-    let path = ctx.scans_path()?;
+    let path = ctx.scans_index_path()?;
     let bytes = fs::read(&path).ok()?;
-    let entry: ScansCacheEntry = serde_json::from_slice(&bytes).ok()?;
-    if entry.version != SCHEMA_VERSION || Some(entry.exe_sig) != current_exe_sig() {
+    let index: ScansIndex = compact_bin::decode(&bytes).ok()?;
+    if index.version != SCHEMA_VERSION || Some(index.exe_sig) != current_exe_sig() {
         return None;
     }
-    Some(entry)
+    Some(index)
 }
 
-pub fn scans_snapshot_valid(root: &Path, entry: &ScansCacheEntry) -> bool {
-    meta_stamp_valid(root, &entry.meta, entry.saved_at_ns)
-        && dirs_valid(root, &entry.dirs, entry.saved_at_ns)
+pub fn load_scans_shards(ctx: &ScanCacheContext) -> Vec<Option<ScansShard>> {
+    if !ctx.enabled {
+        return vec![None; SHARD_COUNT];
+    }
+    (0..SHARD_COUNT)
+        .into_par_iter()
+        .map(|i| {
+            let path = ctx.scans_shard_path(i)?;
+            let bytes = fs::read(&path).ok()?;
+            compact_bin::decode::<ScansShard>(&bytes).ok()
+        })
+        .collect()
+}
+
+pub fn load_scans(ctx: &ScanCacheContext) -> Option<LoadedScans> {
+    let index = load_scans_index(ctx)?;
+    let shards = load_scans_shards(ctx);
+    Some(LoadedScans { index, shards })
+}
+
+pub fn save_scans_shard(ctx: &ScanCacheContext, shard_idx: usize, shard: &ScansShard) {
+    if !ctx.enabled {
+        return;
+    }
+    if let Some(path) = ctx.scans_shard_path(shard_idx) {
+        atomic_write_bin(&path, shard);
+    }
+}
+
+pub fn save_scans_index(ctx: &ScanCacheContext, index: &ScansIndex) {
+    if !ctx.enabled {
+        return;
+    }
+    if let Some(path) = ctx.scans_index_path() {
+        atomic_write_bin(&path, index);
+    }
+}
+
+pub struct ScansIndexPayload {
+    pub saved_at_ns: i128,
+    pub policy_sha256: String,
+    pub manifests_sha256: String,
+    pub py_layout_sha256: String,
+    pub sources_sha256: String,
+    pub ts_layout_sha256: String,
+}
+
+pub fn new_scans_index(payload: ScansIndexPayload) -> Option<ScansIndex> {
+    let exe_sig = current_exe_sig()?;
+    Some(ScansIndex {
+        version: SCHEMA_VERSION,
+        exe_sig,
+        saved_at_ns: payload.saved_at_ns,
+        policy_sha256: payload.policy_sha256,
+        manifests_sha256: payload.manifests_sha256,
+        py_layout_sha256: payload.py_layout_sha256,
+        sources_sha256: payload.sources_sha256,
+        ts_layout_sha256: payload.ts_layout_sha256,
+    })
 }
 
 fn files_unchanged(root: &Path, files: &[FileStamp], saved_at_ns: i128) -> bool {
@@ -597,44 +701,5 @@ fn files_unchanged(root: &Path, files: &[FileStamp], saved_at_ns: i128) -> bool 
             return true;
         }
         !stamp.sha256.is_empty() && sha256_file(&path).as_deref() == Some(stamp.sha256.as_str())
-    })
-}
-
-pub fn save_scans(ctx: &ScanCacheContext, entry: &ScansCacheEntry) {
-    if !ctx.enabled {
-        return;
-    }
-    if let Some(path) = ctx.scans_path() {
-        atomic_write_json(&path, entry);
-    }
-}
-
-pub struct ScansPayload {
-    pub policy_sha256: String,
-    pub manifests_sha256: String,
-    pub py_layout_sha256: String,
-    pub py_scans: BTreeMap<String, CachedPyScan>,
-}
-
-pub fn new_scans_entry(
-    root: &Path,
-    dir_paths: &[String],
-    tracked_paths: &[String],
-    payload: ScansPayload,
-) -> Option<ScansCacheEntry> {
-    let exe_sig = current_exe_sig()?;
-    let meta = capture_meta(root)?;
-    let saved_at_ns = now_ns();
-    Some(ScansCacheEntry {
-        version: SCHEMA_VERSION,
-        exe_sig,
-        saved_at_ns,
-        meta,
-        dirs: capture_dirs(root, dir_paths),
-        tracked_files: capture_files_no_hash(root, tracked_paths, saved_at_ns),
-        policy_sha256: payload.policy_sha256,
-        manifests_sha256: payload.manifests_sha256,
-        py_layout_sha256: payload.py_layout_sha256,
-        py_scans: payload.py_scans,
     })
 }

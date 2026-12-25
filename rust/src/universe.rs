@@ -10,6 +10,58 @@ use crate::model::parent_of;
 
 pub const MANIFEST: &str = "meizel.toml";
 
+const SKIP_WALK_DIRS: &[&str] = &[
+    ".git",
+    ".venv",
+    ".worktrees",
+    "node_modules",
+    "__pycache__",
+    ".pytest_cache",
+    ".ruff_cache",
+    "tmp",
+    "dist",
+    "build",
+];
+
+pub fn walk_non_git_files(root: &Path) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut stack = vec![(String::new(), root.to_path_buf())];
+    while let Some((rel_dir, abs_dir)) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&abs_dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
+            if SKIP_WALK_DIRS.contains(&name.as_str()) {
+                continue;
+            }
+            if name.starts_with('.') && name != ".python-version" {
+                continue;
+            }
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            let rel = if rel_dir.is_empty() {
+                name.clone()
+            } else {
+                format!("{rel_dir}/{name}")
+            };
+            if ft.is_dir() {
+                stack.push((rel, entry.path()));
+            } else if ft.is_file() {
+                found.push(rel);
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
 #[derive(Debug)]
 pub struct Universe {
     pub root: PathBuf,
@@ -77,9 +129,25 @@ impl Universe {
         }
     }
 
+    pub fn from_non_git(root: &Path) -> Self {
+        let files_sorted = walk_non_git_files(root);
+        Self::from_parts(root.to_path_buf(), Vec::new(), files_sorted)
+    }
+
     pub fn from_repo(root: &Path) -> Result<Self> {
-        let output = Command::new("git")
-            .args(["-C", &root.to_string_lossy(), "ls-files", "-z"])
+        Self::from_repo_with_untracked(root, false)
+    }
+
+    pub fn from_repo_with_untracked(root: &Path, include_untracked: bool) -> Result<Self> {
+        if include_untracked && fast_git_common_dir(root).is_none() {
+            return Ok(Self::from_non_git(root));
+        }
+        let mut cmd = Command::new("git");
+        cmd.args(["-C", &root.to_string_lossy(), "ls-files", "-z"]);
+        if include_untracked {
+            cmd.args(["--cached", "--others", "--exclude-standard"]);
+        }
+        let output = cmd
             .output()
             .with_context(|| format!("failed to run git ls-files in {}", root.display()))?;
         if !output.status.success() {
@@ -215,6 +283,9 @@ impl Universe {
     }
 
     pub fn git_head_rev(&self) -> String {
+        if let Some(rev) = fast_git_head_rev(&self.root) {
+            return rev;
+        }
         let out = Command::new("git")
             .args([
                 "-C",
@@ -363,6 +434,52 @@ impl Universe {
             target,
             universe,
         })
+    }
+}
+
+/// Resolves `HEAD` directly from `.git` when possible (avoids spawning `git rev-parse`).
+fn fast_git_head_rev(root: &Path) -> Option<String> {
+    let common_dir = fast_git_common_dir(root)?;
+    let dot_git = root.join(".git");
+    let git_dir = if dot_git.is_dir() {
+        dot_git
+    } else {
+        let content = fs::read_to_string(&dot_git).ok()?;
+        let raw = content.lines().next()?.strip_prefix("gitdir:")?.trim();
+        let p = PathBuf::from(raw);
+        if p.is_absolute() { p } else { root.join(p) }
+    };
+    let head = fs::read_to_string(git_dir.join("HEAD")).ok()?;
+    let trimmed = head.trim();
+    if let Some(ref_rel) = trimmed.strip_prefix("ref:") {
+        let ref_rel = ref_rel.trim();
+        let loose = common_dir.join(ref_rel);
+        if let Ok(sha) = fs::read_to_string(loose) {
+            let s = sha.trim();
+            if s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Some(s.to_string());
+            }
+        }
+        if let Ok(packed) = fs::read_to_string(common_dir.join("packed-refs")) {
+            for line in packed.lines() {
+                if line.starts_with('#') || line.starts_with('^') {
+                    continue;
+                }
+                if let Some((sha, name)) = line.split_once(' ')
+                    && name.trim() == ref_rel
+                    && sha.len() == 40
+                    && sha.bytes().all(|b| b.is_ascii_hexdigit())
+                {
+                    return Some(sha.to_string());
+                }
+            }
+        }
+        return None;
+    }
+    if trimmed.len() == 40 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(trimmed.to_string())
+    } else {
+        None
     }
 }
 

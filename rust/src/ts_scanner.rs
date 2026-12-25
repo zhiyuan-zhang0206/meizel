@@ -347,6 +347,54 @@ impl LineTable {
     }
 }
 
+pub fn extract_ts_enums(path: &str, text: &str) -> Vec<String> {
+    if !text.contains("enum") {
+        return Vec::new();
+    }
+    let alloc = Allocator::default();
+    let st = SourceType::from_path(path).unwrap_or_default();
+    let ret = Parser::new(&alloc, text, st).parse();
+    let mut enums = BTreeSet::new();
+    for stmt in &ret.program.body {
+        match stmt {
+            Statement::TSEnumDeclaration(e) => {
+                enums.insert(e.id.name.to_string());
+            }
+            Statement::ExportNamedDeclaration(exp) => {
+                if let Some(Declaration::TSEnumDeclaration(e)) = &exp.declaration {
+                    enums.insert(e.id.name.to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+    enums.into_iter().collect()
+}
+
+pub fn scan_typescript_subset_from_texts(
+    universe: &Universe,
+    loaded_ts: &[(String, String)],
+    config: &TsConfig,
+    enum_defs: &FxHashMap<String, FxHashSet<String>>,
+) -> BTreeMap<String, FileScan> {
+    if loaded_ts.is_empty() {
+        return BTreeMap::new();
+    }
+    let resolver = TsResolverCtx::new(universe, config);
+    let results: Vec<(String, FileScan)> = loaded_ts
+        .par_iter()
+        .map(|(path, text)| {
+            let scan = scan_one_ts(path, text, config, &resolver, enum_defs);
+            (path.clone(), scan)
+        })
+        .collect();
+    let mut out = BTreeMap::new();
+    for (p, s) in results {
+        out.insert(p, s);
+    }
+    out
+}
+
 pub fn scan_typescript_files(
     universe: &Universe,
     paths: &[String],
@@ -355,7 +403,6 @@ pub fn scan_typescript_files(
     if paths.is_empty() {
         return Ok(BTreeMap::new());
     }
-    let resolver = TsResolverCtx::new(universe, config);
 
     let ts_texts: Vec<Result<(String, String), String>> = paths
         .par_iter()
@@ -375,43 +422,14 @@ pub fn scan_typescript_files(
     let enum_defs: FxHashMap<String, FxHashSet<String>> = loaded_ts
         .par_iter()
         .filter_map(|(path, text)| {
-            if !text.contains("enum ") {
-                return None;
-            }
-            let alloc = Allocator::default();
-            let st = SourceType::from_path(path).unwrap_or_default();
-            let ret = Parser::new(&alloc, text, st).parse();
-            let mut enums = FxHashSet::default();
-            for stmt in &ret.program.body {
-                match stmt {
-                    Statement::TSEnumDeclaration(e) => {
-                        enums.insert(e.id.name.to_string());
-                    }
-                    Statement::ExportNamedDeclaration(exp) => {
-                        if let Some(Declaration::TSEnumDeclaration(e)) = &exp.declaration {
-                            enums.insert(e.id.name.to_string());
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            (!enums.is_empty()).then(|| (path.clone(), enums))
+            let enums = extract_ts_enums(path, text);
+            (!enums.is_empty()).then(|| (path.clone(), enums.into_iter().collect()))
         })
         .collect();
 
-    let results: Vec<(String, FileScan)> = loaded_ts
-        .par_iter()
-        .map(|(path, text)| {
-            let scan = scan_one_ts(path, text, config, &resolver, &enum_defs);
-            (path.clone(), scan)
-        })
-        .collect();
-
-    let mut out = BTreeMap::new();
-    for (p, s) in results {
-        out.insert(p, s);
-    }
-    Ok(out)
+    Ok(scan_typescript_subset_from_texts(
+        universe, &loaded_ts, config, &enum_defs,
+    ))
 }
 
 fn scan_one_ts(

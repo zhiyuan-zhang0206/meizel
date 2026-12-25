@@ -26,11 +26,11 @@
 - `check.json`: full-repository `check` result and `.cache/meizel/budgets.md` snapshot.
 - `lanes.json`: derived static/native test lanes (`tests --lane static|native --json`).
 - `facts-out.json`: pre-rendered `facts --lang python --json` output for whole-repo queries.
-- `scans.json`: per-file Python `FileScan` entries reused for incremental `facts` runs.
+- `scans-v2/`: 16-shard compact binary cache (`index.bin` + `00.bin`..`0f.bin`, string-interned via `compact_bin.rs`) storing per-file Python (`FileScan` + cross-file `module_bindings` dependency list) and TypeScript (`FileScan` + exported `enum` names) entries reused for incremental `check` and `facts` runs whenever `check.json` misses.
 
-Every cache entry is keyed by schema version, executable `(size, mtime, ctime, ino)`, Git metadata (`index`, `HEAD`, `info/exclude`), tracked directory timestamps, and tracked file timestamps with a 2-second racy-timestamp SHA-256 content-hash guard. Writes use atomic sibling temp-file renames so concurrent invocations cannot observe partial files; corrupted files, read-only directories, and non-git directories are gracefully ignored or rebuilt.
+Every cache entry is keyed by schema version, executable `(size, mtime, ctime, ino)`, and content hashes: `check.json`, `lanes.json`, and `facts-out.json` check Git metadata (`index`, `HEAD`, `info/exclude`), tracked directory timestamps, and tracked file timestamps with a 2-second racy-timestamp SHA-256 content-hash guard, while `scans-v2/` validates policy, manifest, layout (`pyproject.toml` / `tsconfig.json` / `package.json`), ambient-source, and per-file signatures (with the same 2-second racy-timestamp SHA-256 guard, Python cross-file `module_bindings` invalidation, and TypeScript cross-file `enum` invalidation). Only dirty shards are rewritten on incremental edits. Writes use atomic sibling temp-file renames so concurrent invocations cannot observe partial files; corrupted files, read-only directories, and non-git directories are gracefully ignored or rebuilt.
 
-For `tests --lane`, both engines also fall back cleanly to filesystem traversal when `--repo` points at a non-git directory (including one nested inside a parent git checkout).
+For `tests --lane` and `facts --include-untracked`, both engines also fall back cleanly to filesystem traversal when `--repo` points at a non-git directory (including one nested inside a parent git checkout). `facts --lang python --include-untracked` includes non-ignored untracked `.py` files (via `git ls-files --cached --others --exclude-standard` inside git, or filesystem traversal outside git), accepts explicit untracked target paths, and bypasses `facts-out.json` and `scans-v2/` so untracked additions and deletions are never stale.
 
 ## Build & Verify
 
@@ -93,9 +93,9 @@ Downstream projects managed by `uv` can pin the prebuilt GitHub Release wheels d
 ```toml
 [dependency-groups]
 dev = [
-    "meizel @ https://github.com/zhiyuan-zhang0206/meizel/releases/download/v0.14.0/meizel-0.14.0-py3-none-macosx_11_0_arm64.whl ; sys_platform == 'darwin' and platform_machine == 'arm64'",
-    "meizel @ https://github.com/zhiyuan-zhang0206/meizel/releases/download/v0.14.0/meizel-0.14.0-py3-none-manylinux_2_28_x86_64.whl ; sys_platform == 'linux' and platform_machine == 'x86_64'",
-    "meizel @ https://github.com/zhiyuan-zhang0206/meizel/releases/download/v0.14.0/meizel-0.14.0-py3-none-manylinux_2_28_aarch64.whl ; sys_platform == 'linux' and platform_machine == 'aarch64'",
+    "meizel @ https://github.com/zhiyuan-zhang0206/meizel/releases/download/v0.16.0/meizel-0.16.0-py3-none-macosx_11_0_arm64.whl ; sys_platform == 'darwin' and platform_machine == 'arm64'",
+    "meizel @ https://github.com/zhiyuan-zhang0206/meizel/releases/download/v0.16.0/meizel-0.16.0-py3-none-manylinux_2_28_x86_64.whl ; sys_platform == 'linux' and platform_machine == 'x86_64'",
+    "meizel @ https://github.com/zhiyuan-zhang0206/meizel/releases/download/v0.16.0/meizel-0.16.0-py3-none-manylinux_2_28_aarch64.whl ; sys_platform == 'linux' and platform_machine == 'aarch64'",
 ]
 ```
 
@@ -103,7 +103,7 @@ To build from source instead (requires `rustc`/`cargo` >= 1.95), keep using the 
 
 ```toml
 [dependency-groups]
-dev = ["meizel @ git+https://github.com/zhiyuan-zhang0206/meizel@v0.14.0"]
+dev = ["meizel @ git+https://github.com/zhiyuan-zhang0206/meizel@v0.16.0"]
 ```
 
 ## De-Dual-Engine Deletion Checklist
@@ -143,13 +143,15 @@ Before deleting the remaining Python engine and Node bridge:
 
 ## Measured Benchmarks (4,683-file Python + TypeScript monorepo, with persistent scan cache)
 
-Uncontended wall-clock timings on a 4,683-file repository (`meizel-rs` outputs verified byte-for-byte identical across cold, warm, `--no-cache`, and Python runs):
+Uncontended wall-clock timings on a 4,683-file repository (`meizel-rs` outputs verified byte-for-byte identical across cold, incremental, warm, `--no-cache`, and Python runs; `scans-v2/` compact string-interned cache is 4.57 MB total across 16 shards plus a 387-byte `index.bin`, down from 20.74 MB single-file JSON):
 
-| Command | Python Cold | `meizel-rs` Cold | `meizel-rs` Warm | `meizel-rs` `--no-cache` | Warm vs Cold Speedup | Warm vs Python Speedup |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `check` | 6839.7 ms | 380.3 ms | **7.9 ms** | 238.2 ms | 48.2x | 865.8x |
-| `tests --lane static --json` | 3533.6 ms | 282.0 ms | **7.7 ms** | 238.8 ms | 36.5x | 458.9x |
-| `tests --lane native --json` | 3495.4 ms | 283.5 ms | **8.7 ms** | 245.7 ms | 32.6x | 401.8x |
-| `facts --lang python --json` | 4385.1 ms | 227.3 ms | **29.9 ms** | 169.8 ms | 7.6x | 146.7x |
-| `budgets check --json` | 418.9 ms | 68.3 ms | **64.3 ms** | 63.5 ms | 1.1x | 6.5x |
-| `policy show --json` | 81.5 ms | 4.1 ms | **3.4 ms** | 2.9 ms | 1.2x | 24.0x |
+| Command | Python Cold | `meizel-rs` Cold | `meizel-rs` 1-File Inc | `meizel-rs` Warm | `meizel-rs` `--no-cache` | Warm vs Cold Speedup | Warm vs Python Speedup |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `check` | 8283.8 ms | 273.6 ms | **161.3 ms** (TS) / **162.1 ms** (Py, 5-file) | **10.2 ms** | 238.7 ms | 26.8x | 812.1x |
+| `tests --lane static --json` | 3533.6 ms | 282.0 ms | — | **7.7 ms** | 238.8 ms | 36.5x | 458.9x |
+| `tests --lane native --json` | 3495.4 ms | 283.5 ms | — | **8.7 ms** | 245.7 ms | 32.6x | 401.8x |
+| `facts --lang python --json` | 4385.1 ms | 227.3 ms | — | **33.3 ms** | 169.8 ms | 6.8x | 131.7x |
+| `budgets check --json` | 418.9 ms | 68.3 ms | — | **64.3 ms** | 63.5 ms | 1.1x | 6.5x |
+| `policy show --json` | 81.5 ms | 4.1 ms | — | **3.4 ms** | 2.9 ms | 1.2x | 24.0x |
+
+Note on incremental `check` headroom: AST parsing of all 3,250 source files in parallel accounts for only ~77 ms (`238.7 ms - 161.3 ms`), while 1-file and 5-file incremental runs sit flat at ~161–162 ms because whole-repo `py_texts` reads, `python_sources` token scanning, and single-threaded `judge_facts` / `purity_diagnostics` / `python_rules` / `ledger::reconcile` still run over the full graph. Parallelizing those post-scan stages and caching per-file text summaries are natural follow-ups if sub-100 ms incremental `check` is needed.

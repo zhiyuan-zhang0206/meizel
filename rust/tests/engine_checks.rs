@@ -327,7 +327,7 @@ fn persistent_scan_cache_invalidates_corrupts_and_honors_no_cache() {
     let cold_check = repo.run(&["check"]);
     assert_eq!(cold_check.status.code(), Some(0));
     assert!(cache_dir.join("check.json").is_file());
-    assert!(cache_dir.join("scans.json").is_file());
+    assert!(cache_dir.join("scans-v2/index.bin").is_file());
     let warm_check = repo.run(&["check"]);
     assert_eq!(warm_check.stdout, cold_check.stdout);
     assert_eq!(warm_check.stderr, cold_check.stderr);
@@ -346,7 +346,13 @@ fn persistent_scan_cache_invalidates_corrupts_and_honors_no_cache() {
     assert_eq!(warm_lanes.stdout, cold_lanes.stdout);
 
     // Corrupted cache files are ignored and rebuilt.
-    for name in ["check.json", "facts-out.json", "scans.json", "lanes.json"] {
+    for name in [
+        "check.json",
+        "facts-out.json",
+        "lanes.json",
+        "scans-v2/index.bin",
+        "scans-v2/00.bin",
+    ] {
         fs::write(cache_dir.join(name), b"{corrupt garbage").unwrap();
     }
     assert_eq!(repo.run(&["check"]).status.code(), Some(0));
@@ -626,4 +632,434 @@ fn scan_cache_is_isolated_per_git_worktree() {
 
     drop(wt_guard);
     assert!(!wt_cache.exists());
+}
+
+fn assert_matches_no_cache(repo: &TempRepo, label: &str) {
+    let inc = repo.run(&["check"]);
+    let nc = repo.run(&["--no-cache", "check"]);
+    assert_eq!(
+        inc.status.code(),
+        nc.status.code(),
+        "{label}: exit mismatch"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&inc.stdout),
+        String::from_utf8_lossy(&nc.stdout),
+        "{label}: stdout mismatch"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&inc.stderr),
+        String::from_utf8_lossy(&nc.stderr),
+        "{label}: stderr mismatch"
+    );
+}
+
+#[test]
+fn incremental_check_handles_cross_file_racy_policy_manifest_and_shard_corrupt() {
+    let repo = TempRepo::new(
+        "inc-exact",
+        &[
+            (
+                "meizel.toml",
+                "[roles]\napplication = [\"pkg\", \"ui\"]\ntests = [\"tests\"]\n[uses]\n\"tests\" = [\"pkg\"]\n",
+            ),
+            (
+                "meizel.policy.toml",
+                "[languages]\nenabled = [\"python\", \"typescript\"]\n",
+            ),
+            ("pkg/__init__.py", ""),
+            (
+                "pkg/meizel.toml",
+                "exports = [\"a.py\", \"b.py\"]\npurity = \"strict\"\n",
+            ),
+            ("pkg/b.py", "VALUE = 1\n"),
+            ("pkg/a.py", "def run(x: int) -> int:\n    return x + 1\n"),
+            (
+                "tests/test_a.py",
+                "from unittest.mock import patch\nfrom pkg import b\n\ndef test_patch() -> None:\n    with patch.object(b, \"VALUE\", 2):\n        pass\n",
+            ),
+            (
+                "ui/tsconfig.json",
+                "{\"compilerOptions\":{\"target\":\"ES2022\",\"module\":\"ESNext\",\"moduleResolution\":\"bundler\"}}\n",
+            ),
+            ("ui/meizel.toml", "exports = [\"a.ts\", \"enums.ts\"]\n"),
+            (
+                "ui/enums.ts",
+                "export enum Color {\n  Red,\n  Blue,\n  Green,\n}\n",
+            ),
+            (
+                "ui/a.ts",
+                "import { Color } from \"./enums\";\nexport function isWarm(c: Color): boolean {\n  return c === Color.Red || c === Color.Blue;\n}\n",
+            ),
+        ],
+    );
+    let cache_dir = repo.0.join(".git/meizel-rs-cache-v1");
+    let scans_dir = cache_dir.join("scans-v2");
+
+    // Cold populate + exact parity.
+    assert_matches_no_cache(&repo, "cold");
+    assert!(scans_dir.join("index.bin").is_file());
+
+    // 1-file Python same-length racy-window edit.
+    fs::write(
+        repo.0.join("pkg/a.py"),
+        "def run(x: int) -> int:\n    return x + 2\n",
+    )
+    .unwrap();
+    assert_matches_no_cache(&repo, "py-racy-same-len");
+
+    // Cross-file Python module_bindings invalidation: rename VALUE -> OTHER in pkg/b.py
+    // without touching tests/test_a.py; check must report missing-patch-target.
+    fs::write(repo.0.join("pkg/b.py"), "OTHER = 1\n").unwrap();
+    let py_dep = repo.run(&["check"]);
+    assert_eq!(py_dep.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&py_dep.stdout).contains("[missing-patch-target]"));
+    assert_matches_no_cache(&repo, "py-cross-file-bindings");
+    fs::write(repo.0.join("pkg/b.py"), "VALUE = 1\n").unwrap();
+    assert_matches_no_cache(&repo, "py-cross-file-restored");
+
+    // TypeScript 1-file same-length edit + cross-file enum declaration removal.
+    fs::write(
+        repo.0.join("ui/a.ts"),
+        "import { Color } from \"./enums\";\nexport function isCool(c: Color): boolean {\n  return c === Color.Red || c === Color.Blue;\n}\n",
+    )
+    .unwrap();
+    assert_matches_no_cache(&repo, "ts-racy-same-len");
+
+    fs::write(
+        repo.0.join("ui/enums.ts"),
+        "export const Color = { Red: 0, Blue: 1, Green: 2 } as const;\nexport type Color = number;\n",
+    )
+    .unwrap();
+    assert_matches_no_cache(&repo, "ts-enum-removed");
+
+    // Manifest edit and policy edit invalidation.
+    fs::write(
+        repo.0.join("pkg/meizel.toml"),
+        "exports = [\"a.py\"]\npurity = \"strict\"\n",
+    )
+    .unwrap();
+    assert_matches_no_cache(&repo, "manifest-edit");
+
+    fs::write(
+        repo.0.join("meizel.policy.toml"),
+        "[languages]\nenabled = [\"python\", \"typescript\"]\n\n[ambient-readers.clock]\n",
+    )
+    .unwrap();
+    assert_matches_no_cache(&repo, "policy-edit");
+
+    // Add and delete tracked Python file.
+    fs::write(
+        repo.0.join("pkg/c.py"),
+        "import os\nX = os.environ.get('K')\n",
+    )
+    .unwrap();
+    run_git(&repo.0, &["add", "pkg/c.py"]);
+    let with_env = repo.run(&["check"]);
+    assert!(String::from_utf8_lossy(&with_env.stdout).contains("os.environ"));
+    assert_matches_no_cache(&repo, "py-file-added");
+    fs::remove_file(repo.0.join("pkg/c.py")).unwrap();
+    run_git(&repo.0, &["rm", "-q", "pkg/c.py"]);
+    assert_matches_no_cache(&repo, "py-file-deleted");
+
+    // Corrupt a single shard file and verify clean recovery with exact parity.
+    fs::write(
+        scans_dir.join("05.bin"),
+        b"MZCB\x01\xff\xff\xff\xff\xff\xff\xff",
+    )
+    .unwrap();
+    fs::remove_file(cache_dir.join("check.json")).unwrap();
+    assert_matches_no_cache(&repo, "single-shard-corrupt");
+
+    // Corrupt index.bin with wrong magic bytes and verify rebuild.
+    fs::write(scans_dir.join("index.bin"), b"BADHDR").unwrap();
+    fs::remove_file(cache_dir.join("check.json")).unwrap();
+    assert_matches_no_cache(&repo, "index-corrupt");
+
+    // Running `facts` first must not cause subsequent `check` to lose ambient-read diagnostics.
+    let amb_repo = TempRepo::new(
+        "facts-before-check",
+        &[
+            ("meizel.toml", "[roles]\napplication = [\"pkg\"]\n"),
+            ("meizel.policy.toml", "[ambient]\nsettings = [\"load()\"]\n"),
+            ("pkg/__init__.py", ""),
+            (
+                "pkg/meizel.toml",
+                "exports = [\"app.py\", \"cfg.py\"]\n\n[roots]\n\"__init__.py\" = { kinds = [\"settings\"], why = \"entry\" }\n\n[state]\n\"cfg.py\" = [\"settings\"]\n\n[uses]\n\"app.py\" = [\"cfg.py\"]\n",
+            ),
+            ("pkg/cfg.py", "def load() -> int:\n    return 1\n"),
+            (
+                "pkg/app.py",
+                "from pkg import cfg\n\ndef run() -> int:\n    return cfg.load()\n",
+            ),
+        ],
+    );
+    assert_eq!(
+        amb_repo
+            .run(&["facts", "--lang", "python", "--json"])
+            .status
+            .code(),
+        Some(0)
+    );
+    let chk = amb_repo.run(&["check"]);
+    assert_eq!(chk.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&chk.stdout).contains("[ambient-read]"),
+        "expected ambient-read after facts, got:\n{}",
+        String::from_utf8_lossy(&chk.stdout)
+    );
+    assert_matches_no_cache(&amb_repo, "facts-before-check");
+
+    // Standalone pyproject.toml edit invalidation.
+    let standalone = TempRepo::new(
+        "standalone-pyproject",
+        &[
+            ("meizel.toml", "[roles]\nstandalone = [\"sub\"]\n"),
+            (
+                "sub/pyproject.toml",
+                "[project]\nname = \"sub\"\nversion = \"0.1.0\"\n\n[tool.hatch.build.targets.wheel]\npackages = [\"subpkg\"]\n",
+            ),
+            ("sub/subpkg/__init__.py", ""),
+            ("sub/subpkg/a.py", "X = 1\n"),
+            ("sub/subpkg/b.py", "from subpkg.a import X\n"),
+        ],
+    );
+    assert_matches_no_cache(&standalone, "standalone-initial");
+    fs::write(
+        standalone.0.join("sub/pyproject.toml"),
+        "[project]\nname = \"sub\"\nversion = \"0.2.0\"\n\n[tool.hatch.build.targets.wheel]\npackages = [\"other\"]\n",
+    )
+    .unwrap();
+    let bad = standalone.run(&["check"]);
+    assert_eq!(bad.status.code(), Some(2));
+    assert_eq!(
+        bad.status.code(),
+        standalone.run(&["--no-cache", "check"]).status.code()
+    );
+}
+
+#[test]
+fn facts_include_untracked_respects_gitignore_non_git_and_bypasses_cache() {
+    let repo = TempRepo::new(
+        "facts-untracked",
+        &[
+            (".gitignore", "ignored_dir/\n*.ignored.py\n"),
+            ("meizel.toml", "[roles]\napplication = [\"pkg\"]\n"),
+            ("pkg/__init__.py", ""),
+            ("pkg/dep.py", "VALUE = 1\n"),
+            ("pkg/tracked.py", "from pkg.dep import VALUE\n"),
+        ],
+    );
+    let cache_dir = repo.0.join(".git/meizel-rs-cache-v1");
+    let baseline = repo.run(&["facts", "--lang", "python", "--json"]);
+    assert_eq!(baseline.status.code(), Some(0));
+    let base_val: serde_json::Value = serde_json::from_slice(&baseline.stdout).unwrap();
+    assert_eq!(
+        base_val["files"],
+        serde_json::json!(["pkg/__init__.py", "pkg/dep.py", "pkg/tracked.py"])
+    );
+
+    fs::write(
+        repo.0.join("pkg/new_untracked.py"),
+        "from typing import TYPE_CHECKING\nfrom pkg.dep import VALUE\nif TYPE_CHECKING:\n    pass\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.0.join("pkg/skip.ignored.py"),
+        "from pkg.dep import VALUE\n",
+    )
+    .unwrap();
+    fs::create_dir_all(repo.0.join("ignored_dir")).unwrap();
+    fs::write(repo.0.join("ignored_dir/secret.py"), "VALUE = 2\n").unwrap();
+
+    // Default stays tracked-only and rejects untracked targets.
+    let tracked_only = repo.run(&["facts", "--lang", "python", "--json"]);
+    assert_eq!(tracked_only.stdout, baseline.stdout);
+    let rejected = repo.run(&[
+        "facts",
+        "--lang",
+        "python",
+        "--json",
+        "pkg/new_untracked.py",
+    ]);
+    assert_eq!(rejected.status.code(), Some(2));
+
+    // --include-untracked includes non-ignored untracked files and allows explicit targets.
+    let with_untracked = repo.run(&["facts", "--lang", "python", "--include-untracked", "--json"]);
+    assert_eq!(with_untracked.status.code(), Some(0));
+    let val: serde_json::Value = serde_json::from_slice(&with_untracked.stdout).unwrap();
+    assert_eq!(
+        val["files"],
+        serde_json::json!([
+            "pkg/__init__.py",
+            "pkg/dep.py",
+            "pkg/new_untracked.py",
+            "pkg/tracked.py"
+        ])
+    );
+    assert!(
+        val["type_checking"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["path"] == "pkg/new_untracked.py" && row["line"] == 3)
+    );
+
+    let narrowed = repo.run(&[
+        "facts",
+        "--lang",
+        "python",
+        "--include-untracked",
+        "--json",
+        "pkg/new_untracked.py",
+    ]);
+    assert_eq!(narrowed.status.code(), Some(0));
+    let narrowed_val: serde_json::Value = serde_json::from_slice(&narrowed.stdout).unwrap();
+    assert_eq!(
+        narrowed_val["files"],
+        serde_json::json!(["pkg/new_untracked.py"])
+    );
+    assert_eq!(narrowed_val["facts"].as_array().unwrap().len(), 1);
+
+    // Ignored target stays rejected.
+    let ignored_target = repo.run(&[
+        "facts",
+        "--lang",
+        "python",
+        "--include-untracked",
+        "--json",
+        "pkg/skip.ignored.py",
+    ]);
+    assert_eq!(ignored_target.status.code(), Some(2));
+
+    // Deleting untracked file is immediately reflected (no stale cache).
+    fs::remove_file(repo.0.join("pkg/new_untracked.py")).unwrap();
+    let after_del = repo.run(&["facts", "--lang", "python", "--include-untracked", "--json"]);
+    assert_eq!(after_del.status.code(), Some(0));
+    assert_eq!(after_del.stdout, baseline.stdout);
+    // Tracked cache remains clean.
+    assert!(cache_dir.join("facts-out.json").is_file());
+
+    // Non-git directories outside and nested inside parent repo work cleanly.
+    let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let outside = std::env::temp_dir().join(format!(
+        "meizel-rs-facts-nongit-{}-{id}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&outside);
+    let nested = repo.0.join("nested_facts");
+    for base in [&outside, &nested] {
+        fs::create_dir_all(base.join("pkg")).unwrap();
+        fs::write(
+            base.join("meizel.toml"),
+            "[roles]\napplication = [\"pkg\"]\n",
+        )
+        .unwrap();
+        fs::write(base.join("pkg/__init__.py"), "").unwrap();
+        fs::write(base.join("pkg/dep.py"), "X = 1\n").unwrap();
+        fs::write(base.join("pkg/app.py"), "from pkg.dep import X\n").unwrap();
+        let out = Command::new(bin_path())
+            .arg("--repo")
+            .arg(base)
+            .args(["facts", "--lang", "python", "--include-untracked", "--json"])
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(
+            parsed["files"],
+            serde_json::json!(["pkg/__init__.py", "pkg/app.py", "pkg/dep.py"])
+        );
+    }
+    let _ = fs::remove_dir_all(&outside);
+}
+
+#[test]
+fn facts_explicit_target_invalidates_on_cross_file_dep_and_ts_tsconfig_variants() {
+    let repo = TempRepo::new(
+        "facts-target-deps",
+        &[
+            (
+                "meizel.toml",
+                "[roles]\napplication = [\"pkg\"]\ntests = [\"tests\"]\n",
+            ),
+            ("pkg/__init__.py", ""),
+            ("pkg/b.py", "VALUE = 1\n"),
+            (
+                "tests/test_target.py",
+                "from unittest.mock import patch\nfrom pkg import b\n\ndef test_p() -> None:\n    with patch.object(b, \"VALUE\", 3):\n        pass\n",
+            ),
+        ],
+    );
+    assert_eq!(
+        repo.run(&["facts", "--lang", "python", "--json"])
+            .status
+            .code(),
+        Some(0)
+    );
+    fs::write(repo.0.join("pkg/b.py"), "OTHER = 1\n").unwrap();
+    let updated = repo.run(&[
+        "facts",
+        "--lang",
+        "python",
+        "--json",
+        "tests/test_target.py",
+    ]);
+    let uncached = repo.run(&[
+        "--no-cache",
+        "facts",
+        "--lang",
+        "python",
+        "--json",
+        "tests/test_target.py",
+    ]);
+    assert_eq!(updated.status.code(), Some(0));
+    assert_eq!(updated.stdout, uncached.stdout);
+
+    // Verify tsconfig.base.json changes and `enum\n` declarations invalidate TS scans.
+    let ts_repo = TempRepo::new(
+        "ts-base-and-enum-ws",
+        &[
+            (
+                "meizel.policy.toml",
+                "[languages]\nenabled = [\"typescript\"]\n",
+            ),
+            (
+                "ui/tsconfig.base.json",
+                "{\"compilerOptions\":{\"baseUrl\":\".\",\"paths\":{\"@m/*\":[\"src/*\"]}}}\n",
+            ),
+            (
+                "ui/tsconfig.json",
+                "{\"extends\":\"./tsconfig.base.json\"}\n",
+            ),
+            ("ui/meizel.toml", "exports = [\"src/a.ts\", \"src/e.ts\"]\n"),
+            ("ui/src/e.ts", "export enum\nMode {\n  A,\n  B,\n}\n"),
+            (
+                "ui/src/a.ts",
+                "import { Mode } from \"@m/e\";\nexport function pick(m: Mode): boolean {\n  return m === Mode.A || m === Mode.B;\n}\n",
+            ),
+            (
+                "ui/alt/e.ts",
+                "export const Mode = { A: 0, B: 1 } as const;\nexport type Mode = number;\n",
+            ),
+        ],
+    );
+    assert_matches_no_cache(&ts_repo, "ts-base-initial");
+    fs::write(
+        ts_repo.0.join("ui/tsconfig.base.json"),
+        "{\"compilerOptions\":{\"baseUrl\":\".\",\"paths\":{\"@m/*\":[\"alt/*\"]}}}\n",
+    )
+    .unwrap();
+    assert_matches_no_cache(&ts_repo, "ts-base-changed");
+    fs::write(
+        ts_repo.0.join("ui/src/e.ts"),
+        "export const Mode = { A: 0, B: 1 } as const;\nexport type Mode = number;\n",
+    )
+    .unwrap();
+    assert_matches_no_cache(&ts_repo, "ts-enum-newline-removed");
 }

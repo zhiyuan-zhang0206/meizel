@@ -210,6 +210,16 @@ pub fn scan_python_source(
     sources: &Sources,
     shared: &ScannerShared,
 ) -> Result<FileScan, String> {
+    scan_python_source_with_deps(modules, path, source, sources, shared).map(|(scan, _)| scan)
+}
+
+pub fn scan_python_source_with_deps(
+    modules: &PythonModules<'_>,
+    path: &str,
+    source: &str,
+    sources: &Sources,
+    shared: &ScannerShared,
+) -> Result<(FileScan, Vec<String>), String> {
     let parsed = parse_module(source).map_err(|e| {
         let li = LineIndex::from_source_text(source);
         let line = li.line_index(e.location.start()).get();
@@ -218,7 +228,7 @@ pub fn scan_python_source(
     let line_index = LineIndex::from_source_text(source);
     let suite = parsed.suite();
     let walrus = source.contains(":=");
-    let ctx = modules.context(path);
+    let ctx = modules.context(path).with_dep_tracking();
     let package: Vec<String> = match path.rsplit_once('/') {
         Some((dir, _)) => dir.split('/').map(|s| s.to_string()).collect(),
         None => Vec::new(),
@@ -313,26 +323,30 @@ pub fn scan_python_source(
     let enum_subsets = scanner.purity.finalize_subsets();
     let entropy = scanner.entropy_finish();
 
-    Ok(FileScan {
-        path: path.to_string(),
-        language: Language::Python,
-        facts: unique_facts,
-        restricted: scanner.restricted,
-        patches: scanner.patches,
-        problems,
-        purity: scanner.purity.items,
-        enum_subsets,
-        ambient,
-        type_casts: scanner.type_casts,
-        any_collaborators: scanner.any_collaborators,
-        injected: scanner.injected,
-        python: Some(PythonExtra {
-            fixtures: scanner.fixtures,
-            imported: scanner.imported,
-            entropy,
-            type_checking: scanner.type_checking,
-        }),
-    })
+    let deps = scanner.ctx.take_bindings_deps();
+    Ok((
+        FileScan {
+            path: path.to_string(),
+            language: Language::Python,
+            facts: unique_facts,
+            restricted: scanner.restricted,
+            patches: scanner.patches,
+            problems,
+            purity: scanner.purity.items,
+            enum_subsets,
+            ambient,
+            type_casts: scanner.type_casts,
+            any_collaborators: scanner.any_collaborators,
+            injected: scanner.injected,
+            python: Some(PythonExtra {
+                fixtures: scanner.fixtures,
+                imported: scanner.imported,
+                entropy,
+                type_checking: scanner.type_checking,
+            }),
+        },
+        deps,
+    ))
 }
 
 fn header_line(
@@ -1471,10 +1485,7 @@ impl<'a, 'u> PyScanner<'a, 'u> {
         {
             return false;
         }
-        self.ctx
-            .modules
-            .module_bindings(file)
-            .is_imported_binding(name)
+        self.ctx.module_bindings(file).is_imported_binding(name)
     }
 
     fn patch_code(&self, dotted: &str) -> Code {
@@ -1543,7 +1554,7 @@ impl<'a, 'u> PyScanner<'a, 'u> {
         if file == self.path {
             return;
         }
-        let bindings = self.ctx.modules.module_bindings(&file);
+        let bindings = self.ctx.module_bindings(&file);
         for name in names {
             if bindings.provides(name)
                 || self
@@ -2046,7 +2057,7 @@ impl<'a, 'u> PyScanner<'a, 'u> {
         }
         let (owner, name) = dotted.rsplit_once('.')?;
         let file = self.ctx.resolve_module(owner)?.file?;
-        let read = self.ctx.modules.module_bindings(&file);
+        let read = self.ctx.module_bindings(&file);
         if let Some((_, val)) = read.strings.iter().find(|(n, _)| n == name) {
             return Some(val.clone());
         }
