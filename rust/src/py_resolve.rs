@@ -558,10 +558,7 @@ impl ScopeArena {
                     None
                 };
             }
-            match sc.parent {
-                Some(p) => scope_id = p,
-                None => return None,
-            }
+            scope_id = sc.parent?;
         }
     }
 
@@ -586,10 +583,7 @@ impl ScopeArena {
             return Some(ov);
         }
         while self.scopes[scope_id].is_class {
-            match self.scopes[scope_id].parent {
-                Some(p) => scope_id = p,
-                None => return None,
-            }
+            scope_id = self.scopes[scope_id].parent?;
         }
         Some(scope_id)
     }
