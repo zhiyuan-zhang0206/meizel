@@ -96,3 +96,9 @@ jobs:
             # shellcheck disable=SC2086
             MEIZEL_ENGINE=python uv run python -m meizel $args > "$PY_OUT" 2> "$PY_ERR"
             # shellcheck disable=SC2086
+            ./rust/target/release/meizel-rs $args > "$RS_OUT" 2> "$RS_ERR"
+            diff -u "$PY_OUT" "$RS_OUT"
+            diff -u "$PY_ERR" "$RS_ERR"
+          done
+          MEIZEL_ENGINE=rust uv run pytest -n auto
+
