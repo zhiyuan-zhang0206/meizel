@@ -13,6 +13,7 @@ jobs:
     runs-on: ubuntu-latest
     env:
       MEIZEL_ENGINE: python
+      PYTHONPATH: ${{ github.workspace }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -28,19 +29,21 @@ jobs:
           node-version: 22
       - name: Install
         run: |
-          uv sync --locked
+          uv sync --locked --no-install-project
           (cd toolchain && pnpm install --frozen-lockfile)
       - name: Ruff
-        run: uv run ruff check meizel && uv run ruff format --check meizel
+        run: uv run --no-sync ruff check meizel && uv run --no-sync ruff format --check meizel
       - name: Type check
-        run: uv run basedpyright meizel
+        run: uv run --no-sync basedpyright meizel
       - name: Self-check
-        run: uv run python -m meizel check
+        run: uv run --no-sync python -m meizel check
       - name: Tests
-        run: uv run pytest -n auto
+        run: uv run --no-sync pytest -n auto
 
   rust:
     runs-on: ubuntu-latest
+    env:
+      PYTHONPATH: ${{ github.workspace }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -62,11 +65,11 @@ jobs:
           workspaces: rust
       - name: Install Python & TS deps
         run: |
-          uv sync --locked
+          uv sync --locked --no-install-project
           (cd toolchain && pnpm install --frozen-lockfile)
       - name: Check generated Rust tables freshness
         run: |
-          uv run python -m meizel.language.python.export_rust_tables
+          uv run --no-sync python -m meizel.language.python.export_rust_tables
           git diff --exit-code rust/src/tables_gen.rs
       - name: Format
         working-directory: rust
@@ -79,7 +82,7 @@ jobs:
         run: cargo test
       - name: Build release
         working-directory: rust
-        run: cargo build --release
+        run: cargo build --release --locked
       - name: Parity check (Python vs Rust)
         run: |
           PY_OUT=$(mktemp); PY_ERR=$(mktemp); RS_OUT=$(mktemp); RS_ERR=$(mktemp)
@@ -94,11 +97,97 @@ jobs:
             "debt approved" \
             "debt propagation --top 10"; do
             # shellcheck disable=SC2086
-            MEIZEL_ENGINE=python uv run python -m meizel $args > "$PY_OUT" 2> "$PY_ERR"
+            MEIZEL_ENGINE=python uv run --no-sync python -m meizel $args > "$PY_OUT" 2> "$PY_ERR"
             # shellcheck disable=SC2086
             ./rust/target/release/meizel-rs $args > "$RS_OUT" 2> "$RS_ERR"
             diff -u "$PY_OUT" "$RS_OUT"
             diff -u "$PY_ERR" "$RS_ERR"
           done
-          MEIZEL_ENGINE=rust uv run pytest -n auto
+          MEIZEL_ENGINE=rust MEIZEL_RS_BIN="$PWD/rust/target/release/meizel-rs" uv run --no-sync pytest -n auto
 
+  wheel:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            target: aarch64-apple-darwin
+            manylinux: ""
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            manylinux: "2_28"
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            manylinux: "2_28"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.12"
+      - uses: PyO3/maturin-action@v1
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
+        with:
+          target: ${{ matrix.target }}
+          manylinux: ${{ matrix.manylinux }}
+          rust-toolchain: stable
+          args: --release --out dist --locked
+      - name: Inspect and smoke-test wheel without cargo
+        shell: bash
+        run: |
+          set -euo pipefail
+          wheel_count=$(find dist -maxdepth 1 -name '*.whl' | wc -l | tr -d ' ')
+          if [ "$wheel_count" -ne 1 ]; then
+            echo "ERROR: expected exactly 1 wheel in dist/, found $wheel_count" >&2
+            ls -la dist
+            exit 1
+          fi
+          WHEEL=$(find dist -maxdepth 1 -name '*.whl')
+          echo "Built wheel: $WHEEL"
+          uv run --no-project python - "$WHEEL" <<'PY'
+          import stat
+          import sys
+          import zipfile
+
+          wheel = sys.argv[1]
+          with zipfile.ZipFile(wheel) as zf:
+              names = zf.namelist()
+              scripts = [n for n in names if ".data/scripts/meizel-rs" in n]
+              assert len(scripts) == 1, f"expected 1 meizel-rs script, got {scripts}"
+              mode = zf.getinfo(scripts[0]).external_attr >> 16
+              assert mode & stat.S_IXUSR, f"{scripts[0]} is not executable (mode={oct(mode)})"
+              assert "meizel/api.py" in names, "missing meizel/api.py"
+              assert "meizel/entry.py" in names, "missing meizel/entry.py"
+              forbidden = [
+                  n for n in names
+                  if "/tests/" in n or n.startswith("rust/target/") or n.startswith(".git/")
+                  or "node_modules/" in n or n.startswith(".cache/")
+              ]
+              assert not forbidden, f"unexpected files in wheel: {forbidden[:10]}"
+              print(f"Verified {wheel}: {len(names)} entries, script={scripts[0]} mode={oct(mode)}")
+          PY
+          SMOKE_VENV="$RUNNER_TEMP/meizel-wheel-smoke"
+          rm -rf "$SMOKE_VENV"
+          uv venv --python 3.12 "$SMOKE_VENV"
+          uv pip install --python "$SMOKE_VENV/bin/python" "$WHEEL"
+          SMOKE_PATH="/usr/bin:/bin"
+          if env -i PATH="$SMOKE_PATH" sh -c 'command -v cargo' >/dev/null 2>&1; then
+            echo "ERROR: cargo unexpectedly present on $SMOKE_PATH" >&2
+            exit 1
+          fi
+          (
+            cd "$RUNNER_TEMP"
+            env -i PATH="$SMOKE_PATH" HOME="$RUNNER_TEMP" TMPDIR="$RUNNER_TEMP" \
+              MEIZEL_ENGINE=rust "$SMOKE_VENV/bin/python" -c 'import pathlib, sys; import meizel.entry as e; assert pathlib.Path(e.__file__).resolve().is_relative_to(pathlib.Path(sys.prefix).resolve()), e.__file__; b = e._find_rust_binary(); assert b is not None and b.resolve() == (pathlib.Path(sys.prefix) / "bin" / "meizel-rs").resolve(), b'
+            env -i PATH="$SMOKE_PATH" HOME="$RUNNER_TEMP" TMPDIR="$RUNNER_TEMP" \
+              MEIZEL_ENGINE=rust "$SMOKE_VENV/bin/python" -m meizel --repo "$GITHUB_WORKSPACE" check
+            env -i PATH="$SMOKE_PATH" HOME="$RUNNER_TEMP" TMPDIR="$RUNNER_TEMP" \
+              "$SMOKE_VENV/bin/meizel-rs" --help >/dev/null
+            env -i PATH="$SMOKE_PATH" HOME="$RUNNER_TEMP" TMPDIR="$RUNNER_TEMP" \
+              "$SMOKE_VENV/bin/python" -c "import meizel.api"
+            env -i PATH="$SMOKE_PATH" HOME="$RUNNER_TEMP" TMPDIR="$RUNNER_TEMP" \
+              MEIZEL_ENGINE=python "$SMOKE_VENV/bin/python" -m meizel --repo "$GITHUB_WORKSPACE" check
+          )

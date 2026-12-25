@@ -1,0 +1,180 @@
+name: release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-wheels:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            target: aarch64-apple-darwin
+            manylinux: ""
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            manylinux: "2_28"
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            manylinux: "2_28"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.12"
+      - uses: PyO3/maturin-action@v1
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
+        with:
+          target: ${{ matrix.target }}
+          manylinux: ${{ matrix.manylinux }}
+          rust-toolchain: stable
+          args: --release --out dist --locked
+      - name: Inspect and smoke-test wheel without cargo
+        shell: bash
+        run: |
+          set -euo pipefail
+          wheel_count=$(find dist -maxdepth 1 -name '*.whl' | wc -l | tr -d ' ')
+          if [ "$wheel_count" -ne 1 ]; then
+            echo "ERROR: expected exactly 1 wheel in dist/, found $wheel_count" >&2
+            ls -la dist
+            exit 1
+          fi
+          WHEEL=$(find dist -maxdepth 1 -name '*.whl')
+          echo "Built wheel: $WHEEL"
+          uv run --no-project python - "$WHEEL" <<'PY'
+          import stat
+          import sys
+          import zipfile
+
+          wheel = sys.argv[1]
+          with zipfile.ZipFile(wheel) as zf:
+              names = zf.namelist()
+              scripts = [n for n in names if ".data/scripts/meizel-rs" in n]
+              assert len(scripts) == 1, f"expected 1 meizel-rs script, got {scripts}"
+              mode = zf.getinfo(scripts[0]).external_attr >> 16
+              assert mode & stat.S_IXUSR, f"{scripts[0]} is not executable (mode={oct(mode)})"
+              assert "meizel/api.py" in names, "missing meizel/api.py"
+              assert "meizel/entry.py" in names, "missing meizel/entry.py"
+              forbidden = [
+                  n for n in names
+                  if "/tests/" in n or n.startswith("rust/target/") or n.startswith(".git/")
+                  or "node_modules/" in n or n.startswith(".cache/")
+              ]
+              assert not forbidden, f"unexpected files in wheel: {forbidden[:10]}"
+              print(f"Verified {wheel}: {len(names)} entries, script={scripts[0]} mode={oct(mode)}")
+          PY
+          SMOKE_VENV="$RUNNER_TEMP/meizel-wheel-smoke"
+          rm -rf "$SMOKE_VENV"
+          uv venv --python 3.12 "$SMOKE_VENV"
+          uv pip install --python "$SMOKE_VENV/bin/python" "$WHEEL"
+          SMOKE_PATH="/usr/bin:/bin"
+          if env -i PATH="$SMOKE_PATH" sh -c 'command -v cargo' >/dev/null 2>&1; then
+            echo "ERROR: cargo unexpectedly present on $SMOKE_PATH" >&2
+            exit 1
+          fi
+          (
+            cd "$RUNNER_TEMP"
+            env -i PATH="$SMOKE_PATH" HOME="$RUNNER_TEMP" TMPDIR="$RUNNER_TEMP" \
+              MEIZEL_ENGINE=rust "$SMOKE_VENV/bin/python" -c 'import pathlib, sys; import meizel.entry as e; assert pathlib.Path(e.__file__).resolve().is_relative_to(pathlib.Path(sys.prefix).resolve()), e.__file__; b = e._find_rust_binary(); assert b is not None and b.resolve() == (pathlib.Path(sys.prefix) / "bin" / "meizel-rs").resolve(), b'
+            env -i PATH="$SMOKE_PATH" HOME="$RUNNER_TEMP" TMPDIR="$RUNNER_TEMP" \
+              MEIZEL_ENGINE=rust "$SMOKE_VENV/bin/python" -m meizel --repo "$GITHUB_WORKSPACE" check
+            env -i PATH="$SMOKE_PATH" HOME="$RUNNER_TEMP" TMPDIR="$RUNNER_TEMP" \
+              "$SMOKE_VENV/bin/meizel-rs" --help >/dev/null
+            env -i PATH="$SMOKE_PATH" HOME="$RUNNER_TEMP" TMPDIR="$RUNNER_TEMP" \
+              "$SMOKE_VENV/bin/python" -c "import meizel.api"
+            env -i PATH="$SMOKE_PATH" HOME="$RUNNER_TEMP" TMPDIR="$RUNNER_TEMP" \
+              MEIZEL_ENGINE=python "$SMOKE_VENV/bin/python" -m meizel --repo "$GITHUB_WORKSPACE" check
+          )
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheels-${{ matrix.target }}
+          path: dist/*.whl
+          if-no-files-found: error
+
+  build-sdist:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.12"
+      - name: Build sdist
+        run: |
+          uvx --from 'maturin>=1.7,<2.0' maturin sdist --out dist
+          uv run --no-project python - <<'PY'
+          import glob
+          import tarfile
+
+          sdists = glob.glob("dist/*.tar.gz")
+          assert len(sdists) == 1, f"expected 1 sdist, got {sdists}"
+          with tarfile.open(sdists[0], "r:gz") as tf:
+              names = tf.getnames()
+              for required in ("pyproject.toml", "rust/Cargo.toml", "rust/Cargo.lock", "rust/src/main.rs", "meizel/api.py", "meizel/entry.py"):
+                  assert any(n.endswith("/" + required) for n in names), f"missing {required} in sdist"
+              forbidden = [
+                  n for n in names
+                  if "/rust/target/" in n or "/.git/" in n or "node_modules/" in n or "/.cache/" in n
+              ]
+              assert not forbidden, f"unexpected files in sdist: {forbidden[:10]}"
+              print(f"Verified {sdists[0]}: {len(names)} entries")
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sdist
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  release:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: [build-wheels, build-sdist]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.12"
+      - name: Verify tag matches package versions
+        run: |
+          uv run --no-project python - <<'PY'
+          import os
+          import tomllib
+          from pathlib import Path
+
+          tag = os.environ["GITHUB_REF_NAME"]
+          expected = tag.removeprefix("v")
+          py_ver = tomllib.loads(Path("pyproject.toml").read_text())["project"]["version"]
+          rs_ver = tomllib.loads(Path("rust/Cargo.toml").read_text())["package"]["version"]
+          assert py_ver == expected, f"pyproject.toml version {py_ver!r} != tag {expected!r}"
+          assert rs_ver == expected, f"rust/Cargo.toml version {rs_ver!r} != tag {expected!r}"
+          print(f"Verified tag {tag} matches pyproject.toml and rust/Cargo.toml ({expected})")
+          PY
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Generate SHA256SUMS.txt
+        working-directory: dist
+        run: |
+          sha256sum -- *.whl *.tar.gz > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          fail_on_unmatched_files: true
+          generate_release_notes: true

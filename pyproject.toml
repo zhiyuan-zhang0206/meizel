@@ -1,6 +1,6 @@
 [project]
 name = "meizel"
-version = "0.13.2"
+version = "0.14.0"
 description = "Locality rules for a repository: module manifests, ambient-state and purity checks, recorded debt, file budgets and test selection."
 readme = "README.md"
 requires-python = ">=3.12"
@@ -18,12 +18,15 @@ dev = [
 ]
 
 [build-system]
-requires = ["hatchling"]
-build-backend = "hatchling.build"
+requires = ["maturin>=1.7,<2.0"]
+build-backend = "maturin"
 
-[tool.hatch.build.targets.wheel]
-packages = ["meizel"]
-exclude = ["**/tests/**"]
+[tool.maturin]
+manifest-path = "rust/Cargo.toml"
+bindings = "bin"
+python-packages = ["meizel"]
+exclude = ["meizel/**/tests/**"]
+strip = true
 
 [tool.pytest.ini_options]
 testpaths = ["meizel"]

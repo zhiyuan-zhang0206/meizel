@@ -32,26 +32,65 @@ Notes:
 - `meizel/tests/languages/test_frontends.py::test_the_same_repository_without_the_policy_does_need_node` and `::test_comment_cache_preserves_warning_policy_and_prune` explicitly pin `MEIZEL_ENGINE=python` because they test Node-availability and CPython `CommentCache` / `SyntaxWarning` contracts that do not apply to `ruff_python_parser` / `oxc_parser`.
 - On repositories whose `pyproject.toml` lists a non-glob `testpaths` entry (such as `testpaths = ["meizel"]`), Python raises an uncaught `ValueError` (exit `1` traceback), whereas `meizel-rs` reports `meizel: unsupported pytest testpaths pattern: "..."` and exits `2`.
 
-## Packaging & Distribution Plan (`maturin` Binary Wheel)
+## Packaging & Distribution (`maturin` Binary Wheel)
 
-Currently `pyproject.toml` uses `hatchling` to package pure-Python modules, so users have to build `rust/target/release/meizel-rs` locally. To ship prebuilt native binaries with zero runtime Python dependencies (the same model used by `ruff`), switch to `maturin` with `bindings = "bin"`:
+`pyproject.toml` uses `maturin` with `bindings = "bin"` to package both the pure-Python `meizel` package (including `meizel.api` and the `MEIZEL_ENGINE=python` fallback) and the stripped `meizel-rs` binary in `<dist>.data/scripts/meizel-rs` with zero runtime Python dependencies (`dependencies = []`).
 
-```toml
-[build-system]
-requires = ["maturin>=1.8,<2.0"]
-build-backend = "maturin"
+### Binary Resolution Order (`meizel/entry.py`)
 
-[tool.maturin]
-manifest-path = "rust/Cargo.toml"
-bindings = "bin"
-python-packages = ["meizel"]
-exclude = ["meizel/**/tests/**"]
+`meizel/entry.py::resolve_rust_binary()` resolves `meizel-rs` in priority order:
+
+1. `MEIZEL_RS_BIN` explicit override (fails closed if set to a missing or non-executable path).
+2. `Path(sysconfig.get_path("scripts")) / "meizel-rs"` (wheel install).
+3. `Path(sys.executable).parent / "meizel-rs"` (venv / `uv` install fallback).
+4. `shutil.which("meizel-rs")` (system `PATH`).
+5. `<repo>/rust/target/release/meizel-rs` (in-tree development fallback).
+
+`MEIZEL_ENGINE=python` always bypasses `meizel-rs` even when the binary is installed alongside Python in `.venv/bin/meizel-rs`.
+
+### Local Wheel & Sdist Builds
+
+```sh
+MACOSX_DEPLOYMENT_TARGET=11.0 uvx --from 'maturin>=1.7,<2.0' maturin build --release --out dist --locked
+uvx --from 'maturin>=1.7,<2.0' maturin sdist --out dist
 ```
 
-Follow-up steps when enabling wheel publishing:
-1. Build wheels in CI across `aarch64-apple-darwin`, `x86_64-unknown-linux-gnu`, and `aarch64-unknown-linux-gnu` (plus sdist for source builds).
-2. Keep `meizel` zero-dependency at runtime (`dependencies = []`) and keep `MEIZEL_ENGINE` dispatch in `meizel/entry.py` while Python `meizel.api` callers remain.
-3. Add `sysconfig.get_path("scripts")` lookup in `meizel/entry.py::_find_rust_binary()` alongside `MEIZEL_RS_BIN`, the in-tree `rust/target/release/meizel-rs`, and `shutil.which("meizel-rs")`.
+On a source checkout without `cargo` installed, skip building the local project and run against the checkout directly:
+
+```sh
+uv sync --locked --no-install-project
+PYTHONPATH=. MEIZEL_ENGINE=python uv run --no-sync python -m meizel check
+```
+
+### Multi-Platform Releases (`.github/workflows/release.yml`)
+
+Pushing a tag `v<version>` matching `pyproject.toml` and `rust/Cargo.toml` triggers `.github/workflows/release.yml`, which builds, inspects, and smoke-tests (in a fresh `uv venv` with `cargo` stripped from `PATH`) wheels for:
+
+- `aarch64-apple-darwin` (`macos-15`, `MACOSX_DEPLOYMENT_TARGET=11.0`): `meizel-<version>-py3-none-macosx_11_0_arm64.whl`
+- `x86_64-unknown-linux-gnu` (`ubuntu-24.04`, `manylinux_2_28`): `meizel-<version>-py3-none-manylinux_2_28_x86_64.whl`
+- `aarch64-unknown-linux-gnu` (`ubuntu-24.04-arm`, `manylinux_2_28`): `meizel-<version>-py3-none-manylinux_2_28_aarch64.whl`
+
+It also builds the source distribution (`meizel-<version>.tar.gz`), generates `SHA256SUMS.txt`, and publishes all assets to the GitHub Release. Manual `workflow_dispatch` runs perform the full build and smoke-test matrix as artifacts without creating a release.
+
+### Downstream Consumption (Zero `cargo` Required)
+
+Downstream projects managed by `uv` can pin the prebuilt GitHub Release wheels directly by platform marker (`uv lock` records SHA-256 digests in `uv.lock`; for `pip --require-hashes`, copy digests from `SHA256SUMS.txt`):
+
+```toml
+[dependency-groups]
+dev = [
+    "meizel @ https://github.com/zhiyuan-zhang0206/meizel/releases/download/v0.14.0/meizel-0.14.0-py3-none-macosx_11_0_arm64.whl ; sys_platform == 'darwin' and platform_machine == 'arm64'",
+    "meizel @ https://github.com/zhiyuan-zhang0206/meizel/releases/download/v0.14.0/meizel-0.14.0-py3-none-manylinux_2_28_x86_64.whl ; sys_platform == 'linux' and platform_machine == 'x86_64'",
+    "meizel @ https://github.com/zhiyuan-zhang0206/meizel/releases/download/v0.14.0/meizel-0.14.0-py3-none-manylinux_2_28_aarch64.whl ; sys_platform == 'linux' and platform_machine == 'aarch64'",
+]
+```
+
+To build from source instead (requires `rustc`/`cargo` >= 1.95), keep using the git dependency:
+
+```toml
+[dependency-groups]
+dev = ["meizel @ git+https://github.com/zhiyuan-zhang0206/meizel@v0.14.0"]
+```
 
 ## De-Dual-Engine Deletion Checklist
 
