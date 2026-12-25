@@ -423,13 +423,94 @@ pub fn analyze(universe: &Universe, only: Option<&FxHashSet<String>>) -> Result<
     })
 }
 
-pub fn run_check(
+pub fn run_check_cached(
+    root: &std::path::Path,
+    cache: &crate::scan_cache::ScanCacheContext,
+) -> Option<(i32, Vec<String>, Vec<String>)> {
+    let res = crate::scan_cache::load_valid_check(cache, root)?;
+    if let Some(ref md) = res.budget_markdown {
+        let out_path = root.join(".cache/meizel/budgets.md");
+        if !out_path.is_file() {
+            let _ = out_path
+                .parent()
+                .map(std::fs::create_dir_all)
+                .unwrap_or(Ok(()))
+                .and_then(|()| std::fs::write(&out_path, md));
+        }
+    }
+    Some((res.exit_code, res.stdout, res.stderr))
+}
+
+pub fn save_check_cache(
+    universe: &Universe,
+    outcome: &CheckOutcome,
+    scans: &BTreeMap<String, FileScan>,
+    cache: &crate::scan_cache::ScanCacheContext,
+) {
+    if !cache.enabled {
+        return;
+    }
+    let dirs: Vec<String> = universe.dirs.iter().cloned().collect();
+    let budget_markdown =
+        std::fs::read_to_string(universe.root.join(".cache/meizel/budgets.md")).ok();
+    crate::scan_cache::save_check(
+        cache,
+        &universe.root,
+        &dirs,
+        &universe.files_sorted,
+        crate::scan_cache::CachedCheckResult {
+            exit_code: outcome.exit_code,
+            stdout: outcome.stdout.clone(),
+            stderr: outcome.stderr.clone(),
+            budget_markdown,
+        },
+    );
+    let (policy_hash, manifests_hash) = crate::cmd_facts::hash_policy_and_manifests(universe);
+    let layout_hash = crate::cmd_facts::hash_py_layout(universe);
+    let saved_at_ns = crate::scan_cache::now_ns();
+    let py_scans: BTreeMap<String, crate::scan_cache::CachedPyScan> = scans
+        .iter()
+        .filter(|(_, s)| s.language == Language::Python)
+        .filter_map(|(path, scan)| {
+            let full = universe.root.join(path);
+            let sig = crate::scan_cache::file_sig(&full)?;
+            let sha256 = if sig.mtime_ns() >= saved_at_ns - 2_000_000_000 {
+                crate::scan_cache::sha256_file(&full).unwrap_or_default()
+            } else {
+                String::new()
+            };
+            Some((
+                path.clone(),
+                crate::scan_cache::CachedPyScan {
+                    sig,
+                    sha256,
+                    scan: scan.clone(),
+                },
+            ))
+        })
+        .collect();
+    if let Some(entry) = crate::scan_cache::new_scans_entry(
+        &universe.root,
+        &dirs,
+        &universe.files_sorted,
+        crate::scan_cache::ScansPayload {
+            policy_sha256: policy_hash,
+            manifests_sha256: manifests_hash,
+            py_layout_sha256: layout_hash,
+            py_scans,
+        },
+    ) {
+        crate::scan_cache::save_scans(cache, &entry);
+    }
+}
+
+pub fn run_check_with_scans(
     universe: &Universe,
     targets: &[String],
     only: Option<&FxHashSet<String>>,
     limit: Option<usize>,
     budget_inputs: &[String],
-) -> Result<CheckOutcome, String> {
+) -> Result<(CheckOutcome, BTreeMap<String, FileScan>), String> {
     let analysis = analyze(universe, only)?;
     let Analysis {
         manifests,
@@ -628,11 +709,14 @@ pub fn run_check(
         .collect();
     facts_full.sort();
 
-    Ok(CheckOutcome {
-        exit_code,
-        stdout,
-        stderr,
-        parity,
-        facts_full,
-    })
+    Ok((
+        CheckOutcome {
+            exit_code,
+            stdout,
+            stderr,
+            parity,
+            facts_full,
+        },
+        scans,
+    ))
 }

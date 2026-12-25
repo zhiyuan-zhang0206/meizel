@@ -91,15 +91,24 @@ jobs:
             "reachability" \
             "reachability --json" \
             "roles check" \
+            "policy show --json" \
+            "budgets check --json" \
+            "facts --lang python --json" \
             "comments corpus --format jsonl" \
             "debt" \
             "debt --json" \
             "debt approved" \
             "debt propagation --top 10"; do
+            PY_RC=0
+            RS_RC=0
             # shellcheck disable=SC2086
-            MEIZEL_ENGINE=python uv run --no-sync python -m meizel $args > "$PY_OUT" 2> "$PY_ERR"
+            MEIZEL_ENGINE=python uv run --no-sync python -m meizel $args > "$PY_OUT" 2> "$PY_ERR" || PY_RC=$?
             # shellcheck disable=SC2086
-            ./rust/target/release/meizel-rs $args > "$RS_OUT" 2> "$RS_ERR"
+            ./rust/target/release/meizel-rs $args > "$RS_OUT" 2> "$RS_ERR" || RS_RC=$?
+            test "$PY_RC" -eq "$RS_RC"
+            if [ "$args" != "budgets check --json" ]; then
+              test "$PY_RC" -eq 0
+            fi
             diff -u "$PY_OUT" "$RS_OUT"
             diff -u "$PY_ERR" "$RS_ERR"
           done

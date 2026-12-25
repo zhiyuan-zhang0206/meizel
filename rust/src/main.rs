@@ -1,6 +1,7 @@
 mod budgets;
 mod cmd_comments;
 mod cmd_debt;
+mod cmd_facts;
 mod cmd_policy;
 mod cmd_query;
 mod cmd_sync;
@@ -14,12 +15,14 @@ mod manifest;
 mod model;
 mod policy;
 mod py_ambient;
+mod py_json;
 mod py_judge;
 mod py_purity;
 mod py_resolve;
 mod py_scanner;
 mod roles;
 mod rule;
+mod scan_cache;
 mod tables;
 #[allow(dead_code)]
 #[rustfmt::skip]
@@ -54,6 +57,10 @@ struct Cli {
     /// Worker threads for parsing (default: rayon automatic / up to CPU count)
     #[arg(long, global = true)]
     jobs: Option<usize>,
+
+    /// Disable persistent scan cache
+    #[arg(long = "no-cache", global = true)]
+    no_cache: bool,
 
     #[command(subcommand)]
     command: Commands,
@@ -146,6 +153,19 @@ enum Commands {
     Policy {
         #[command(subcommand)]
         mode: PolicySubcommand,
+    },
+    /// File-line and directory-entry budgets
+    Budgets {
+        #[command(subcommand)]
+        mode: BudgetsSubcommand,
+    },
+    /// Export resolved per-file facts as JSON
+    Facts {
+        #[arg(long, value_parser = ["python"])]
+        lang: String,
+        paths: Vec<String>,
+        #[arg(long = "json")]
+        as_json: bool,
     },
     /// The declared top-level packages and their copies
     Roles {
@@ -297,6 +317,25 @@ enum PolicySubcommand {
         #[arg(long)]
         against: String,
     },
+    Show {
+        #[arg(long = "json")]
+        as_json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum BudgetsSubcommand {
+    Check {
+        paths: Vec<String>,
+        #[arg(long = "changed", default_values_t = Vec::<String>::new())]
+        changed: Vec<String>,
+        #[arg(long = "changed-files")]
+        changed_files: Option<String>,
+        #[arg(long = "structure-dir", default_values_t = Vec::<String>::new())]
+        structure_dir: Vec<String>,
+        #[arg(long = "json")]
+        as_json: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -398,6 +437,63 @@ fn run() -> Result<i32, String> {
         Some(_) => base.clone(),
         None => Universe::git_toplevel(&base).map_err(|e| e.to_string())?,
     };
+    let cache = scan_cache::ScanCacheContext::open(&root, cli.no_cache);
+
+    // Fast paths that avoid spawning `git ls-files -z` when non-git or cache-satisfied.
+    match &cli.command {
+        Commands::Tests {
+            lane,
+            changed,
+            changed_files,
+            base_ref,
+            as_json,
+        } => {
+            let opts = TestsOpts {
+                lane: lane.clone(),
+                changed: changed.clone(),
+                changed_files: changed_files.clone(),
+                base_ref: base_ref.clone(),
+                as_json: *as_json,
+            };
+            return Ok(emit_tuple(cmd_tests::run_tests_fast(
+                &root, &base, &opts, &cache,
+            )?));
+        }
+        Commands::Policy {
+            mode: PolicySubcommand::Show { as_json },
+        } => {
+            return Ok(emit_tuple(cmd_policy::run_policy_show(&root, *as_json)?));
+        }
+        Commands::Check {
+            paths,
+            budget_input,
+            limit,
+            changed,
+            dump_json,
+            dump_facts,
+        } if paths.is_empty()
+            && changed.is_none()
+            && limit.is_none()
+            && budget_input.is_empty()
+            && !*dump_json
+            && dump_facts.is_none() =>
+        {
+            if let Some(hit) = engine::run_check_cached(&root, &cache) {
+                return Ok(emit_tuple(hit));
+            }
+        }
+        Commands::Facts {
+            lang,
+            paths,
+            as_json,
+        } if lang == "python" && paths.is_empty() && *as_json && cache.enabled => {
+            if let Some(output_json) = scan_cache::load_valid_facts_out(&cache, &root) {
+                return Ok(emit_tuple((0, vec![output_json], Vec::new())));
+            }
+        }
+        _ => {}
+    }
+
     let universe = Universe::from_repo(&root).map_err(|e| e.to_string())?;
 
     match cli.command {
@@ -435,8 +531,22 @@ fn run() -> Result<i32, String> {
                     return Err(format!("{raw}: not a tracked file or directory"));
                 }
             }
-            let outcome =
-                engine::run_check(&universe, &targets, only.as_ref(), limit, &budget_input)?;
+            let (outcome, scans) = engine::run_check_with_scans(
+                &universe,
+                &targets,
+                only.as_ref(),
+                limit,
+                &budget_input,
+            )?;
+            if targets.is_empty()
+                && only.is_none()
+                && limit.is_none()
+                && budget_input.is_empty()
+                && !dump_json
+                && dump_facts.is_none()
+            {
+                engine::save_check_cache(&universe, &outcome, &scans, &cache);
+            }
             if let Some(ref fpath) = dump_facts {
                 let data = serde_json::to_string(&outcome.facts_full).map_err(|e| e.to_string())?;
                 std::fs::write(fpath, data)
@@ -471,22 +581,7 @@ fn run() -> Result<i32, String> {
             }
             Ok(0)
         }
-        Commands::Tests {
-            lane,
-            changed,
-            changed_files,
-            base_ref,
-            as_json,
-        } => {
-            let opts = TestsOpts {
-                lane,
-                changed,
-                changed_files,
-                base_ref,
-                as_json,
-            };
-            Ok(emit_tuple(cmd_tests::run_tests(&universe, &base, &opts)?))
-        }
+        Commands::Tests { .. } => unreachable!("handled by fast path above"),
         Commands::Sync {
             prune,
             declare,
@@ -685,8 +780,55 @@ fn run() -> Result<i32, String> {
             let (m, against) = match mode {
                 PolicySubcommand::Diff { against } => ("diff", against),
                 PolicySubcommand::Surface { against } => ("surface", against),
+                PolicySubcommand::Show { .. } => unreachable!("handled by fast path above"),
             };
             Ok(emit_tuple(cmd_policy::run_policy(&universe, m, &against)?))
+        }
+        Commands::Budgets { mode } => match mode {
+            BudgetsSubcommand::Check {
+                paths,
+                changed,
+                changed_files,
+                structure_dir,
+                as_json,
+            } => {
+                let mut changed_raw = changed;
+                if let Some(cf) = changed_files {
+                    let text = std::fs::read_to_string(base.join(&cf))
+                        .map_err(|e| format!("{cf}: cannot read changed-files list: {e}"))?;
+                    for line in text.lines() {
+                        let t = line.trim();
+                        if !t.is_empty() {
+                            changed_raw.push(t.to_string());
+                        }
+                    }
+                }
+                let changed_set: FxHashSet<String> = changed_raw
+                    .iter()
+                    .map(|raw| relative_target(&root, &base, raw))
+                    .collect::<Result<_, _>>()?;
+                Ok(emit_tuple(budgets::run_budgets_check(
+                    &universe,
+                    &base,
+                    &paths,
+                    &changed_set,
+                    &structure_dir,
+                    as_json,
+                )?))
+            }
+        },
+        Commands::Facts {
+            lang,
+            paths,
+            as_json,
+        } => {
+            let targets: Vec<String> = paths
+                .iter()
+                .map(|raw| relative_target(&root, &base, raw))
+                .collect::<Result<_, _>>()?;
+            Ok(emit_tuple(cmd_facts::run_facts(
+                &universe, &lang, &targets, as_json, &cache,
+            )?))
         }
         Commands::Roles { mode } => {
             let (m, names) = match mode {

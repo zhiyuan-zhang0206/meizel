@@ -6,6 +6,8 @@
 
 from __future__ import annotations
 
+import json
+import posixpath
 from collections.abc import Collection
 from pathlib import Path
 
@@ -13,7 +15,7 @@ from meizel.budgets import budget_plans, directory_budget
 from meizel.checkout import GitRepo, source_tree
 from meizel.lint_common import python_files, read_utf8_text
 
-__all__ = ["budget_files", "check"]
+__all__ = ["budget_files", "check", "check_report", "run_budgets_check"]
 
 
 # The existing Python files of the file budget's scope: each target narrowed to the structure
@@ -64,3 +66,82 @@ def check(
         budget_plans.judged_directories(children, directory_targets, repo_root),
         changed,
     )
+
+
+def _lexical_target(base: Path, raw: str) -> Path:
+    # Keep symlinks lexical without reading process cwd (matching `code_structure.py::_budget_scopes`).
+    joined = Path(raw) if Path(raw).is_absolute() else base / raw
+    return Path(posixpath.normpath(joined.as_posix()))
+
+
+# Structured JSON report for `meizel budgets check`: reuses `budget_files`, `tracked_children`,
+# `judged_directories`, and `ceiling_report` so violations and warnings match `check` verbatim.
+def check_report(
+    base: Path,
+    raw_paths: Collection[str],
+    repo_root: Path,
+    structure_dirs: tuple[str, ...],
+    *,
+    changed: Collection[str] = frozenset(),
+) -> dict[str, object]:
+    if raw_paths:
+        selected = [_lexical_target(base, raw) for raw in raw_paths]
+        targets, directory_targets = selected, selected
+    else:
+        targets = [repo_root / name for name in structure_dirs]
+        directory_targets = [repo_root]
+    tree = source_tree(repo_root)
+    texts: dict[Path, str] = {}
+    for path in sorted(budget_files(targets, repo_root, structure_dirs)):
+        text = read_utf8_text(tree, path)
+        if text is None:
+            continue
+        texts[path] = text
+    children = budget_plans.tracked_children(GitRepo(repo_root).run_text("ls-files", "-z"))
+    judged = budget_plans.judged_directories(children, directory_targets, repo_root)
+    violations, warnings = budget_plans.ceiling_report(texts, repo_root, judged, changed)
+    files = sorted(
+        (
+            {
+                "lines": len(text.splitlines()),
+                "path": path.relative_to(repo_root).as_posix()
+                if path.is_relative_to(repo_root)
+                else path.as_posix(),
+            }
+            for path, text in texts.items()
+        ),
+        key=lambda item: str(item["path"]),
+    )
+    return {
+        "directory_ceiling": budget_plans.DIRECTORY_CEILING,
+        "files": files,
+        "hard_ceiling": budget_plans.HARD_CEILING,
+        "ok": not violations,
+        "structure_dirs": list(structure_dirs),
+        "tracked_directories": dict(sorted(judged.items())),
+        "violations": violations,
+        "warnings": warnings,
+    }
+
+
+def run_budgets_check(
+    base: Path,
+    raw_paths: Collection[str],
+    repo_root: Path,
+    structure_dirs: tuple[str, ...],
+    *,
+    changed: Collection[str],
+    as_json: bool,
+) -> tuple[int, list[str]]:
+    report = check_report(base, raw_paths, repo_root, structure_dirs, changed=changed)
+    exit_code = 0 if report["ok"] else 1
+    if as_json:
+        return exit_code, [json.dumps(report, indent=2, sort_keys=True)]
+    warnings = report["warnings"]
+    violations = report["violations"]
+    lines: list[str] = []
+    if isinstance(warnings, list):
+        lines.extend(item for item in warnings if isinstance(item, str))
+    if isinstance(violations, list):
+        lines.extend(item for item in violations if isinstance(item, str))
+    return exit_code, lines

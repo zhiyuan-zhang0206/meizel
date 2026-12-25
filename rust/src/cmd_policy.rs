@@ -1,7 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::Path;
 
 use crate::manifest::{Manifest, load_manifests};
 use crate::model::{OS_KINDS, py_repr};
+use crate::py_json::{PyJson, format_pretty};
 use crate::universe::{MANIFEST, Universe};
 
 pub(crate) const POLICY: &str = "meizel.policy.toml";
@@ -1330,6 +1333,175 @@ impl Surface {
         }
         format!("{}\n", body.join("\n").trim_end())
     }
+}
+
+fn nested_reasons_json(entries: &BTreeMap<(String, String), BTreeMap<String, String>>) -> PyJson {
+    let mut rules: BTreeMap<String, BTreeMap<String, PyJson>> = BTreeMap::new();
+    for ((rule, section), map) in entries {
+        let mut inner = BTreeMap::new();
+        for (k, v) in map {
+            inner.insert(k.clone(), PyJson::Str(v.clone()));
+        }
+        rules
+            .entry(rule.clone())
+            .or_default()
+            .insert(section.clone(), PyJson::Obj(inner));
+    }
+    PyJson::Obj(
+        rules
+            .into_iter()
+            .map(|(r, s)| (r, PyJson::Obj(s)))
+            .collect(),
+    )
+}
+
+fn nested_names_json(entries: &BTreeMap<(String, String), Vec<String>>) -> PyJson {
+    let mut rules: BTreeMap<String, BTreeMap<String, PyJson>> = BTreeMap::new();
+    for ((rule, section), vals) in entries {
+        rules.entry(rule.clone()).or_default().insert(
+            section.clone(),
+            PyJson::Arr(vals.iter().cloned().map(PyJson::Str).collect()),
+        );
+    }
+    PyJson::Obj(
+        rules
+            .into_iter()
+            .map(|(r, s)| (r, PyJson::Obj(s)))
+            .collect(),
+    )
+}
+
+/// Validates and renders `root/meizel.policy.toml` (matching Python `run_policy_show`).
+pub fn run_policy_show(
+    root: &Path,
+    as_json: bool,
+) -> Result<(i32, Vec<String>, Vec<String>), String> {
+    let path = root.join(POLICY);
+    let present = path.is_file();
+    let policy = if present {
+        let text = fs::read_to_string(&path).map_err(|e| format!("{POLICY}: {e}"))?;
+        let (parsed, problems) = parse_policy_full(&text, false);
+        if let Some(first) = problems.first() {
+            return Err(format!("{POLICY}: {first}"));
+        }
+        parsed
+    } else {
+        PolicyFull::default()
+    };
+    let mut default_arguments = policy.default_arguments.clone();
+    default_arguments.sort();
+    let mut state_kinds = policy.state_kinds.clone();
+    state_kinds.sort();
+
+    if as_json {
+        let mut obj = BTreeMap::new();
+        obj.insert(
+            "default_arguments".to_string(),
+            PyJson::Arr(default_arguments.into_iter().map(PyJson::Str).collect()),
+        );
+        obj.insert(
+            "dynamic_attrs".to_string(),
+            PyJson::Obj(
+                policy
+                    .dynamic_attrs
+                    .into_iter()
+                    .map(|(k, v)| (k, PyJson::Str(v)))
+                    .collect(),
+            ),
+        );
+        obj.insert(
+            "external".to_string(),
+            PyJson::Obj(
+                policy
+                    .external
+                    .into_iter()
+                    .map(|(k, v)| (k, PyJson::Str(v)))
+                    .collect(),
+            ),
+        );
+        obj.insert("listed".to_string(), nested_reasons_json(&policy.listed));
+        obj.insert(
+            "loads".to_string(),
+            PyJson::Obj(
+                policy
+                    .loads
+                    .into_iter()
+                    .map(|(k, vs)| (k, PyJson::Arr(vs.into_iter().map(PyJson::Str).collect())))
+                    .collect(),
+            ),
+        );
+        obj.insert("named".to_string(), nested_names_json(&policy.named));
+        obj.insert("present".to_string(), PyJson::Bool(present));
+        obj.insert(
+            "sections".to_string(),
+            PyJson::Obj(
+                policy
+                    .sections
+                    .into_iter()
+                    .map(|(r, secs)| {
+                        (
+                            r,
+                            PyJson::Obj(
+                                secs.into_iter()
+                                    .map(|(s, sh)| (s, PyJson::Str(sh.as_str().to_string())))
+                                    .collect(),
+                            ),
+                        )
+                    })
+                    .collect(),
+            ),
+        );
+        obj.insert(
+            "state_kinds".to_string(),
+            PyJson::Arr(state_kinds.into_iter().map(PyJson::Str).collect()),
+        );
+        obj.insert("unless".to_string(), nested_reasons_json(&policy.unless));
+        return Ok((0, vec![format_pretty(&PyJson::Obj(obj))], Vec::new()));
+    }
+
+    if !present {
+        return Ok((0, vec!["(no meizel.policy.toml)".to_string()], Vec::new()));
+    }
+    let mut lines = Vec::new();
+    for (p, r) in &policy.external {
+        lines.push(format!("[external] {p} = {r}"));
+    }
+    for (p, r) in &policy.dynamic_attrs {
+        lines.push(format!("[dynamic-attrs] {p} = {r}"));
+    }
+    for (p, targets) in &policy.loads {
+        lines.push(format!("[loads] {p} = [{}]", targets.join(", ")));
+    }
+    for name in &default_arguments {
+        lines.push(format!("[default-arguments] {name}"));
+    }
+    for (rule, secs) in &policy.sections {
+        for (sec, shape) in secs {
+            lines.push(format!("[sections.{rule}] {sec} = {}", shape.as_str()));
+        }
+    }
+    for kind in &state_kinds {
+        lines.push(format!("[ambient] {kind}"));
+    }
+    for ((rule, sec), entries) in &policy.listed {
+        for (name, reason) in entries {
+            lines.push(format!("[{rule}.{sec}] {name} = {reason}"));
+        }
+    }
+    for ((rule, sec), entries) in &policy.unless {
+        for (name, param) in entries {
+            lines.push(format!("[{rule}.{sec} unless] {name} = unless {param}"));
+        }
+    }
+    for ((rule, sec), names) in &policy.named {
+        for name in names {
+            lines.push(format!("[{rule}.{sec}] {name}"));
+        }
+    }
+    if lines.is_empty() {
+        lines.push("(empty policy)".to_string());
+    }
+    Ok((0, lines, Vec::new()))
 }
 
 /// Returns Ok((exit_code, stdout_lines, stderr_lines)) for `meizel policy {diff,surface}`.

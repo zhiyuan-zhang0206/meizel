@@ -24,6 +24,9 @@ scanning below for setup and coverage.
 
 ```
 python -m meizel check [paths... | --changed files...] [--limit N] [--budget-input snapshot.json]
+python -m meizel budgets check [paths...] [--changed file]... [--changed-files file] [--structure-dir dir]... [--json]
+python -m meizel facts --lang python [paths...] [--json]
+python -m meizel policy show [--json] | diff --against <ref> | surface --against <ref>
 python -m meizel debt [--json] | record <paths...> | prune | carry | diff --against <ref> --on-growth fail|warn
 python -m meizel explain <path>
 python -m meizel impacted [--python] [paths...]
@@ -32,13 +35,22 @@ python -m meizel bootstrap --out <dir>
 python -m meizel roles list <role>... | projects | check | write
 ```
 
-`--repo <root>` selects another checkout; `--jobs N` sets parser processes. Exit codes: 0 clean, 1 violations, 2 the tool failed.
+`--repo <root>` selects another checkout; `--jobs N` sets parser processes; `--no-cache` disables persistent scan caches. Exit codes: 0 clean, 1 violations, 2 the tool failed.
 
 ## Commands
 
 - `check` is the gate over the whole graph; `paths` narrow what is reported.
   Each diagnostic gives `file:line`, the fact edge, the judging directory `L`,
   and the manifest line to add or public door to use. `check --changed files...` judges only those files.
+- `budgets check` evaluates the file-line (`1000`) and directory-entry (`20`) budgets
+  (with `--json` emitting `directory_ceiling`, `files`, `hard_ceiling`, `ok`,
+  `structure_dirs`, `tracked_directories`, `violations`, and `warnings`).
+- `facts --lang python` exports resolved per-file Python facts (`src`, `dst`,
+  `line`, `kind`, `names`, `detail`) and `if TYPE_CHECKING:` scope entries (`--json`),
+  exiting `2` when policy or manifests contain syntax errors.
+- `policy show` parses and validates `meizel.policy.toml` (including `[sections]`,
+  `[ambient]`, and rule tables); `--json` emits the normalized policy object and
+  exits `2` on malformed policy.
 - `debt` manages recorded violations, a per-directory baseline that may only
   shrink: [recorded debt](debt/debt.md).
 - `explain` shows graph edges and bounded [Python source evidence](explain.md).

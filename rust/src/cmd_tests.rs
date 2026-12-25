@@ -210,11 +210,154 @@ pub enum TestCacheCmd {
     },
 }
 
-/// Returns Ok((exit_code, stdout_lines, stderr_lines)) for `meizel tests`.
-pub fn run_tests(
+/// Returns Ok((exit_code, stdout_lines, stderr_lines)) for `meizel tests` using the
+/// stat-verified fast lanes cache before touching git or SQLite.
+pub fn run_tests_fast(
+    root: &Path,
+    base: &Path,
+    opts: &TestsOpts,
+    cache: &crate::scan_cache::ScanCacheContext,
+) -> Result<(i32, Vec<String>, Vec<String>), String> {
+    if opts.lane.is_none() && opts.changed.is_none() && opts.changed_files.is_none() {
+        return Err("tests requires --lane, --changed, or --changed-files".to_string());
+    }
+    if let Some(ref lane) = opts.lane
+        && lane != "static"
+        && lane != "native"
+    {
+        return Err(format!(
+            "invalid --lane {lane:?} (expected static or native)"
+        ));
+    }
+
+    if opts.changed.is_none() && opts.changed_files.is_none() {
+        let lane = opts.lane.as_deref().unwrap_or("static");
+        if let Some(cached) = crate::scan_cache::load_valid_lanes(cache, root) {
+            return Ok(format_lanes_output(
+                lane,
+                &cached.static_tests,
+                &cached.native_tests,
+                &cached.reasons,
+                opts.as_json,
+            ));
+        }
+        let universe = if crate::universe::fast_git_common_dir(root).is_some() {
+            Universe::from_repo(root).map_err(|e| e.to_string())?
+        } else {
+            Universe::non_git(root)
+        };
+        if universe.git_common_dir().is_none() {
+            let state = load_test_graph_state(&universe, "", None, false)?;
+            let lanes = derive_test_lanes(&state.checkout, &state.facts);
+            return Ok(format_lanes_output(
+                lane,
+                &lanes.static_tests,
+                &lanes.native_tests,
+                &lanes.reasons,
+                opts.as_json,
+            ));
+        }
+        let scanner = fallback_scanner_digest(&universe.root);
+        let digests = git_test_digests(&universe);
+        let lanes = load_lanes_with_digests(&universe, &scanner, &digests, cache.enabled)?;
+        if cache.enabled {
+            let (dir_paths, file_paths) = lane_cache_inputs(&universe, &digests);
+            crate::scan_cache::save_lanes(
+                cache,
+                root,
+                &dir_paths,
+                &file_paths,
+                &lanes.static_tests,
+                &lanes.native_tests,
+                &lanes.reasons,
+            );
+        }
+        return Ok(format_lanes_output(
+            lane,
+            &lanes.static_tests,
+            &lanes.native_tests,
+            &lanes.reasons,
+            opts.as_json,
+        ));
+    }
+
+    let universe = if crate::universe::fast_git_common_dir(root).is_some() {
+        Universe::from_repo(root).map_err(|e| e.to_string())?
+    } else {
+        Universe::non_git(root)
+    };
+    run_tests_with_cache(&universe, base, opts, cache.enabled)
+}
+
+fn format_lanes_output(
+    lane: &str,
+    static_tests: &BTreeSet<String>,
+    native_tests: &BTreeSet<String>,
+    reasons: &[(String, String)],
+    as_json: bool,
+) -> (i32, Vec<String>, Vec<String>) {
+    let chosen: Vec<String> = if lane == "static" {
+        static_tests.iter().cloned().collect()
+    } else {
+        native_tests.iter().cloned().collect()
+    };
+    if as_json {
+        let mut obj = BTreeMap::new();
+        obj.insert("count".to_string(), JsonVal::Int(chosen.len() as i64));
+        obj.insert("lane".to_string(), JsonVal::Str(lane.to_string()));
+        if lane == "native" {
+            let mut rmap = BTreeMap::new();
+            for (k, v) in reasons {
+                rmap.insert(k.clone(), JsonVal::Str(v.clone()));
+            }
+            obj.insert("reasons".to_string(), JsonVal::Obj(rmap));
+        }
+        obj.insert(
+            "tests".to_string(),
+            JsonVal::Arr(chosen.into_iter().map(JsonVal::Str).collect()),
+        );
+        return (
+            0,
+            vec![format_py_json(&JsonVal::Obj(obj), JsonFmt::Pretty)],
+            Vec::new(),
+        );
+    }
+    (0, chosen, Vec::new())
+}
+
+fn lane_cache_inputs(
+    universe: &Universe,
+    digests: &BTreeMap<String, String>,
+) -> (Vec<String>, Vec<String>) {
+    let mut dirs: BTreeSet<String> = universe.dirs.iter().cloned().collect();
+    dirs.insert(String::new());
+    let mut files = BTreeSet::new();
+    for rel in digests.keys() {
+        if rel.ends_with(".py")
+            || is_test_config_file(rel)
+            || rel.rsplit('/').next().unwrap_or(rel) == ".gitignore"
+        {
+            files.insert(rel.clone());
+            let mut cur = crate::model::parent_of(rel);
+            while !cur.is_empty() {
+                dirs.insert(cur.to_string());
+                cur = crate::model::parent_of(cur);
+            }
+        }
+    }
+    for rel in &universe.files_sorted {
+        if rel.rsplit('/').next().unwrap_or(rel) == ".gitignore" {
+            files.insert(rel.clone());
+        }
+    }
+    (dirs.into_iter().collect(), files.into_iter().collect())
+}
+
+fn run_tests_with_cache(
     universe: &Universe,
     base: &Path,
     opts: &TestsOpts,
+    use_cache: bool,
 ) -> Result<(i32, Vec<String>, Vec<String>), String> {
     if opts.lane.is_none() && opts.changed.is_none() && opts.changed_files.is_none() {
         return Err("tests requires --lane, --changed, or --changed-files".to_string());
@@ -232,34 +375,14 @@ pub fn run_tests(
 
     if opts.changed.is_none() && opts.changed_files.is_none() {
         let lane = opts.lane.as_deref().unwrap_or("static");
-        let lanes = load_lanes(universe, &scanner)?;
-        let chosen: Vec<String> = if lane == "static" {
-            lanes.static_tests.iter().cloned().collect()
-        } else {
-            lanes.native_tests.iter().cloned().collect()
-        };
-        if opts.as_json {
-            let mut obj = BTreeMap::new();
-            obj.insert("count".to_string(), JsonVal::Int(chosen.len() as i64));
-            obj.insert("lane".to_string(), JsonVal::Str(lane.to_string()));
-            if lane == "native" {
-                let mut reasons = BTreeMap::new();
-                for (k, v) in &lanes.reasons {
-                    reasons.insert(k.clone(), JsonVal::Str(v.clone()));
-                }
-                obj.insert("reasons".to_string(), JsonVal::Obj(reasons));
-            }
-            obj.insert(
-                "tests".to_string(),
-                JsonVal::Arr(chosen.into_iter().map(JsonVal::Str).collect()),
-            );
-            return Ok((
-                0,
-                vec![format_py_json(&JsonVal::Obj(obj), JsonFmt::Pretty)],
-                Vec::new(),
-            ));
-        }
-        return Ok((0, chosen, Vec::new()));
+        let lanes = load_lanes(universe, &scanner, use_cache)?;
+        return Ok(format_lanes_output(
+            lane,
+            &lanes.static_tests,
+            &lanes.native_tests,
+            &lanes.reasons,
+            opts.as_json,
+        ));
     }
 
     let rel_changed = read_changed_targets(
@@ -268,7 +391,7 @@ pub fn run_tests(
         opts.changed.as_deref(),
         opts.changed_files.as_deref(),
     )?;
-    let state = load_test_graph_state(universe, &scanner, None)?;
+    let state = load_test_graph_state(universe, &scanner, None, use_cache)?;
     let base_available = opts
         .base_ref
         .as_deref()
@@ -278,7 +401,7 @@ pub fn run_tests(
 
     let mut selected = selection.tests;
     if let Some(ref lane) = opts.lane {
-        let lanes = load_lanes_with_state(universe, &scanner, &state)?;
+        let lanes = load_lanes_with_state(universe, &scanner, &state, use_cache)?;
         let allowed = if lane == "static" {
             &lanes.static_tests
         } else {
@@ -3545,6 +3668,7 @@ fn load_test_graph_state(
     universe: &Universe,
     scanner_digest: &str,
     precomputed_digests: Option<BTreeMap<String, String>>,
+    use_cache: bool,
 ) -> Result<TestGraphState, String> {
     if universe.git_common_dir().is_none() {
         let all_files = walk_non_git_files(&universe.root);
@@ -3599,7 +3723,11 @@ fn load_test_graph_state(
         })
         .collect();
     let key_names: Vec<String> = keys.iter().map(|(_, ck)| ck.clone()).collect();
-    let cached = cache_get_many(universe, &key_names);
+    let cached = if use_cache {
+        cache_get_many(universe, &key_names)
+    } else {
+        BTreeMap::new()
+    };
 
     let mut raw_map = BTreeMap::new();
     let mut misses: Vec<(String, String)> = Vec::new();
@@ -3949,26 +4077,43 @@ fn classify_one_test(
     None
 }
 
-fn load_lanes(universe: &Universe, scanner_digest: &str) -> Result<TestLanes, String> {
+fn load_lanes(
+    universe: &Universe,
+    scanner_digest: &str,
+    use_cache: bool,
+) -> Result<TestLanes, String> {
     if universe.git_common_dir().is_none() {
-        let state = load_test_graph_state(universe, scanner_digest, None)?;
+        let state = load_test_graph_state(universe, scanner_digest, None, false)?;
         return Ok(derive_test_lanes(&state.checkout, &state.facts));
     }
     let digests = git_test_digests(universe);
+    load_lanes_with_digests(universe, scanner_digest, &digests, use_cache)
+}
+
+fn load_lanes_with_digests(
+    universe: &Universe,
+    scanner_digest: &str,
+    digests: &BTreeMap<String, String>,
+    use_cache: bool,
+) -> Result<TestLanes, String> {
     let lanes_key = format!(
         "pytest-lanes:v1:{}",
-        hash_test_tree(scanner_digest, &digests)
+        hash_test_tree(scanner_digest, digests)
     );
-    if let Some(hit) = cache_get_many(universe, std::slice::from_ref(&lanes_key)).get(&lanes_key)
+    if use_cache
+        && let Some(hit) =
+            cache_get_many(universe, std::slice::from_ref(&lanes_key)).get(&lanes_key)
         && let Some(decoded) = TestLanes::decode(hit)
     {
         return Ok(decoded);
     }
-    let state = load_test_graph_state(universe, scanner_digest, Some(digests))?;
+    let state = load_test_graph_state(universe, scanner_digest, Some(digests.clone()), use_cache)?;
     let lanes = derive_test_lanes(&state.checkout, &state.facts);
-    let mut updates = BTreeMap::new();
-    updates.insert(lanes_key, lanes.encode());
-    cache_put_many(universe, &updates);
+    if use_cache {
+        let mut updates = BTreeMap::new();
+        updates.insert(lanes_key, lanes.encode());
+        cache_put_many(universe, &updates);
+    }
     Ok(lanes)
 }
 
@@ -3976,6 +4121,7 @@ fn load_lanes_with_state(
     universe: &Universe,
     scanner_digest: &str,
     state: &TestGraphState,
+    use_cache: bool,
 ) -> Result<TestLanes, String> {
     if universe.git_common_dir().is_none() {
         return Ok(derive_test_lanes(&state.checkout, &state.facts));
@@ -3984,15 +4130,19 @@ fn load_lanes_with_state(
         "pytest-lanes:v1:{}",
         hash_test_tree(scanner_digest, &state.digests)
     );
-    if let Some(hit) = cache_get_many(universe, std::slice::from_ref(&lanes_key)).get(&lanes_key)
+    if use_cache
+        && let Some(hit) =
+            cache_get_many(universe, std::slice::from_ref(&lanes_key)).get(&lanes_key)
         && let Some(decoded) = TestLanes::decode(hit)
     {
         return Ok(decoded);
     }
     let lanes = derive_test_lanes(&state.checkout, &state.facts);
-    let mut updates = BTreeMap::new();
-    updates.insert(lanes_key, lanes.encode());
-    cache_put_many(universe, &updates);
+    if use_cache {
+        let mut updates = BTreeMap::new();
+        updates.insert(lanes_key, lanes.encode());
+        cache_put_many(universe, &updates);
+    }
     Ok(lanes)
 }
 
@@ -4853,8 +5003,8 @@ fn run_cache_plan(
             universe.root.display()
         ));
     }
-    let state = load_test_graph_state(universe, scanner_digest, None)?;
-    let lanes = load_lanes_with_state(universe, scanner_digest, &state)?;
+    let state = load_test_graph_state(universe, scanner_digest, None, true)?;
+    let lanes = load_lanes_with_state(universe, scanner_digest, &state, true)?;
     let in_lane = if lane == "static" {
         &lanes.static_tests
     } else {

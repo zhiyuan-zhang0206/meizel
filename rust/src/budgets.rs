@@ -1,11 +1,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::path::{Component, Path, PathBuf};
 
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 use sha2::{Digest, Sha256};
 
 use crate::model::{py_repr, within};
+use crate::py_json::{PyJson, format_pretty};
 use crate::roles::select_packages;
 use crate::universe::{MANIFEST, Universe};
 
@@ -691,4 +693,378 @@ pub fn emit(
         stderr_lines.push(att.trim_end_matches('\n').to_string());
     }
     (stdout_lines, stderr_lines)
+}
+
+const FILE_CEILING_GUIDANCE: &str = "the file budget leaves room for cohesive logic behind a small interface; review responsibility boundaries, separate pure decisions from I/O orchestration, and use one of 3 clean refactoring shapes instead of mechanical shallow splits (*_part[0-9].py or naked *_helpers.py): (1) extract pure data contracts to contracts.py, (2) extract strict Pure Core module, (3) create a cohesive subpackage with a narrow meizel.toml exports door";
+const DIRECTORY_CEILING_GUIDANCE: &str = "the entry cap bounds the concepts at one directory, not total project size; directory depth is unrestricted, so group related behavior into cohesive subpackages with narrow meizel.toml exports doors";
+const BUDGET_DOC: &str =
+    "docs/conventions/python-conventions.md (per-file line budget, directory budget)";
+const FILE_CEILING_WHY: &str = "a file's length is how much of it one reader, one diff and one test run have to hold at once, so past the ceiling every change to this file reopens the whole of it and nobody can say what its interface leaves out — whoever crosses the line owns finding that boundary, and a split that only shortens the file leaves the same boundary in two places";
+const DIRECTORY_CEILING_WHY: &str = "past the cap each addition buries another name a reader needs to find anything here, so whoever stays over it owns regrouping the behavior into a subpackage rather than adding one more sibling";
+const BINARY_WINDOW: usize = 8192;
+
+fn norm_lexical(base: &Path, raw: &str) -> PathBuf {
+    let joined = if Path::new(raw).is_absolute() {
+        PathBuf::from(raw)
+    } else {
+        base.join(raw)
+    };
+    let mut out = PathBuf::new();
+    for comp in joined.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+fn is_valid_posix_rel(name: &str) -> bool {
+    if name.is_empty() || name.starts_with('/') || name.ends_with('/') {
+        return false;
+    }
+    let parts: Vec<&str> = name.split('/').collect();
+    !parts
+        .iter()
+        .any(|p| p.is_empty() || *p == "." || *p == "..")
+}
+
+/// Exact port of `meizel.budgets.budget_plans.tracked_children`.
+pub fn tracked_children(raw_ls_files: &[u8]) -> Result<BTreeMap<String, BTreeSet<String>>, String> {
+    if !raw_ls_files.is_empty() && !raw_ls_files.ends_with(&[0]) {
+        return Err("tracked Git paths are not NUL-terminated".to_string());
+    }
+    let mut children: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    if raw_ls_files.is_empty() {
+        return Ok(children);
+    }
+    for raw in raw_ls_files[..raw_ls_files.len() - 1].split(|&b| b == 0) {
+        let name =
+            std::str::from_utf8(raw).map_err(|_| "non-UTF-8 tracked Git path".to_string())?;
+        if !is_valid_posix_rel(name) {
+            return Err(format!("invalid tracked Git path: {}", py_repr(name)));
+        }
+        let parts: Vec<&str> = name.split('/').collect();
+        if parts.last() == Some(&MANIFEST) {
+            continue;
+        }
+        for (depth, &child) in parts.iter().enumerate() {
+            let dir = parts[..depth].join("/");
+            children.entry(dir).or_default().insert(child.to_string());
+        }
+    }
+    Ok(children)
+}
+
+fn judged_directories(
+    children: &BTreeMap<String, BTreeSet<String>>,
+    targets: &[PathBuf],
+    repo_root: &Path,
+) -> BTreeMap<String, usize> {
+    let mut selected: BTreeSet<String> = BTreeSet::new();
+    for target in targets {
+        let Ok(rel) = target.strip_prefix(repo_root) else {
+            continue;
+        };
+        let rel_str = rel.to_string_lossy().replace('\\', "/");
+        if rel_str.is_empty() || rel_str == "." {
+            for k in children.keys() {
+                selected.insert(k.clone());
+            }
+            continue;
+        }
+        for dir in children.keys() {
+            if within(dir, &rel_str) {
+                selected.insert(dir.clone());
+            }
+        }
+        let parts: Vec<&str> = rel_str.split('/').collect();
+        for depth in 1..parts.len() {
+            selected.insert(parts[..depth].join("/"));
+        }
+    }
+    selected
+        .into_iter()
+        .filter(|d| !d.is_empty())
+        .filter_map(|d| children.get(&d).map(|set| (d, set.len())))
+        .collect()
+}
+
+fn path_has_ignored_component(rel: &str) -> bool {
+    rel.split('/')
+        .any(|p| p.starts_with('.') || p == "__pycache__" || p == "migrations")
+}
+
+fn has_symlink_ancestor(path: &Path) -> bool {
+    let mut cur = path;
+    loop {
+        if let Ok(meta) = fs::symlink_metadata(cur)
+            && meta.file_type().is_symlink()
+        {
+            return true;
+        }
+        match cur.parent() {
+            Some(parent) => cur = parent,
+            None => return false,
+        }
+    }
+}
+
+fn judged_path(target: &Path, scope: &Path, repo_root: &Path) -> Option<PathBuf> {
+    let selected = if target == scope || target.starts_with(scope) {
+        target
+    } else if scope.starts_with(target) {
+        scope
+    } else {
+        return None;
+    };
+    let rel = selected.strip_prefix(repo_root).ok()?;
+    let rel_str = rel.to_string_lossy().replace('\\', "/");
+    if !rel_str.is_empty() && path_has_ignored_component(&rel_str) {
+        return None;
+    }
+    if has_symlink_ancestor(selected) {
+        return None;
+    }
+    Some(selected.to_path_buf())
+}
+
+fn walk_budget_py_files(selected: &[PathBuf], repo_root: &Path) -> BTreeSet<PathBuf> {
+    let mut found = BTreeSet::new();
+    for entry_path in selected {
+        let Ok(meta) = fs::symlink_metadata(entry_path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.file_type().is_file() {
+            if entry_path.extension().and_then(|e| e.to_str()) == Some("py")
+                && let Ok(rel) = entry_path.strip_prefix(repo_root)
+            {
+                let rel_str = rel.to_string_lossy().replace('\\', "/");
+                if !path_has_ignored_component(&rel_str) {
+                    found.insert(entry_path.clone());
+                }
+            }
+            continue;
+        }
+        if !meta.file_type().is_dir() {
+            continue;
+        }
+        let mut stack = vec![entry_path.clone()];
+        while let Some(dir) = stack.pop() {
+            let Ok(rd) = fs::read_dir(&dir) else {
+                continue;
+            };
+            for item in rd.flatten() {
+                let Ok(name) = item.file_name().into_string() else {
+                    continue;
+                };
+                if name.starts_with('.') || name == "__pycache__" {
+                    continue;
+                }
+                let Ok(ft) = item.file_type() else {
+                    continue;
+                };
+                if ft.is_symlink() {
+                    continue;
+                }
+                if name == "migrations" && ft.is_dir() {
+                    continue;
+                }
+                let child = item.path();
+                if ft.is_dir() {
+                    stack.push(child);
+                } else if ft.is_file() && child.extension().and_then(|e| e.to_str()) == Some("py") {
+                    found.insert(child);
+                }
+            }
+        }
+    }
+    found
+}
+
+fn read_utf8_source(path: &Path) -> Option<String> {
+    let data = fs::read(path).ok()?;
+    let window = &data[..data.len().min(BINARY_WINDOW)];
+    if window.contains(&0) {
+        return None;
+    }
+    String::from_utf8(data).ok()
+}
+
+/// Evaluates file-line and directory-entry budgets matching `meizel.budgets.limits.check_report`.
+pub fn run_budgets_check(
+    universe: &Universe,
+    base: &Path,
+    raw_paths: &[String],
+    changed: &FxHashSet<String>,
+    explicit_structure_dirs: &[String],
+    as_json: bool,
+) -> Result<(i32, Vec<String>, Vec<String>), String> {
+    let canon_root = fs::canonicalize(&universe.root).unwrap_or_else(|_| universe.root.clone());
+    let structure_dirs: Vec<String> = if !explicit_structure_dirs.is_empty() {
+        explicit_structure_dirs.to_vec()
+    } else if universe.root.join(MANIFEST).is_file() {
+        let text = fs::read_to_string(universe.root.join(MANIFEST))
+            .map_err(|e| format!("{MANIFEST}: {e}"))?;
+        let doc: toml::Value = toml::from_str(&text).map_err(|e| format!("{MANIFEST}: {e}"))?;
+        if let Some(roles_val) = doc.get("roles") {
+            let (roles, problems) = crate::roles::check_table(roles_val);
+            if let Some((_, msg)) = problems.first() {
+                return Err(format!("{MANIFEST}: invalid [roles]: {msg}"));
+            }
+            select_packages(&roles, &["application", "standalone", "tests", "tooling"])
+        } else {
+            Vec::new()
+        }
+    } else {
+        Vec::new()
+    };
+
+    let (targets, directory_targets): (Vec<PathBuf>, Vec<PathBuf>) = if raw_paths.is_empty() {
+        (
+            structure_dirs.iter().map(|d| canon_root.join(d)).collect(),
+            vec![canon_root.clone()],
+        )
+    } else {
+        let sel: Vec<PathBuf> = raw_paths.iter().map(|r| norm_lexical(base, r)).collect();
+        (sel.clone(), sel)
+    };
+
+    let mut selected = Vec::new();
+    for t in &targets {
+        for d in &structure_dirs {
+            let scope = canon_root.join(d);
+            if let Some(chosen) = judged_path(t, &scope, &canon_root) {
+                selected.push(chosen);
+            }
+        }
+    }
+    let py_files = walk_budget_py_files(&selected, &canon_root);
+    let mut file_rows: Vec<(String, usize)> = py_files
+        .into_par_iter()
+        .filter_map(|p| {
+            let text = read_utf8_source(&p)?;
+            let rel = p
+                .strip_prefix(&canon_root)
+                .map(|r| r.to_string_lossy().replace('\\', "/"))
+                .unwrap_or_else(|_| p.to_string_lossy().replace('\\', "/"));
+            Some((rel, py_splitlines_count(&text)))
+        })
+        .collect();
+    file_rows.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let children = tracked_children(&universe.raw_ls_files)?;
+    let judged = judged_directories(&children, &directory_targets, &canon_root);
+
+    let mut by_parts: Vec<&(String, usize)> = file_rows.iter().collect();
+    by_parts.sort_by(|a, b| a.0.split('/').cmp(b.0.split('/')));
+
+    let mut violations = Vec::new();
+    for (name, count) in &by_parts {
+        if *count > HARD_CEILING {
+            violations.push(format!(
+                "{name}:{count}: file is {count} lines, over the {HARD_CEILING}-line hard ceiling — {FILE_CEILING_GUIDANCE}; {FILE_CEILING_WHY}. See {BUDGET_DOC}."
+            ));
+        }
+    }
+    for (name, count) in &judged {
+        if *count > DIRECTORY_CEILING {
+            violations.push(format!(
+                "{name}: directory has {count} direct entries, over the {DIRECTORY_CEILING}-entry cap — {DIRECTORY_CEILING_GUIDANCE}; {DIRECTORY_CEILING_WHY}. See {BUDGET_DOC}."
+            ));
+        }
+    }
+
+    let mut rows = Vec::with_capacity(file_rows.len() + judged.len());
+    for (name, count) in &file_rows {
+        rows.push(BudgetRow {
+            kind: "python-lines".to_string(),
+            location: name.clone(),
+            current: *count,
+            limit: HARD_CEILING,
+            changed: changed.contains(name.as_str()),
+            source: String::new(),
+        });
+    }
+    for (name, count) in &judged {
+        rows.push(BudgetRow {
+            kind: "directory-entries".to_string(),
+            location: name.clone(),
+            current: *count,
+            limit: DIRECTORY_CEILING,
+            changed: changed.iter().any(|p| within(p, name)),
+            source: String::new(),
+        });
+    }
+    let attention: Vec<BudgetRow> = rows.into_iter().filter(|r| r.attention()).collect();
+    let warnings = if attention.is_empty() {
+        Vec::new()
+    } else {
+        vec![format!(
+            "meizel: changed budgets with <=10% remaining (report only):\n{}",
+            render_table(&attention)
+        )]
+    };
+
+    let ok = violations.is_empty();
+    let exit_code = if ok { 0 } else { 1 };
+    if !as_json {
+        let mut out = warnings;
+        out.extend(violations);
+        return Ok((exit_code, out, Vec::new()));
+    }
+
+    let mut obj = BTreeMap::new();
+    obj.insert(
+        "directory_ceiling".to_string(),
+        PyJson::Int(DIRECTORY_CEILING as i64),
+    );
+    obj.insert(
+        "files".to_string(),
+        PyJson::Arr(
+            file_rows
+                .into_iter()
+                .map(|(path, lines)| {
+                    let mut m = BTreeMap::new();
+                    m.insert("lines".to_string(), PyJson::Int(lines as i64));
+                    m.insert("path".to_string(), PyJson::Str(path));
+                    PyJson::Obj(m)
+                })
+                .collect(),
+        ),
+    );
+    obj.insert("hard_ceiling".to_string(), PyJson::Int(HARD_CEILING as i64));
+    obj.insert("ok".to_string(), PyJson::Bool(ok));
+    obj.insert(
+        "structure_dirs".to_string(),
+        PyJson::Arr(structure_dirs.into_iter().map(PyJson::Str).collect()),
+    );
+    obj.insert(
+        "tracked_directories".to_string(),
+        PyJson::Obj(
+            judged
+                .into_iter()
+                .map(|(k, v)| (k, PyJson::Int(v as i64)))
+                .collect(),
+        ),
+    );
+    obj.insert(
+        "violations".to_string(),
+        PyJson::Arr(violations.into_iter().map(PyJson::Str).collect()),
+    );
+    obj.insert(
+        "warnings".to_string(),
+        PyJson::Arr(warnings.into_iter().map(PyJson::Str).collect()),
+    );
+    Ok((
+        exit_code,
+        vec![format_pretty(&PyJson::Obj(obj))],
+        Vec::new(),
+    ))
 }

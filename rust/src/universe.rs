@@ -22,6 +22,61 @@ pub struct Universe {
 }
 
 impl Universe {
+    pub fn non_git(root: &Path) -> Self {
+        Self {
+            root: root.to_path_buf(),
+            files: FxHashSet::default(),
+            files_sorted: Vec::new(),
+            dirs: FxHashSet::default(),
+            children: FxHashMap::default(),
+            manifest_dirs: Vec::new(),
+            raw_ls_files: Vec::new(),
+        }
+    }
+
+    pub fn from_parts(root: PathBuf, raw_ls_files: Vec<u8>, files_sorted: Vec<String>) -> Self {
+        let files: FxHashSet<String> = files_sorted.iter().cloned().collect();
+        let mut children_sets: FxHashMap<String, FxHashSet<String>> = FxHashMap::default();
+        children_sets.entry(String::new()).or_default();
+        let mut manifest_dirs_set: FxHashSet<String> = FxHashSet::default();
+        for path in &files_sorted {
+            let parts: Vec<&str> = path.split('/').collect();
+            for depth in 0..parts.len() {
+                let directory = parts[..depth].join("/");
+                let name = parts[depth];
+                if depth == parts.len() - 1 && name == MANIFEST {
+                    manifest_dirs_set.insert(directory);
+                    continue;
+                }
+                children_sets
+                    .entry(directory)
+                    .or_default()
+                    .insert(name.to_string());
+                if depth < parts.len() - 1 {
+                    children_sets.entry(parts[..=depth].join("/")).or_default();
+                }
+            }
+        }
+        let dirs: FxHashSet<String> = children_sets.keys().cloned().collect();
+        let mut children: FxHashMap<String, Vec<String>> = FxHashMap::default();
+        for (dir, set) in children_sets {
+            let mut v: Vec<String> = set.into_iter().collect();
+            v.sort();
+            children.insert(dir, v);
+        }
+        let mut manifest_dirs: Vec<String> = manifest_dirs_set.into_iter().collect();
+        manifest_dirs.sort();
+        Self {
+            root,
+            files,
+            files_sorted,
+            dirs,
+            children,
+            manifest_dirs,
+            raw_ls_files,
+        }
+    }
+
     pub fn from_repo(root: &Path) -> Result<Self> {
         let output = Command::new("git")
             .args(["-C", &root.to_string_lossy(), "ls-files", "-z"])
@@ -86,47 +141,11 @@ impl Universe {
             })
             .collect();
 
-        let files: FxHashSet<String> = files_sorted.iter().cloned().collect();
-        let mut children_sets: FxHashMap<String, FxHashSet<String>> = FxHashMap::default();
-        children_sets.entry(String::new()).or_default();
-        let mut manifest_dirs_set: FxHashSet<String> = FxHashSet::default();
-        for path in &files_sorted {
-            let parts: Vec<&str> = path.split('/').collect();
-            for depth in 0..parts.len() {
-                let directory = parts[..depth].join("/");
-                let name = parts[depth];
-                if depth == parts.len() - 1 && name == MANIFEST {
-                    manifest_dirs_set.insert(directory);
-                    continue;
-                }
-                children_sets
-                    .entry(directory)
-                    .or_default()
-                    .insert(name.to_string());
-                if depth < parts.len() - 1 {
-                    children_sets.entry(parts[..=depth].join("/")).or_default();
-                }
-            }
-        }
-        let dirs: FxHashSet<String> = children_sets.keys().cloned().collect();
-        let mut children: FxHashMap<String, Vec<String>> = FxHashMap::default();
-        for (dir, set) in children_sets {
-            let mut v: Vec<String> = set.into_iter().collect();
-            v.sort();
-            children.insert(dir, v);
-        }
-        let mut manifest_dirs: Vec<String> = manifest_dirs_set.into_iter().collect();
-        manifest_dirs.sort();
-
-        Ok(Self {
-            root: root.to_path_buf(),
-            files,
-            files_sorted,
-            dirs,
-            children,
-            manifest_dirs,
+        Ok(Self::from_parts(
+            root.to_path_buf(),
             raw_ls_files,
-        })
+            files_sorted,
+        ))
     }
 
     pub fn files_ending(&self, suffixes: &[&str]) -> Vec<String> {
@@ -234,26 +253,7 @@ impl Universe {
     }
 
     pub fn git_common_dir(&self) -> Option<PathBuf> {
-        let out = Command::new("git")
-            .arg("-C")
-            .arg(&self.root)
-            .args(["rev-parse", "--git-common-dir"])
-            .output()
-            .ok()?;
-        if !out.status.success() {
-            return None;
-        }
-        let raw = String::from_utf8(out.stdout).ok()?.trim().to_string();
-        if raw.is_empty() {
-            return None;
-        }
-        let p = PathBuf::from(&raw);
-        let full = if p.is_absolute() {
-            p
-        } else {
-            self.root.join(p)
-        };
-        full.is_dir().then_some(full)
+        fast_git_common_dir(&self.root)
     }
 
     pub fn git_show(&self, rev: &str, rel: &str) -> Option<String> {
@@ -364,6 +364,44 @@ impl Universe {
             universe,
         })
     }
+}
+
+/// Resolves the shared git-common-dir only when `root` itself is the git toplevel
+/// (matching Python `checkout._common_git_dir`). Avoids spawning `git` on ordinary
+/// checkouts and non-git directories.
+pub fn fast_git_common_dir(root: &Path) -> Option<PathBuf> {
+    let dot_git = root.join(".git");
+    let meta = fs::symlink_metadata(&dot_git).ok()?;
+    if meta.is_dir() && !dot_git.join("commondir").exists() && dot_git.join("HEAD").is_file() {
+        return Some(dot_git);
+    }
+    let resolved = fs::canonicalize(root).ok()?;
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args([
+            "rev-parse",
+            "--path-format=absolute",
+            "--show-toplevel",
+            "--git-common-dir",
+        ])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8(out.stdout).ok()?;
+    let mut lines = text.lines();
+    let toplevel = lines.next()?;
+    let common = lines.next()?;
+    if lines.next().is_some() {
+        return None;
+    }
+    if fs::canonicalize(toplevel).ok()? != resolved {
+        return None;
+    }
+    let common_path = PathBuf::from(common);
+    common_path.is_dir().then_some(common_path)
 }
 
 pub struct TempWorktree {

@@ -24,6 +24,9 @@ __all__ = [
     "Change",
     "Item",
     "Policy",
+    "PolicyAgainst",
+    "PolicyMode",
+    "PolicyShow",
     "Surface",
     "changes",
     "check",
@@ -33,13 +36,95 @@ __all__ = [
 ]
 
 
-# What `meizel policy` reads from argv, checked once at the dispatch boundary: the mode and the ref it
-# compares against are `str` below instead of `Any` attributes. Named `PolicyQuery` because `Policy`
-# in this module is the allowance table itself.
 @dataclass(frozen=True)
-class PolicyQuery:
+class PolicyMode:
     policy_mode: str
+
+
+@dataclass(frozen=True)
+class PolicyAgainst:
     against: str
+
+
+@dataclass(frozen=True)
+class PolicyShow:
+    as_json: bool
+
+    def render(self, *, present: bool, text: str) -> tuple[list[str], str | None]:
+        policy, problems = parse(text) if present else (Policy(), [])
+        if problems:
+            return [], f"{POLICY}: {problems[0]}"
+        if self.as_json:
+            return [
+                json.dumps(_policy_payload(policy, present=present), indent=2, sort_keys=True)
+            ], None
+        return _policy_summary_lines(policy, present=present), None
+
+
+def _nested_reasons(
+    entries: Mapping[tuple[str, str], Mapping[str, str]],
+) -> dict[str, dict[str, dict[str, str]]]:
+    grouped: dict[str, dict[str, dict[str, str]]] = {}
+    for (rule, section), values in sorted(entries.items()):
+        grouped.setdefault(rule, {})[section] = dict(sorted(values.items()))
+    return grouped
+
+
+def _nested_names(
+    entries: Mapping[tuple[str, str], Sequence[str]],
+) -> dict[str, dict[str, list[str]]]:
+    grouped: dict[str, dict[str, list[str]]] = {}
+    for (rule, section), values in sorted(entries.items()):
+        grouped.setdefault(rule, {})[section] = list(values)
+    return grouped
+
+
+# Machine-readable view of a validated `Policy` (every allowance field minus source line text).
+def _policy_payload(policy: Policy, *, present: bool) -> dict[str, object]:
+    return {
+        "default_arguments": sorted(policy.default_arguments),
+        "dynamic_attrs": dict(sorted(policy.dynamic_attrs.items())),
+        "external": dict(sorted(policy.external.items())),
+        "listed": _nested_reasons(policy.listed),
+        "loads": {path: list(targets) for path, targets in sorted(policy.loads.items())},
+        "named": _nested_names(policy.named),
+        "present": present,
+        "sections": {
+            rule: dict(sorted(sections.items()))
+            for rule, sections in sorted(policy.sections.items())
+        },
+        "state_kinds": sorted(policy.state_kinds),
+        "unless": _nested_reasons(policy.unless),
+    }
+
+
+def _policy_summary_lines(policy: Policy, *, present: bool) -> list[str]:
+    if not present:
+        return ["(no meizel.policy.toml)"]
+    lines: list[str] = []
+    for path, reason in sorted(policy.external.items()):
+        lines.append(f"[external] {path} = {reason}")
+    for path, reason in sorted(policy.dynamic_attrs.items()):
+        lines.append(f"[dynamic-attrs] {path} = {reason}")
+    for path, targets in sorted(policy.loads.items()):
+        lines.append(f"[loads] {path} = [{', '.join(targets)}]")
+    for name in sorted(policy.default_arguments):
+        lines.append(f"[default-arguments] {name}")
+    for rule, sections in sorted(policy.sections.items()):
+        for section, shape in sorted(sections.items()):
+            lines.append(f"[sections.{rule}] {section} = {shape}")
+    for kind in sorted(policy.state_kinds):
+        lines.append(f"[ambient] {kind}")
+    for (rule, section), entries in sorted(policy.listed.items()):
+        for name, reason in sorted(entries.items()):
+            lines.append(f"[{rule}.{section}] {name} = {reason}")
+    for (rule, section), entries in sorted(policy.unless.items()):
+        for name, param in sorted(entries.items()):
+            lines.append(f"[{rule}.{section} unless] {name} = unless {param}")
+    for (rule, section), names in sorted(policy.named.items()):
+        for name in names:
+            lines.append(f"[{rule}.{section}] {name}")
+    return lines or ["(empty policy)"]
 
 
 def parse_policy(text: str) -> tuple[Policy, list[Diagnostic]]:

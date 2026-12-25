@@ -5,6 +5,7 @@ import collections.abc
 import dataclasses
 import json
 import sys
+import tomllib
 import types
 import typing
 from collections import Counter
@@ -13,19 +14,34 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol, TypeGuard
 
+from meizel.allowances import POLICY
 from meizel.budgets import check_report
 from meizel.contracts import enumerations, test_cache
-from meizel.contracts.analysis import Analysis, CommentsCommand, analyze, run_comments
+from meizel.contracts.analysis import (
+    Analysis,
+    CommentsCommand,
+    analyze,
+    load_manifests,
+    run_comments,
+)
 from meizel.contracts.bootstrap import Bootstrap, bootstrap
 from meizel.contracts.debt_carry import DebtBase, DebtPaths, renames_since, run_debt
 from meizel.contracts.explain import Explain, explain
-from meizel.contracts.policy import PolicyQuery, Surface, load_policy, policy_at
+from meizel.contracts.policy import (
+    PolicyAgainst,
+    PolicyMode,
+    PolicyShow,
+    Surface,
+    load_policy,
+    policy_at,
+)
 from meizel.contracts.policy import changes as policy_changes
 from meizel.contracts.sync import Sync, sync_manifests
 from meizel.graph import ReachabilityScope, reachability_analysis
 from meizel.graph.model import Diagnostic, MeizelError
 from meizel.graph.universe import Checkout, SourceTree
-from meizel.language import PACKAGE_INITS, SOURCE_EXTENSIONS, reverse_closure
+from meizel.language import PACKAGE_INITS, SOURCE_EXTENSIONS, facts_report, reverse_closure
+from meizel.roles import select_packages
 from meizel.test_graph.model import TestLanes, TestSelection
 
 __all__ = ["CommandDeps", "build_parser", "dispatch"]
@@ -69,6 +85,9 @@ class CommandDeps:
     source_tree: Callable[[Path], SourceTree]
     today: str
     environment: Callable[[Sequence[str]], dict[str, str]]
+    budget_report: Callable[
+        [Path, Sequence[str], tuple[str, ...], Collection[str], bool], tuple[int, list[str]]
+    ]
 
 
 def _within(path: str, targets: list[str]) -> bool:
@@ -324,6 +343,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--repo", type=Path, help="repository root (default: the cwd's git toplevel)"
     )
     parser.add_argument("--jobs", type=int, help="worker processes for parsing (default: up to 8)")
+    parser.add_argument("--no-cache", action="store_true", help="disable the persistent scan cache")
     commands = parser.add_subparsers(dest="command", required=True)
     check = commands.add_parser("check", help="gate: fail on any violation")
     check.add_argument("paths", nargs="*", help="report only diagnostics under these paths")
@@ -391,21 +411,7 @@ def build_parser() -> argparse.ArgumentParser:
     seed.add_argument("--out", type=Path, required=True, help="directory to mirror manifests into")
     _add_comments_parser(commands)
     _add_debt_parser(commands)
-    policy = commands.add_parser("policy", help="the allowance lists in meizel.policy.toml")
-    policy_modes = policy.add_subparsers(dest="policy_mode", required=True)
-    policy_diff = policy_modes.add_parser("diff", help="list the entries changed against a git ref")
-    policy_diff.add_argument("--against", required=True, metavar="ref")
-    policy_surface = policy_modes.add_parser(
-        "surface",
-        help="report what the checker can still report, against a git ref",
-        description=(
-            "Compare the declarations that decide what the checker reports - meizel.policy.toml and "
-            "every meizel.toml's [roots] and [state] - and print them as one markdown block. It "
-            "lists a change and never fails on one: a narrowing still has to be visible here, "
-            "because adding an allowance has no gate of its own."
-        ),
-    )
-    policy_surface.add_argument("--against", required=True, metavar="ref")
+    _add_query_parsers(commands)
     declared = commands.add_parser("roles", help="the declared top-level packages and their copies")
     modes = declared.add_subparsers(dest="mode", required=True)
     listing = modes.add_parser("list", help="print the top-level directories of the given roles")
@@ -446,6 +452,41 @@ def build_parser() -> argparse.ArgumentParser:
         help="print at most this many diagnostics",
     )
     return parser
+
+
+def _add_query_parsers(commands: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:  # pyright: ignore[reportPrivateUsage]
+    policy = commands.add_parser("policy", help="the allowance lists in meizel.policy.toml")
+    policy_modes = policy.add_subparsers(dest="policy_mode", required=True)
+    policy_diff = policy_modes.add_parser("diff", help="list the entries changed against a git ref")
+    policy_diff.add_argument("--against", required=True, metavar="ref")
+    policy_surface = policy_modes.add_parser(
+        "surface",
+        help="report what the checker can still report, against a git ref",
+        description=(
+            "Compare the declarations that decide what the checker reports - meizel.policy.toml and "
+            "every meizel.toml's [roots] and [state] - and print them as one markdown block. It "
+            "lists a change and never fails on one: a narrowing still has to be visible here, "
+            "because adding an allowance has no gate of its own."
+        ),
+    )
+    policy_surface.add_argument("--against", required=True, metavar="ref")
+    policy_show = policy_modes.add_parser("show", help="print the parsed meizel.policy.toml")
+    policy_show.add_argument("--json", dest="as_json", action="store_true", help="print JSON")
+    budgets_cmd = commands.add_parser("budgets", help="file-line and directory-entry budgets")
+    bcheck = budgets_cmd.add_subparsers(dest="budgets_mode", required=True).add_parser(
+        "check", help="check file-line and directory-entry budgets"
+    )
+    bcheck.add_argument(
+        "paths", nargs="*", help="optional target paths (default: whole repository)"
+    )
+    bcheck.add_argument("--changed", action="append", default=[], metavar="file")
+    bcheck.add_argument("--changed-files", metavar="file")
+    bcheck.add_argument("--structure-dir", action="append", default=[], metavar="dir")
+    bcheck.add_argument("--json", dest="as_json", action="store_true", help="print JSON")
+    facts_cmd = commands.add_parser("facts", help="export resolved per-file facts as JSON")
+    facts_cmd.add_argument("--lang", choices=["python"], required=True)
+    facts_cmd.add_argument("paths", nargs="*", help="optional target paths")
+    facts_cmd.add_argument("--json", dest="as_json", action="store_true", help="print JSON")
 
 
 def _add_comments_parser(commands: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:  # pyright: ignore[reportPrivateUsage]
@@ -669,12 +710,99 @@ def _run_surface(repo: Repository, against: str) -> int:
     return 0
 
 
-def _run_policy(repo: Repository, opts: PolicyQuery) -> int:
-    if opts.policy_mode == "surface":
-        return _run_surface(repo, opts.against)
+def _run_policy(repo: Repository, args: argparse.Namespace) -> int:
+    mode = read_args(args, PolicyMode).policy_mode
+    if mode == "show":
+        present = repo.has_file(POLICY)
+        lines, err = read_args(args, PolicyShow).render(
+            present=present, text=repo.load_text(POLICY) if present else ""
+        )
+        if err is not None:
+            raise MeizelError(err)
+        for line in lines:
+            print(line)
+        return 0
+    against = read_args(args, PolicyAgainst).against
+    if mode == "surface":
+        return _run_surface(repo, against)
     universe = repo.universe()
-    for line in policy_changes(policy_at(universe, opts.against), load_policy(universe)[0]):
+    for line in policy_changes(policy_at(universe, against), load_policy(universe)[0]):
         print(line)
+    return 0
+
+
+@dataclass(frozen=True)
+class BudgetsCheck:
+    paths: Sequence[str]
+    changed: Sequence[str]
+    changed_files: str | None
+    structure_dir: Sequence[str]
+    as_json: bool
+
+
+def _run_budgets(repo: Repository, base: Path, args: argparse.Namespace, deps: CommandDeps) -> int:
+    opts = read_args(args, BudgetsCheck)
+    if opts.structure_dir:
+        structure_dirs = tuple(opts.structure_dir)
+    elif repo.has_file("meizel.toml") and "roles" in tomllib.loads(repo.load_text("meizel.toml")):
+        structure_dirs = select_packages(
+            deps.read_roles(repo), "application", "standalone", "tests", "tooling"
+        )
+    else:
+        structure_dirs = ()
+    changed = frozenset(
+        _read_changed_targets(
+            deps.relative_target, base, opts.changed, opts.changed_files, read=deps.read_text
+        )
+    )
+    code, lines = deps.budget_report(base, opts.paths, structure_dirs, changed, opts.as_json)
+    for line in lines:
+        print(line)
+    return code
+
+
+@dataclass(frozen=True)
+class FactsQuery:
+    lang: str
+    paths: Sequence[str]
+    as_json: bool
+    jobs: int | None
+
+
+def _run_facts(repo: Repository, args: argparse.Namespace, deps: CommandDeps) -> int:
+    opts = read_args(args, FactsQuery)
+    targets = [deps.relative_target(p) for p in opts.paths]
+    universe = repo.universe()
+    for raw, target in zip(opts.paths, targets, strict=True):
+        if target and target not in universe.files and target not in universe.dirs:
+            raise MeizelError(f"{raw}: not a tracked file or directory")
+    policy, policy_problems = load_policy(universe)
+    manifests, manifest_problems = load_manifests(universe, policy.state_kinds)
+    problems = [*manifest_problems, *policy_problems]
+    if problems:
+        for diag in problems:
+            print(diag.render(), file=sys.stderr)
+        return 2
+    root_manifest = manifests.get("")
+    packages = select_packages(
+        root_manifest.roles if root_manifest else {},
+        "application",
+        "standalone",
+        "tooling",
+        "templates",
+        "tests",
+    )
+    payload = facts_report(
+        universe, opts.lang, targets, policy=policy, type_checking_packages=packages, jobs=opts.jobs
+    )
+    if opts.as_json:
+        print(json.dumps(payload, indent=2, sort_keys=True))
+        return 0
+    raw_facts = payload["facts"]
+    if isinstance(raw_facts, list):
+        for item in raw_facts:
+            if isinstance(item, dict):
+                print(f"{item['src']}:{item['line']}: [{item['kind']}] {item['dst']}")
     return 0
 
 
@@ -845,7 +973,11 @@ def dispatch(repo: Repository, base: Path, args: argparse.Namespace, deps: Comma
     if cmd == "debt":
         return _run_debt(repo, args, deps)
     if cmd == "policy":
-        return _run_policy(repo, read_args(args, PolicyQuery))
+        return _run_policy(repo, args)
+    if cmd == "budgets":
+        return _run_budgets(repo, base, args, deps)
+    if cmd == "facts":
+        return _run_facts(repo, args, deps)
     if cmd == "explain":
         return _run_explain(repo, read_args(args, Explain), deps)
     if cmd == "impacted":

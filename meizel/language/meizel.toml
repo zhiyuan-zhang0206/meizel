@@ -1,8 +1,9 @@
 exports = ["python", "test_files.py", "typescript"]
 
 [uses]
-"__init__.py" = ["closure.py", "comment_scan.py", "file_scan.py", "frontend.py", "frontends.py", "sources.py"]
+"__init__.py" = ["closure.py", "comment_scan.py", "facts.py", "file_scan.py", "frontend.py", "frontends.py", "sources.py"]
 "closure.py" = ["frontends.py"]
+"facts.py" = ["python"]
 "comment_scan.py" = ["json_containers.py", "json_scalars.py"]
 "frontend.py" = ["comment_scan.py", "file_scan.py"]
 "frontends.py" = ["file_scan.py", "frontend.py", "python", "typescript"]
@@ -19,6 +20,7 @@ exports = ["python", "test_files.py", "typescript"]
 "file_scan.py" = "strict"
 "frontend.py" = "strict"
 "closure.py" = "strict"
+"facts.py" = "strict"
 "frontends.py" = "strict"
 "json_containers.py" = "strict"
 "json_fields.py" = "strict"
