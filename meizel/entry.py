@@ -6,6 +6,8 @@ from __future__ import annotations
 
 import os
 import platform
+import shutil
+import subprocess
 import sys
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -60,6 +62,11 @@ def host_environment(declared: Sequence[str]) -> dict[str, str]:
 # attributes are `Any`, so they are read once into typed values through the checker's own reader
 # (`contracts.cli.read_args`, which also refuses a value of the wrong type).
 @dataclass(frozen=True)
+class _CommandName:
+    command: str
+
+
+@dataclass(frozen=True)
 class _EntryOptions:
     jobs: int | None
     repo: Path | None
@@ -82,12 +89,56 @@ def unsupported_python(version: tuple[int, int]) -> str | None:
     )
 
 
+def _find_rust_binary() -> Path | None:
+    explicit = os.environ.get("MEIZEL_RS_BIN")
+    if explicit:
+        path = Path(explicit)
+        return path if path.is_file() and os.access(path, os.X_OK) else None
+    bundled = Path(__file__).resolve().parent.parent / "rust" / "target" / "release" / "meizel-rs"
+    if bundled.is_file() and os.access(bundled, os.X_OK):
+        return bundled
+    found = shutil.which("meizel-rs")
+    return Path(found) if found else None
+
+
+def _dispatch_rust(argv: Sequence[str], command: str) -> int | None:
+    engine = os.environ.get("MEIZEL_ENGINE", "auto").strip().lower()
+    if engine == "python" or command != "check":
+        return None
+    if engine not in {"auto", "rust"}:
+        print(
+            f"meizel: unknown MEIZEL_ENGINE={engine!r} (expected auto, rust, or python)",
+            file=sys.stderr,
+        )
+        return 2
+    binary = _find_rust_binary()
+    if binary is None:
+        if engine == "rust":
+            print(
+                "meizel: MEIZEL_ENGINE=rust requested, but meizel-rs binary was not found",
+                file=sys.stderr,
+            )
+            return 2
+        return None
+    result = subprocess.run(  # noqa: S603
+        [str(binary), *argv], capture_output=True, text=True, check=False
+    )
+    if result.stdout:
+        sys.stdout.write(result.stdout)
+    if result.stderr:
+        sys.stderr.write(result.stderr)
+    return result.returncode
+
+
 # Run one checker command from argv and return the process exit status.
 def main(argv: list[str]) -> int:
     args = cli.build_parser().parse_args(argv)
     if (refused := unsupported_python(sys.version_info[:2])) is not None:
         print(f"meizel: {refused}", file=sys.stderr)
         return 2
+    command = cli.read_args(args, _CommandName).command
+    if (rust_status := _dispatch_rust(argv, command)) is not None:
+        return rust_status
     options = cli.read_args(args, _EntryOptions)
     # The one place the processor count is read: below the entry, `jobs=None` is serial.
     jobs = options.jobs if options.jobs is not None else min(os.cpu_count() or 1, 8)

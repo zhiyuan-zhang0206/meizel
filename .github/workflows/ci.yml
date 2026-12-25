@@ -11,6 +11,8 @@ permissions:
 jobs:
   check:
     runs-on: ubuntu-latest
+    env:
+      MEIZEL_ENGINE: python
     steps:
       - uses: actions/checkout@v4
         with:
@@ -36,3 +38,53 @@ jobs:
         run: uv run python -m meizel check
       - name: Tests
         run: uv run pytest -n auto
+
+  rust:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.12"
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+      - name: Install Python & TS deps
+        run: |
+          uv sync --locked
+          (cd toolchain && pnpm install --frozen-lockfile)
+      - name: Check generated Rust tables freshness
+        run: |
+          uv run python -m meizel.language.python.export_rust_tables
+          git diff --exit-code rust/src/tables_gen.rs
+      - name: Format
+        working-directory: rust
+        run: cargo fmt --check
+      - name: Clippy
+        working-directory: rust
+        run: cargo clippy --all-targets -- -D warnings
+      - name: Test
+        working-directory: rust
+        run: cargo test
+      - name: Build release
+        working-directory: rust
+        run: cargo build --release
+      - name: Parity check (Python vs Rust)
+        run: |
+          PY_OUT=$(mktemp); PY_ERR=$(mktemp); RS_OUT=$(mktemp); RS_ERR=$(mktemp)
+          MEIZEL_ENGINE=python uv run python -m meizel check > "$PY_OUT" 2> "$PY_ERR"
+          ./rust/target/release/meizel-rs check > "$RS_OUT" 2> "$RS_ERR"
+          diff -u "$PY_OUT" "$RS_OUT"
+          diff -u "$PY_ERR" "$RS_ERR"
+          MEIZEL_ENGINE=rust uv run pytest -n auto meizel/tests/test_commands.py

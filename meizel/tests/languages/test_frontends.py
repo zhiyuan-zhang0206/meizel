@@ -54,15 +54,20 @@ def test_each_frontend_owns_only_the_files_of_its_language() -> None:
 
 # `meizel check` in a process whose PATH holds git and nothing else, so the TypeScript compiler
 # cannot start; the process environment is the child's own and nothing here patches this one's.
-def _check_without_node(root: Path, tmp_path: Path) -> subprocess.CompletedProcess[str]:
+def _check_without_node(
+    root: Path, tmp_path: Path, *, engine: str | None = None
+) -> subprocess.CompletedProcess[str]:
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     git = shutil.which("git")
     assert git is not None
     (bin_dir / "git").symlink_to(git)
+    env = {"PATH": str(bin_dir)}
+    if engine is not None:
+        env["MEIZEL_ENGINE"] = engine
     return subprocess.run(  # noqa: S603
         [sys.executable, "-m", "meizel.tests.languages.check_probe", "--repo", str(root), "check"],
-        env={"PATH": str(bin_dir)},
+        env=env,
         capture_output=True,
         text=True,
         check=False,
@@ -93,7 +98,7 @@ def test_the_same_repository_without_the_policy_does_need_node(
     make_repo: RepoFactory, tmp_path: Path
 ) -> None:
     root = make_repo({"pkg/meizel.toml": "", "pkg/stamp.ts": CLOCK_TS})
-    result = _check_without_node(root, tmp_path)
+    result = _check_without_node(root, tmp_path, engine="python")
     assert result.returncode != 0
     assert "TypeScript compiler unavailable" in result.stdout + result.stderr
 

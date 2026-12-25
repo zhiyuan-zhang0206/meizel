@@ -6,6 +6,7 @@ exports = ["__init__.py", "closure_at.py", "surface"]
 "cache.py" = ["record.py", "resolve", "scanner.py"]
 "closure_at.py" = ["resolve"]
 "comments.py" = ["comment_fixtures.py"]
+"export_rust_tables.py" = ["purity.py", "purity_structure.py", "surface"]
 "fake_entropy.py" = ["surface"]
 "fixture_scan.py" = ["fixtures.py"]
 "fixtures.py" = ["resolve"]
@@ -25,6 +26,7 @@ exports = ["__init__.py", "closure_at.py", "surface"]
 "cache.py" = "strict"
 "comment_fixtures.py" = "strict"
 "comments.py" = "strict"
+"export_rust_tables.py" = { mode = "off", why = "developer codegen script that reads the Python 3.12 stdlib surface tables and writes rust/src/tables_gen.rs" }
 "fixtures.py" = "strict"
 "frontend.py" = "strict"
 "purity.py" = "strict"
