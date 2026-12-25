@@ -91,6 +91,8 @@ jobs:
             "reachability" \
             "reachability --json" \
             "roles check" \
+            "policy show --json" \
+            "facts --lang python --json" \
             "comments corpus --format jsonl" \
             "debt" \
             "debt --json" \

@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use rustc_hash::{FxHashMap, FxHashSet};
+use serde::{Deserialize, Serialize};
 
 pub const OS_KINDS: &[&str] = &[
     "environ",
@@ -37,7 +38,7 @@ pub fn expand_covered_kinds(kinds: &[String]) -> FxHashSet<String> {
     out
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum FactKind {
     Import,
     Attribute,
@@ -60,7 +61,7 @@ impl FactKind {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[allow(clippy::enum_variant_names)]
 pub enum Code {
     UndeclaredEdge,
@@ -385,7 +386,7 @@ pub const DOOR_FILES: &[&str] = &[
 
 pub const SOURCE_EXTENSIONS: &[&str] = &[".py", ".ts", ".tsx", ".mts", ".cts"];
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Fact {
     pub src: String,
     pub dst: String,
@@ -401,14 +402,14 @@ impl Fact {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Restricted {
     pub line: usize,
     pub form: String,
     pub detail: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Patch {
     pub line: usize,
     pub form: String,
@@ -417,14 +418,14 @@ pub struct Patch {
     pub imported: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TypeCastSite {
     pub line: usize,
     pub column: usize,
     pub qualname: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AnyCollaboratorSite {
     pub line: usize,
     pub column: usize,
@@ -433,7 +434,7 @@ pub struct AnyCollaboratorSite {
     pub role: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct Acquisition {
     pub line: usize,
     pub kind: String,
@@ -460,13 +461,13 @@ pub struct Sources {
     pub unless: FxHashMap<String, Unless>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct EntropySite {
     pub line: usize,
     pub what: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PurityItem {
     pub line: usize,
     pub code: Code,
@@ -475,14 +476,14 @@ pub struct PurityItem {
     pub hint: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EnumSubsetUse {
     pub line: usize,
     pub cls_name: String,
     pub members: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Problem {
     pub line: usize,
     pub code: Code,
@@ -560,14 +561,14 @@ impl Diagnostic {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FixtureRequest {
     pub name: String,
     pub line: usize,
     pub skip_self: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FixtureFunction {
     pub name: String,
     pub line: usize,
@@ -581,7 +582,7 @@ pub struct FixtureFunction {
     pub names_loaded: Vec<String>,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct FixtureState {
     pub defs: BTreeSet<String>,
     pub requests: Vec<FixtureRequest>,
@@ -590,7 +591,7 @@ pub struct FixtureState {
     pub helpers: Vec<FixtureFunction>,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PythonExtra {
     pub fixtures: FixtureState,
     pub imported: BTreeSet<String>,
@@ -598,13 +599,13 @@ pub struct PythonExtra {
     pub type_checking: Vec<usize>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Language {
     Python,
     TypeScript,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FileScan {
     pub path: String,
     pub language: Language,

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from meizel.language.closure import reverse_closure
 from meizel.language.comment_scan import CommentBlock, CommentLink, CommentOptions, CommentScan
+from meizel.language.facts import facts_report
 from meizel.language.file_scan import FileScan
 from meizel.language.frontend import Frontend, RunView, StateKinds
 from meizel.language.frontends import (
@@ -46,6 +47,7 @@ __all__ = [
     "ambient_sources",
     "candidates_of",
     "enabled_frontends",
+    "facts_report",
     "frontend_of",
     "invalidate_policy_caches",
     "is_private_module",

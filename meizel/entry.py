@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
+from meizel.budgets import limits
 from meizel.checkout import GitRepo, read_roles, read_text, source_tree, toplevel
 from meizel.contracts import cli
 from meizel.frontend_deps import FrontendDepsError
@@ -209,6 +210,9 @@ def main(argv: list[str]) -> int:
             source_tree=source_tree,
             today=datetime.now(UTC).date().isoformat(),
             environment=host_environment,
+            budget_report=lambda call_base, paths, dirs, changed, as_json: limits.run_budgets_check(
+                call_base, paths, root, dirs, changed=changed, as_json=as_json
+            ),
         )
         return cli.dispatch(repo, base, args, deps)
     except FrontendDepsError as error:

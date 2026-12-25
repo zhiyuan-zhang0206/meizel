@@ -1,6 +1,6 @@
 # `meizel-rs`: Full CLI Rust Engine
 
-`meizel-rs` is a parallel Rust implementation of all 12 `meizel` CLI subcommands (`check`, `explain`, `impacted`, `tests`, `sync`, `test-cache`, `bootstrap`, `comments`, `debt`, `policy`, `roles`, `reachability`), built on:
+`meizel-rs` is a parallel Rust implementation of all 14 `meizel` CLI subcommands (`check`, `explain`, `impacted`, `tests`, `sync`, `test-cache`, `bootstrap`, `comments`, `debt`, `policy`, `budgets`, `facts`, `roles`, `reachability`), built on:
 
 - `ruff_python_parser` / `ruff_python_ast` for Python parsing and token scanning
 - `oxc_parser` / `oxc_semantic` / `oxc_resolver` for TypeScript/TSX/JS parsing and resolution (no Node.js runtime needed)
@@ -9,7 +9,7 @@
 
 ## CLI Dispatch & Environment Variables
 
-`meizel/entry.py` dispatches all 12 subcommands to `meizel-rs` when available:
+`meizel/entry.py` dispatches all 14 subcommands to `meizel-rs` when available:
 
 - `MEIZEL_ENGINE=auto` (default): use `meizel-rs` when found, otherwise fall back to Python.
 - `MEIZEL_ENGINE=rust`: require `meizel-rs` (exit `2` if missing).
@@ -17,6 +17,20 @@
 - `MEIZEL_RS_BIN`: explicit path to a `meizel-rs` binary.
 - `MEIZEL_TODAY`: ISO date override (`YYYY-MM-DD`, UTC) passed through from `meizel/entry.py` for deterministic `debt` and `test-cache` TTL checks.
 - `MEIZEL_HOST_ENV_JSON` / `MEIZEL_SCANNER_DIGEST`: passed through for `test-cache` so SQLite cache keys stay 100% interoperable between Python and Rust runs.
+- `--no-cache` (global CLI flag): disables persistent scan caches for the invocation (both the Rust stat-verified cache and SQLite test-lane cache).
+
+## Persistent Scan Cache
+
+`meizel-rs` maintains a fail-safe, stat-verified persistent cache under `<git-common-dir>/meizel-rs-cache-v1/`:
+
+- `check.json`: full-repository `check` result and `.cache/meizel/budgets.md` snapshot.
+- `lanes.json`: derived static/native test lanes (`tests --lane static|native --json`).
+- `facts-out.json`: pre-rendered `facts --lang python --json` output for whole-repo queries.
+- `scans.json`: per-file Python `FileScan` entries reused for incremental `facts` runs.
+
+Every cache entry is keyed by schema version, executable `(size, mtime, ctime, ino)`, Git metadata (`index`, `HEAD`, `info/exclude`), tracked directory timestamps, and tracked file timestamps with a 2-second racy-timestamp SHA-256 content-hash guard. Writes use atomic sibling temp-file renames so concurrent invocations cannot observe partial files; corrupted files, read-only directories, and non-git directories are gracefully ignored or rebuilt.
+
+For `tests --lane`, both engines also fall back cleanly to filesystem traversal when `--repo` points at a non-git directory (including one nested inside a parent git checkout).
 
 ## Build & Verify
 
@@ -127,24 +141,15 @@ Before deleting the remaining Python engine and Node bridge:
    - Node/pnpm setup steps from `.github/workflows/ci.yml`
 4. Consider adding a persistent scan cache in `meizel-rs` for `tests --lane static|native` (where Python's warm cache currently runs in ~370 ms vs Rust's stateless ~473 ms re-parse).
 
-## Measured Benchmarks (3,271-file Python + TypeScript monorepo, stateless Rust)
+## Measured Benchmarks (4,683-file Python + TypeScript monorepo, with persistent scan cache)
 
-Uncontended wall-clock timings on a 3,271-file repository (2,840 Python + 431 TypeScript files):
+Uncontended wall-clock timings on a 4,683-file repository (`meizel-rs` outputs verified byte-for-byte identical across cold, warm, `--no-cache`, and Python runs):
 
-| Command | Python Cold | Python Warm | `meizel-rs` | Cold Speedup | Warm Speedup |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| `check` | 6479.7 ms | 1305.6 ms | 271.4 ms | 23.9x | 4.8x |
-| `explain` | 5813.7 ms | 888.7 ms | 236.0 ms | 24.6x | 3.8x |
-| `impacted` | 1219.6 ms | 363.0 ms | 75.7 ms | 16.1x | 4.8x |
-| `tests --lane static` | 4626.8 ms | 379.0 ms | 472.9 ms | 9.8x | 0.8x |
-| `tests --lane native` | 4547.1 ms | 365.3 ms | 473.7 ms | 9.6x | 0.8x |
-| `tests --changed` | 4514.0 ms | 539.9 ms | 425.0 ms | 10.6x | 1.3x |
-| `reachability` | 5784.0 ms | 854.7 ms | 237.8 ms | 24.3x | 3.6x |
-| `roles check` | 437.4 ms | 353.0 ms | 49.4 ms | 8.9x | 7.1x |
-| `comments corpus jsonl` | 2143.5 ms | 443.6 ms | 96.4 ms | 22.2x | 4.6x |
-| `debt` | 141.3 ms | 138.0 ms | 26.6 ms | 5.3x | 5.2x |
-| `debt approved` | 364.4 ms | 346.3 ms | 20.8 ms | 17.5x | 16.7x |
-| `debt sites` | 5046.5 ms | 565.8 ms | 488.7 ms | 10.3x | 1.2x |
-| `debt propagation` | 7781.7 ms | 2786.3 ms | 317.8 ms | 24.5x | 8.8x |
-| `policy diff` | 129.4 ms | 126.9 ms | 26.5 ms | 4.9x | 4.8x |
-| `policy surface` | 1057.2 ms | 1283.7 ms | 1057.0 ms | 1.0x | 1.2x |
+| Command | Python Cold | `meizel-rs` Cold | `meizel-rs` Warm | `meizel-rs` `--no-cache` | Warm vs Cold Speedup | Warm vs Python Speedup |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `check` | 6839.7 ms | 380.3 ms | **7.9 ms** | 238.2 ms | 48.2x | 865.8x |
+| `tests --lane static --json` | 3533.6 ms | 282.0 ms | **7.7 ms** | 238.8 ms | 36.5x | 458.9x |
+| `tests --lane native --json` | 3495.4 ms | 283.5 ms | **8.7 ms** | 245.7 ms | 32.6x | 401.8x |
+| `facts --lang python --json` | 4385.1 ms | 227.3 ms | **29.9 ms** | 169.8 ms | 7.6x | 146.7x |
+| `budgets check --json` | 418.9 ms | 68.3 ms | **64.3 ms** | 63.5 ms | 1.1x | 6.5x |
+| `policy show --json` | 81.5 ms | 4.1 ms | **3.4 ms** | 2.9 ms | 1.2x | 24.0x |

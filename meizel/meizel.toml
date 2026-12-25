@@ -3,7 +3,7 @@ exports = ["api.py", "__main__.py", "allowances.py", "budgets", "checkout.py", "
 [uses]
 "api.py" = ["allowances.py", "budgets", "checkout.py", "contracts", "entry.py", "graph", "language", "lint_common.py", "roles.py", "source_text.py", "test_graph"]
 "__main__.py" = ["entry.py"]
-"entry.py" = ["checkout.py", "contracts", "frontend_deps.py", "graph"]
+"entry.py" = ["budgets", "checkout.py", "contracts", "frontend_deps.py", "graph"]
 "allowances.py" = ["graph", "source_text.py"]
 "installation.py" = ["graph"]
 "budgets" = ["checkout.py", "graph", "language", "lint_common.py", "roles.py", "source_text.py"]
