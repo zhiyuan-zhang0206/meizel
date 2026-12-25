@@ -133,3 +133,107 @@ def test_budgets_check_detects_missing_git_tracked_listing(
     assert _run(tmp_path / "not_a_repo", "budgets", "check", "--json") == 2
     assert _run(root, "policy", "show", "--json") == 0
     assert json.loads(capsys.readouterr().out)["present"] is False
+
+
+def test_facts_python_include_untracked_respects_gitignore_and_non_git(
+    make_repo: RepoFactory, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    root = make_repo(
+        {
+            ".gitignore": "ignored_pkg/\n*.ignored.py\n",
+            "meizel.toml": '[roles]\napplication = ["pkg"]\n',
+            "pkg/__init__.py": "",
+            "pkg/dep.py": "VALUE = 1\n",
+            "pkg/tracked.py": "from pkg.dep import VALUE\n",
+        }
+    )
+    assert _run(root, "facts", "--lang", "python", "--json") == 0
+    baseline = json.loads(capsys.readouterr().out)
+    assert baseline["files"] == ["pkg/__init__.py", "pkg/dep.py", "pkg/tracked.py"]
+
+    (root / "pkg/new_file.py").write_text(
+        "from typing import TYPE_CHECKING\n"
+        "from pkg.dep import VALUE\n"
+        "if TYPE_CHECKING:\n"
+        "    pass\n",
+        encoding="utf-8",
+    )
+    (root / "pkg/skip.ignored.py").write_text("from pkg.dep import VALUE\n", encoding="utf-8")
+    (root / "ignored_pkg").mkdir()
+    (root / "ignored_pkg/secret.py").write_text("VALUE = 2\n", encoding="utf-8")
+
+    # Default remains tracked-only and still rejects untracked targets.
+    assert _run(root, "facts", "--lang", "python", "--json") == 0
+    assert json.loads(capsys.readouterr().out) == baseline
+    assert _run(root, "facts", "--lang", "python", "--json", "pkg/new_file.py") == 2
+    assert "not a tracked file or directory" in capsys.readouterr().err
+
+    # --include-untracked includes non-ignored untracked files and accepts explicit targets.
+    assert _run(root, "facts", "--lang", "python", "--include-untracked", "--json") == 0
+    with_untracked = json.loads(capsys.readouterr().out)
+    assert with_untracked["files"] == [
+        "pkg/__init__.py",
+        "pkg/dep.py",
+        "pkg/new_file.py",
+        "pkg/tracked.py",
+    ]
+    assert any(
+        f["src"] == "pkg/new_file.py" and f["dst"] == "pkg/dep.py" and f["kind"] == "import"
+        for f in with_untracked["facts"]
+    )
+    assert any(
+        row["path"] == "pkg/new_file.py" and row["line"] == 3 and row["allowed"] is False
+        for row in with_untracked["type_checking"]
+    )
+
+    assert (
+        _run(
+            root,
+            "facts",
+            "--lang",
+            "python",
+            "--include-untracked",
+            "--json",
+            "pkg/new_file.py",
+        )
+        == 0
+    )
+    narrowed = json.loads(capsys.readouterr().out)
+    assert narrowed["files"] == ["pkg/new_file.py"]
+    assert len(narrowed["facts"]) == 1
+    assert narrowed["facts"][0]["dst"] == "pkg/dep.py"
+
+    # Ignored and missing targets remain rejected.
+    assert (
+        _run(
+            root,
+            "facts",
+            "--lang",
+            "python",
+            "--include-untracked",
+            "--json",
+            "pkg/skip.ignored.py",
+        )
+        == 2
+    )
+    assert "not a file or directory" in capsys.readouterr().err
+
+    # Deleting the untracked file invalidates immediately (no stale cache).
+    (root / "pkg/new_file.py").unlink()
+    assert _run(root, "facts", "--lang", "python", "--include-untracked", "--json") == 0
+    after_delete = json.loads(capsys.readouterr().out)
+    assert after_delete == baseline
+
+    # Non-git directories (outside and nested inside a parent repo) work with --include-untracked.
+    for label, base in (("outside", tmp_path / "plain_facts"), ("nested", root / "nested_facts")):
+        (base / "pkg").mkdir(parents=True)
+        (base / "meizel.toml").write_text('[roles]\napplication = ["pkg"]\n', encoding="utf-8")
+        (base / "pkg/__init__.py").write_text("", encoding="utf-8")
+        (base / "pkg/dep.py").write_text("X = 1\n", encoding="utf-8")
+        (base / "pkg/app.py").write_text("from pkg.dep import X\n", encoding="utf-8")
+        assert _run(base, "facts", "--lang", "python", "--include-untracked", "--json") == 0
+        non_git = json.loads(capsys.readouterr().out)
+        assert non_git["files"] == ["pkg/__init__.py", "pkg/app.py", "pkg/dep.py"], label
+        assert any(
+            f["src"] == "pkg/app.py" and f["dst"] == "pkg/dep.py" for f in non_git["facts"]
+        ), label

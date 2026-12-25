@@ -401,8 +401,8 @@ class GitRepo:
     # The file index of this checkout: the tracked regular files and the directories above them.
     # Built here, where the repository is read, so a caller holds the value instead of a path it
     # would rebuild the index from.
-    def universe(self) -> Universe:
-        return load_universe(self.root, repo=self)
+    def universe(self, *, include_untracked: bool = False) -> Universe:
+        return load_universe(self.root, include_untracked=include_untracked, repo=self)
 
     def test_lanes(self) -> TestLanes:
         return lanes_at(self.root, repo=self)
@@ -541,7 +541,10 @@ def load_universe(
     root: Path, *, include_untracked: bool = False, repo: GitRepo | None = None
 ) -> Universe:
     seat = repo if repo is not None else GitRepo(root)
-    files = sorted(set(tracked_files(root, include_untracked=include_untracked, regular=True)))
+    if include_untracked and _common_git_dir(root) is None:
+        files = _walk_non_git_files(root)
+    else:
+        files = sorted(set(tracked_files(root, include_untracked=include_untracked, regular=True)))
     return Universe(seat, files)
 
 

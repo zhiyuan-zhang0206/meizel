@@ -1,4 +1,5 @@
-use std::collections::BTreeMap;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
 use ruff_python_ast as ast;
@@ -146,6 +147,7 @@ impl<'u> PythonModules<'u> {
             modules: self,
             aliases,
             roots,
+            bindings_deps: None,
         }
     }
 
@@ -218,7 +220,7 @@ impl<'u> PythonModules<'u> {
         let (owner, name) = dotted.rsplit_once('.')?;
         let module = ctx.resolve_module(owner)?;
         let file = module.file.as_deref()?;
-        let read = self.module_bindings(file);
+        let read = ctx.module_bindings(file);
         if let Some(c) = read.classes.iter().find(|c| c.name == name) {
             return Some(c.clone());
         }
@@ -262,9 +264,28 @@ pub struct ModuleContext<'a, 'u> {
     pub modules: &'a PythonModules<'u>,
     pub aliases: FxHashMap<&'a str, &'a str>,
     pub roots: FxHashSet<String>,
+    bindings_deps: Option<RefCell<BTreeSet<String>>>,
 }
 
 impl<'a, 'u> ModuleContext<'a, 'u> {
+    pub fn with_dep_tracking(mut self) -> Self {
+        self.bindings_deps = Some(RefCell::new(BTreeSet::new()));
+        self
+    }
+
+    pub fn module_bindings(&self, file: &str) -> Arc<Bindings> {
+        if let Some(ref deps) = self.bindings_deps {
+            deps.borrow_mut().insert(file.to_string());
+        }
+        self.modules.module_bindings(file)
+    }
+
+    pub fn take_bindings_deps(&self) -> Vec<String> {
+        match self.bindings_deps {
+            Some(ref deps) => deps.borrow_mut().split_off("").into_iter().collect(),
+            None => Vec::new(),
+        }
+    }
     pub fn canonical_name(&self, dotted: &str) -> String {
         let (head, tail) = match dotted.split_once('.') {
             Some((h, t)) => (h, Some(t)),

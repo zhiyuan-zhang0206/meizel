@@ -618,7 +618,7 @@ pub fn emit(
     changed: Option<&FxHashSet<String>>,
     inputs: &[String],
     py_texts: &FxHashMap<String, String>,
-) -> (Vec<String>, Vec<String>) {
+) -> (Vec<String>, Vec<String>, Option<String>) {
     let mut stdout_lines = Vec::new();
     let mut stderr_lines = Vec::new();
     let empty = FxHashSet::default();
@@ -647,7 +647,7 @@ pub fn emit(
 
     let table = render_snapshots(&snapshots, false);
     let out_path = universe.root.join(".cache/meizel/budgets.md");
-    match out_path
+    let saved_md = match out_path
         .parent()
         .map(fs::create_dir_all)
         .unwrap_or(Ok(()))
@@ -658,14 +658,16 @@ pub fn emit(
                 "meizel: budget headroom: .cache/meizel/budgets.md (full table, report only)"
                     .to_string(),
             );
+            Some(table)
         }
         Err(e) => {
             stderr_lines.push(format!(
                 "meizel: budget artifact unavailable: {e}; full table follows"
             ));
             stdout_lines.push(table);
+            None
         }
-    }
+    };
     let cov = snapshots
         .iter()
         .map(|s| format!("{}={}", s.owner, s.coverage()))
@@ -692,7 +694,7 @@ pub fn emit(
         let att = render_snapshots(&snapshots, true);
         stderr_lines.push(att.trim_end_matches('\n').to_string());
     }
-    (stdout_lines, stderr_lines)
+    (stdout_lines, stderr_lines, saved_md)
 }
 
 const FILE_CEILING_GUIDANCE: &str = "the file budget leaves room for cohesive logic behind a small interface; review responsibility boundaries, separate pure decisions from I/O orchestration, and use one of 3 clean refactoring shapes instead of mechanical shallow splits (*_part[0-9].py or naked *_helpers.py): (1) extract pure data contracts to contracts.py, (2) extract strict Pure Core module, (3) create a cohesive subpackage with a narrow meizel.toml exports door";

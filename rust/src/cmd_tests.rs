@@ -18,7 +18,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use sha2::{Digest, Sha256};
 
 use crate::roles::{check_table as check_roles_table, select_packages};
-use crate::universe::Universe;
+use crate::universe::{Universe, walk_non_git_files};
 
 const FACT_DYNAMIC_FIXTURE: i64 = 1;
 const FACT_DYNAMIC_IMPORT: i64 = 2;
@@ -68,18 +68,6 @@ const GLOBAL_NAMES: &[&str] = &[
     "uv.lock",
     ".python-version",
     "meizel.policy.toml",
-];
-const SKIP_WALK_DIRS: &[&str] = &[
-    ".git",
-    ".venv",
-    ".worktrees",
-    "node_modules",
-    "__pycache__",
-    ".pytest_cache",
-    ".ruff_cache",
-    "tmp",
-    "dist",
-    "build",
 ];
 
 const DYN_MOD_CALLS: &[&str] = &[
@@ -1454,45 +1442,6 @@ fn git_test_digests(universe: &Universe) -> BTreeMap<String, String> {
     let regular = regular_paths(&universe.root, digests.keys().cloned().collect::<Vec<_>>());
     digests.retain(|k, _| regular.contains(k));
     digests
-}
-
-fn walk_non_git_files(root: &Path) -> Vec<String> {
-    let mut found = Vec::new();
-    let mut stack = vec![(String::new(), root.to_path_buf())];
-    while let Some((rel_dir, abs_dir)) = stack.pop() {
-        let Ok(entries) = fs::read_dir(&abs_dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let Ok(name) = entry.file_name().into_string() else {
-                continue;
-            };
-            if SKIP_WALK_DIRS.contains(&name.as_str()) {
-                continue;
-            }
-            if name.starts_with('.') && name != ".python-version" {
-                continue;
-            }
-            let Ok(ft) = entry.file_type() else {
-                continue;
-            };
-            if ft.is_symlink() {
-                continue;
-            }
-            let rel = if rel_dir.is_empty() {
-                name.clone()
-            } else {
-                format!("{rel_dir}/{name}")
-            };
-            if ft.is_dir() {
-                stack.push((rel, entry.path()));
-            } else if ft.is_file() {
-                found.push(rel);
-            }
-        }
-    }
-    found.sort();
-    found
 }
 
 // ---------------------------------------------------------------------------

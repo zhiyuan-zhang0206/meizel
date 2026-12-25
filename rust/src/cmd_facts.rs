@@ -8,11 +8,12 @@ use crate::model::{Sources, basename, first_component, within};
 use crate::policy::{POLICY, load_policy};
 use crate::py_json::py_json_str;
 use crate::py_resolve::PythonModules;
-use crate::py_scanner::{ScannerShared, scan_python_source, type_checking_message};
+use crate::py_scanner::{ScannerShared, scan_python_source_with_deps, type_checking_message};
 use crate::roles::select_packages;
 use crate::scan_cache::{
-    CachedPyScan, ScanCacheContext, file_sig, load_scans_raw, new_scans_entry, save_facts_out,
-    save_scans, scans_snapshot_valid, sha256_bytes, sha256_file,
+    CachedPyScan, RACY_WINDOW_NS, SHARD_COUNT, ScanCacheContext, ScansIndexPayload, ScansShard,
+    file_sig, load_scans, new_scans_index, now_ns, save_facts_out, save_scans_index,
+    save_scans_shard, sha256_bytes, sha256_file, shard_of,
 };
 use crate::universe::Universe;
 
@@ -56,7 +57,84 @@ pub fn hash_py_layout(universe: &Universe) -> String {
         if p.ends_with(".py") || p.ends_with("/pyproject.toml") || p == "meizel.toml" {
             buf.extend_from_slice(p.as_bytes());
             buf.push(0);
+            if p.ends_with("/pyproject.toml") {
+                buf.extend_from_slice(universe.load_text(p).unwrap_or_default().as_bytes());
+                buf.push(0);
+            }
         }
+    }
+    sha256_bytes(&buf)
+}
+
+pub fn hash_ts_layout(universe: &Universe) -> String {
+    let mut buf = Vec::new();
+    for p in &universe.files_sorted {
+        buf.extend_from_slice(p.as_bytes());
+        buf.push(0);
+        if p == "tsconfig.json"
+            || p.ends_with("/tsconfig.json")
+            || p == "package.json"
+            || p.ends_with("/package.json")
+        {
+            buf.extend_from_slice(universe.load_text(p).unwrap_or_default().as_bytes());
+            buf.push(0);
+        }
+    }
+    sha256_bytes(&buf)
+}
+
+pub fn hash_sources(sources: &Sources) -> String {
+    let mut names: Vec<(&str, &str)> = sources
+        .names
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    names.sort_unstable();
+    let mut calls: Vec<(&str, &str)> = sources
+        .calls
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    calls.sort_unstable();
+    let mut uses: Vec<&str> = sources.uses.iter().map(String::as_str).collect();
+    uses.sort_unstable();
+    let mut unless: Vec<(&str, &str, Option<usize>)> = sources
+        .unless
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.parameter.as_str(), v.position))
+        .collect();
+    unless.sort_unstable();
+    let mut buf = Vec::new();
+    for (k, v) in names {
+        buf.extend_from_slice(b"N");
+        buf.extend_from_slice(k.as_bytes());
+        buf.push(0);
+        buf.extend_from_slice(v.as_bytes());
+        buf.push(0);
+    }
+    for (k, v) in calls {
+        buf.extend_from_slice(b"C");
+        buf.extend_from_slice(k.as_bytes());
+        buf.push(0);
+        buf.extend_from_slice(v.as_bytes());
+        buf.push(0);
+    }
+    for u in uses {
+        buf.extend_from_slice(b"U");
+        buf.extend_from_slice(u.as_bytes());
+        buf.push(0);
+    }
+    for (k, param, pos) in unless {
+        buf.extend_from_slice(b"L");
+        buf.extend_from_slice(k.as_bytes());
+        buf.push(0);
+        buf.extend_from_slice(param.as_bytes());
+        buf.push(0);
+        match pos {
+            Some(p) => buf.extend_from_slice(p.to_string().as_bytes()),
+            None => buf.push(b'-'),
+        }
+        buf.push(0);
     }
     sha256_bytes(&buf)
 }
@@ -66,6 +144,7 @@ pub fn run_facts(
     lang: &str,
     targets: &[String],
     as_json: bool,
+    include_untracked: bool,
     cache: &ScanCacheContext,
 ) -> Result<(i32, Vec<String>, Vec<String>), String> {
     if lang != "python" {
@@ -76,7 +155,12 @@ pub fn run_facts(
     for target in targets {
         if !target.is_empty() && !universe.files.contains(target) && !universe.dirs.contains(target)
         {
-            return Err(format!("{target}: not a tracked file or directory"));
+            let label = if include_untracked {
+                "file or directory"
+            } else {
+                "tracked file or directory"
+            };
+            return Err(format!("{target}: not a {label}"));
         }
     }
 
@@ -114,35 +198,79 @@ pub fn run_facts(
         .cloned()
         .collect();
 
-    // Reuse cached Python scans when layout/policy/exe match; re-scan only modified files.
+    let use_cache = cache.enabled && !include_untracked;
+    let saved_at_ns = now_ns();
+    // Reuse cached Python scans when layout/policy/exe match; re-scan only modified files
+    // and any files whose cross-file module_bindings dependencies changed.
     let mut cached_map: BTreeMap<String, CachedPyScan> = BTreeMap::new();
     let mut cached_saved_at = 0i128;
     let mut reuse_existing = false;
-    if let Some(entry) = load_scans_raw(cache)
-        && scans_snapshot_valid(&universe.root, &entry)
-        && entry.policy_sha256 == policy_hash
-        && entry.manifests_sha256 == manifests_hash
-        && entry.py_layout_sha256 == layout_hash
+    let mut prev_has_sources = false;
+    let mut missing_shards = [false; SHARD_COUNT];
+    if use_cache
+        && let Some(loaded) = load_scans(cache)
+        && loaded.index.policy_sha256 == policy_hash
+        && loaded.index.manifests_sha256 == manifests_hash
+        && loaded.index.py_layout_sha256 == layout_hash
     {
-        cached_saved_at = entry.saved_at_ns;
-        cached_map = entry.py_scans;
+        cached_saved_at = loaded.index.saved_at_ns;
+        prev_has_sources = !loaded.index.sources_sha256.is_empty();
+        for (idx, shard_opt) in loaded.shards.into_iter().enumerate() {
+            match shard_opt {
+                Some(shard) => cached_map.extend(shard.py),
+                None => missing_shards[idx] = true,
+            }
+        }
         reuse_existing = true;
     }
 
     let mut scans_to_use = BTreeMap::new();
-    let mut to_scan = Vec::new();
+    let mut dirty_py: FxHashSet<String> = FxHashSet::default();
+    let mut dirty_shards = if reuse_existing {
+        missing_shards
+    } else {
+        [true; SHARD_COUNT]
+    };
+    if reuse_existing {
+        let all_py_set: FxHashSet<&str> = all_py.iter().map(String::as_str).collect();
+        let removed: Vec<String> = cached_map
+            .keys()
+            .filter(|old| !all_py_set.contains(old.as_str()))
+            .cloned()
+            .collect();
+        for old in removed {
+            dirty_shards[shard_of(&old)] = true;
+            cached_map.remove(&old);
+            dirty_py.insert(old);
+        }
+    }
     for path in &selected {
         let full = universe.root.join(path);
         let cur_sig = file_sig(&full);
-        if reuse_existing
-            && let (Some(hit), Some(sig)) = (cached_map.get(path), cur_sig)
-            && sig == hit.sig
-            && (sig.mtime_ns() < cached_saved_at - 2_000_000_000
-                || sha256_file(&full).as_deref() == Some(hit.sha256.as_str()))
-        {
-            scans_to_use.insert(path.clone(), hit.scan.clone());
-        } else {
+        let is_clean = reuse_existing
+            && matches!(
+                (cached_map.get(path), cur_sig),
+                (Some(hit), Some(sig))
+                    if sig == hit.sig
+                        && (sig.mtime_ns() < cached_saved_at - RACY_WINDOW_NS
+                            || (!hit.sha256.is_empty()
+                                && sha256_file(&full).as_deref() == Some(hit.sha256.as_str())))
+            );
+        if !is_clean {
+            dirty_py.insert(path.clone());
+        }
+    }
+    let mut to_scan = Vec::new();
+    for path in &selected {
+        if dirty_py.contains(path) {
             to_scan.push(path.clone());
+            continue;
+        }
+        let hit = &cached_map[path];
+        if hit.deps.iter().any(|d| dirty_py.contains(d)) {
+            to_scan.push(path.clone());
+        } else {
+            scans_to_use.insert(path.clone(), hit.scan.clone());
         }
     }
 
@@ -159,36 +287,52 @@ pub fn run_facts(
                 let text =
                     std::str::from_utf8(&bytes).map_err(|e| format!("{path}: cannot read: {e}"))?;
                 let sig = file_sig(&full).ok_or_else(|| format!("{path}: cannot stat"))?;
-                let scan = scan_python_source(&mods, path, text, &sources, &shared)?;
+                let (scan, deps) =
+                    scan_python_source_with_deps(&mods, path, text, &sources, &shared)?;
                 Ok((
                     path.clone(),
                     CachedPyScan {
                         sig,
                         sha256: sha256_bytes(&bytes),
+                        deps,
                         scan,
                     },
                 ))
             })
             .collect();
         for (path, entry) in scanned? {
+            dirty_shards[shard_of(&path)] = true;
             scans_to_use.insert(path.clone(), entry.scan.clone());
             cached_map.insert(path, entry);
         }
-        if cache.enabled && targets.is_empty() {
-            let dirs: Vec<String> = universe.dirs.iter().cloned().collect();
-            if let Some(new_entry) = new_scans_entry(
-                &universe.root,
-                &dirs,
-                &universe.files_sorted,
-                crate::scan_cache::ScansPayload {
-                    policy_sha256: policy_hash,
-                    manifests_sha256: manifests_hash,
-                    py_layout_sha256: layout_hash,
-                    py_scans: cached_map,
-                },
-            ) {
-                save_scans(cache, &new_entry);
+        // Preserve check's richer scans-v2 cache (with full ambient sources and TS scans)
+        // so running `facts` after an edit does not force the next `check` to cold-scan.
+        if use_cache
+            && targets.is_empty()
+            && !prev_has_sources
+            && let Some(new_index) = new_scans_index(ScansIndexPayload {
+                saved_at_ns,
+                policy_sha256: policy_hash,
+                manifests_sha256: manifests_hash,
+                py_layout_sha256: layout_hash,
+                sources_sha256: String::new(),
+                ts_layout_sha256: String::new(),
+            })
+        {
+            let mut buckets: Vec<ScansShard> =
+                (0..SHARD_COUNT).map(|_| ScansShard::default()).collect();
+            for (path, entry) in cached_map {
+                let idx = shard_of(&path);
+                if dirty_shards[idx] {
+                    buckets[idx].py.insert(path, entry);
+                }
             }
+            (0..SHARD_COUNT).into_par_iter().for_each(|idx| {
+                if dirty_shards[idx] {
+                    save_scans_shard(cache, idx, &buckets[idx]);
+                }
+            });
+            save_scans_index(cache, &new_index);
         }
     }
 
@@ -289,7 +433,7 @@ pub fn run_facts(
     write_str_array(&mut out, packages.iter().map(String::as_str), "  ");
     out.push_str("\n}");
 
-    if cache.enabled && targets.is_empty() {
+    if use_cache && targets.is_empty() {
         let dirs: Vec<String> = universe.dirs.iter().cloned().collect();
         save_facts_out(
             cache,

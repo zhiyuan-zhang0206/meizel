@@ -7,6 +7,7 @@ mod cmd_query;
 mod cmd_sync;
 mod cmd_tests;
 mod comments;
+mod compact_bin;
 mod debt;
 mod engine;
 mod graph;
@@ -164,6 +165,8 @@ enum Commands {
         #[arg(long, value_parser = ["python"])]
         lang: String,
         paths: Vec<String>,
+        #[arg(long = "include-untracked")]
+        include_untracked: bool,
         #[arg(long = "json")]
         as_json: bool,
     },
@@ -485,8 +488,14 @@ fn run() -> Result<i32, String> {
         Commands::Facts {
             lang,
             paths,
+            include_untracked,
             as_json,
-        } if lang == "python" && paths.is_empty() && *as_json && cache.enabled => {
+        } if lang == "python"
+            && paths.is_empty()
+            && !*include_untracked
+            && *as_json
+            && cache.enabled =>
+        {
             if let Some(output_json) = scan_cache::load_valid_facts_out(&cache, &root) {
                 return Ok(emit_tuple((0, vec![output_json], Vec::new())));
             }
@@ -494,7 +503,15 @@ fn run() -> Result<i32, String> {
         _ => {}
     }
 
-    let universe = Universe::from_repo(&root).map_err(|e| e.to_string())?;
+    let include_untracked_facts = matches!(
+        &cli.command,
+        Commands::Facts {
+            include_untracked: true,
+            ..
+        }
+    );
+    let universe = Universe::from_repo_with_untracked(&root, include_untracked_facts)
+        .map_err(|e| e.to_string())?;
 
     match cli.command {
         Commands::Check {
@@ -531,12 +548,15 @@ fn run() -> Result<i32, String> {
                     return Err(format!("{raw}: not a tracked file or directory"));
                 }
             }
-            let (outcome, scans) = engine::run_check_with_scans(
+            let (outcome, check_dirty) = engine::run_check_with_cache(
                 &universe,
                 &targets,
                 only.as_ref(),
                 limit,
                 &budget_input,
+                dump_json,
+                dump_facts.is_some(),
+                &cache,
             )?;
             if targets.is_empty()
                 && only.is_none()
@@ -545,17 +565,25 @@ fn run() -> Result<i32, String> {
                 && !dump_json
                 && dump_facts.is_none()
             {
-                engine::save_check_cache(&universe, &outcome, &scans, &cache);
+                let _ = check_dirty;
+                engine::save_check_cache(&universe, &outcome, &cache);
             }
             if let Some(ref fpath) = dump_facts {
-                let data = serde_json::to_string(&outcome.facts_full).map_err(|e| e.to_string())?;
+                let data = serde_json::to_string(outcome.facts_full.as_deref().unwrap_or(&[]))
+                    .map_err(|e| e.to_string())?;
                 std::fs::write(fpath, data)
                     .map_err(|e| format!("{}: cannot write facts dump: {e}", fpath.display()))?;
             }
             if dump_json {
                 println!(
                     "{}",
-                    serde_json::to_string_pretty(&outcome.parity).map_err(|e| e.to_string())?
+                    serde_json::to_string_pretty(
+                        outcome
+                            .parity
+                            .as_ref()
+                            .ok_or_else(|| "missing parity summary".to_string())?
+                    )
+                    .map_err(|e| e.to_string())?
                 );
                 Ok(outcome.exit_code)
             } else {
@@ -820,6 +848,7 @@ fn run() -> Result<i32, String> {
         Commands::Facts {
             lang,
             paths,
+            include_untracked,
             as_json,
         } => {
             let targets: Vec<String> = paths
@@ -827,7 +856,12 @@ fn run() -> Result<i32, String> {
                 .map(|raw| relative_target(&root, &base, raw))
                 .collect::<Result<_, _>>()?;
             Ok(emit_tuple(cmd_facts::run_facts(
-                &universe, &lang, &targets, as_json, &cache,
+                &universe,
+                &lang,
+                &targets,
+                as_json,
+                include_untracked,
+                &cache,
             )?))
         }
         Commands::Roles { mode } => {

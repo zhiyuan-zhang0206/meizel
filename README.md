@@ -42,9 +42,9 @@ meizel is not on PyPI. Prefer the prebuilt GitHub Release wheels (which bundle `
 ```toml
 [dependency-groups]
 dev = [
-    "meizel @ https://github.com/zhiyuan-zhang0206/meizel/releases/download/v0.14.0/meizel-0.14.0-py3-none-macosx_11_0_arm64.whl ; sys_platform == 'darwin' and platform_machine == 'arm64'",
-    "meizel @ https://github.com/zhiyuan-zhang0206/meizel/releases/download/v0.14.0/meizel-0.14.0-py3-none-manylinux_2_28_x86_64.whl ; sys_platform == 'linux' and platform_machine == 'x86_64'",
-    "meizel @ https://github.com/zhiyuan-zhang0206/meizel/releases/download/v0.14.0/meizel-0.14.0-py3-none-manylinux_2_28_aarch64.whl ; sys_platform == 'linux' and platform_machine == 'aarch64'",
+    "meizel @ https://github.com/zhiyuan-zhang0206/meizel/releases/download/v0.15.0/meizel-0.15.0-py3-none-macosx_11_0_arm64.whl ; sys_platform == 'darwin' and platform_machine == 'arm64'",
+    "meizel @ https://github.com/zhiyuan-zhang0206/meizel/releases/download/v0.15.0/meizel-0.15.0-py3-none-manylinux_2_28_x86_64.whl ; sys_platform == 'linux' and platform_machine == 'x86_64'",
+    "meizel @ https://github.com/zhiyuan-zhang0206/meizel/releases/download/v0.15.0/meizel-0.15.0-py3-none-manylinux_2_28_aarch64.whl ; sys_platform == 'linux' and platform_machine == 'aarch64'",
 ]
 ```
 
