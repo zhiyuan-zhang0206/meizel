@@ -21,7 +21,7 @@
 
 ## Persistent Scan Cache
 
-`meizel-rs` maintains a fail-safe, stat-verified persistent cache under `<git-common-dir>/meizel-rs-cache-v1/`:
+`meizel-rs` maintains a fail-safe, stat-verified persistent cache isolated per worktree under `<git-dir>/meizel-rs-cache-v1/` (so concurrent `git worktree` checkouts never overwrite one another, and `git worktree remove` cleans up automatically):
 
 - `check.json`: full-repository `check` result and `.cache/meizel/budgets.md` snapshot.
 - `lanes.json`: derived static/native test lanes (`tests --lane static|native --json`).

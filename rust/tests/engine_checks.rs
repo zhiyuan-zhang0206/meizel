@@ -445,3 +445,185 @@ fn policy_show_budgets_check_and_facts_error_contracts() {
     let bad_facts = repo.run(&["facts", "--lang", "python", "--json"]);
     assert_eq!(bad_facts.status.code(), Some(2));
 }
+
+#[test]
+fn scan_cache_is_isolated_per_git_worktree() {
+    let repo = TempRepo::new(
+        "worktree-cache",
+        &[
+            (
+                "meizel.toml",
+                "[roles]\napplication = [\"pkg\"]\ntests = [\"tests\"]\n[uses]\n\"tests\" = [\"pkg\"]\n",
+            ),
+            ("pkg/__init__.py", ""),
+            ("pkg/meizel.toml", "exports = [\"a.py\"]\n"),
+            ("pkg/a.py", "VALUE = 1\n"),
+            (
+                "tests/test_a.py",
+                "from pkg.a import VALUE\ndef test_v() -> None:\n    assert VALUE == 1\n",
+            ),
+        ],
+    );
+    let wt_dir = repo.0.parent().unwrap().join(format!(
+        "meizel-rs-wt-{}-{}",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = fs::remove_dir_all(&wt_dir);
+    run_git(
+        &repo.0,
+        &[
+            "worktree",
+            "add",
+            "--detach",
+            wt_dir.to_str().unwrap(),
+            "HEAD",
+        ],
+    );
+
+    struct WorktreeGuard<'a> {
+        repo_root: &'a Path,
+        wt_dir: PathBuf,
+    }
+    impl Drop for WorktreeGuard<'_> {
+        fn drop(&mut self) {
+            let _ = Command::new("git")
+                .current_dir(self.repo_root)
+                .args([
+                    "worktree",
+                    "remove",
+                    "--force",
+                    self.wt_dir.to_str().unwrap(),
+                ])
+                .output();
+            let _ = fs::remove_dir_all(&self.wt_dir);
+        }
+    }
+    let wt_guard = WorktreeGuard {
+        repo_root: &repo.0,
+        wt_dir: wt_dir.clone(),
+    };
+
+    let main_cache = repo.0.join(".git/meizel-rs-cache-v1");
+    let wt_git_dir = {
+        let dot_git = fs::read_to_string(wt_dir.join(".git")).unwrap();
+        let raw = dot_git
+            .lines()
+            .next()
+            .unwrap()
+            .strip_prefix("gitdir:")
+            .unwrap()
+            .trim();
+        let p = PathBuf::from(raw);
+        if p.is_absolute() { p } else { wt_dir.join(p) }
+    };
+    let wt_cache = wt_git_dir.join("meizel-rs-cache-v1");
+    assert_ne!(main_cache, wt_cache);
+
+    let run_in = |dir: &Path, args: &[&str]| {
+        Command::new(bin_path())
+            .arg("--repo")
+            .arg(dir)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    // Populate both worktree caches independently.
+    assert_eq!(run_in(&repo.0, &["check"]).status.code(), Some(0));
+    assert_eq!(
+        run_in(&repo.0, &["tests", "--lane", "static", "--json"])
+            .status
+            .code(),
+        Some(0)
+    );
+    assert_eq!(
+        run_in(&repo.0, &["facts", "--lang", "python", "--json"])
+            .status
+            .code(),
+        Some(0)
+    );
+    assert!(main_cache.join("check.json").is_file());
+    assert!(main_cache.join("lanes.json").is_file());
+    assert!(main_cache.join("facts-out.json").is_file());
+    assert!(!wt_cache.exists());
+
+    // Snapshot main checkout cache bytes before running anything in the linked worktree.
+    let main_check_before = fs::read(main_cache.join("check.json")).unwrap();
+    let main_lanes_before = fs::read(main_cache.join("lanes.json")).unwrap();
+    let main_facts_before = fs::read(main_cache.join("facts-out.json")).unwrap();
+
+    assert_eq!(run_in(&wt_dir, &["check"]).status.code(), Some(0));
+    assert_eq!(
+        run_in(&wt_dir, &["tests", "--lane", "static", "--json"])
+            .status
+            .code(),
+        Some(0)
+    );
+    assert_eq!(
+        run_in(&wt_dir, &["facts", "--lang", "python", "--json"])
+            .status
+            .code(),
+        Some(0)
+    );
+    assert!(wt_cache.join("check.json").is_file());
+    assert!(wt_cache.join("lanes.json").is_file());
+    assert!(wt_cache.join("facts-out.json").is_file());
+
+    // Diverge linked worktree and re-run commands inside it.
+    fs::write(
+        wt_dir.join("tests/test_wt_only.py"),
+        "def test_wt() -> None:\n    assert True\n",
+    )
+    .unwrap();
+    let wt_lanes = run_in(&wt_dir, &["tests", "--lane", "static", "--json"]);
+    let wt_val: serde_json::Value = serde_json::from_slice(&wt_lanes.stdout).unwrap();
+    assert_eq!(wt_val["count"], 2);
+    assert_eq!(run_in(&wt_dir, &["check"]).status.code(), Some(0));
+    assert_eq!(
+        run_in(&wt_dir, &["facts", "--lang", "python", "--json"])
+            .status
+            .code(),
+        Some(0)
+    );
+
+    // Linked worktree never modified main checkout's cache files (exact bytes).
+    assert_eq!(
+        fs::read(main_cache.join("check.json")).unwrap(),
+        main_check_before
+    );
+    assert_eq!(
+        fs::read(main_cache.join("lanes.json")).unwrap(),
+        main_lanes_before
+    );
+    assert_eq!(
+        fs::read(main_cache.join("facts-out.json")).unwrap(),
+        main_facts_before
+    );
+
+    // Snapshot linked worktree cache bytes, then re-run in main checkout.
+    let wt_lanes_before = fs::read(wt_cache.join("lanes.json")).unwrap();
+    let main_lanes = run_in(&repo.0, &["tests", "--lane", "static", "--json"]);
+    let main_val: serde_json::Value = serde_json::from_slice(&main_lanes.stdout).unwrap();
+    assert_eq!(main_val["count"], 1);
+    assert_eq!(
+        fs::read(wt_cache.join("lanes.json")).unwrap(),
+        wt_lanes_before
+    );
+
+    let main_cached: serde_json::Value =
+        serde_json::from_slice(&fs::read(main_cache.join("lanes.json")).unwrap()).unwrap();
+    let wt_cached: serde_json::Value =
+        serde_json::from_slice(&fs::read(wt_cache.join("lanes.json")).unwrap()).unwrap();
+    assert_eq!(
+        main_cached["static_tests"],
+        serde_json::json!(["tests/test_a.py"])
+    );
+    assert_eq!(
+        wt_cached["static_tests"],
+        serde_json::json!(["tests/test_a.py", "tests/test_wt_only.py"])
+    );
+
+    drop(wt_guard);
+    assert!(!wt_cache.exists());
+}

@@ -118,7 +118,9 @@ impl ScanCacheContext {
                 enabled: false,
             };
         }
-        let dir = fast_git_common_dir(root).map(|common| common.join(CACHE_DIR_NAME));
+        let dir = fast_git_common_dir(root)
+            .and_then(|_| git_dir_for_meta(root))
+            .map(|git_dir| git_dir.join(CACHE_DIR_NAME));
         Self {
             enabled: dir.is_some(),
             dir,
