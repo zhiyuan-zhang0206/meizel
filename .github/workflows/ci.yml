@@ -178,10 +178,10 @@ jobs:
             echo "ERROR: cargo unexpectedly present on $SMOKE_PATH" >&2
             exit 1
           fi
-          env -i PATH="$SMOKE_PATH" HOME="$RUNNER_TEMP" TMPDIR="$RUNNER_TEMP" \
-            MEIZEL_ENGINE=rust "$SMOKE_VENV/bin/python" -c 'import pathlib, sys; import meizel.entry as e; assert pathlib.Path(e.__file__).resolve().is_relative_to(pathlib.Path(sys.prefix).resolve()); b = e._find_rust_binary(); assert b is not None and b.resolve() == (pathlib.Path(sys.prefix) / "bin" / "meizel-rs").resolve(), b'
           (
             cd "$RUNNER_TEMP"
+            env -i PATH="$SMOKE_PATH" HOME="$RUNNER_TEMP" TMPDIR="$RUNNER_TEMP" \
+              MEIZEL_ENGINE=rust "$SMOKE_VENV/bin/python" -c 'import pathlib, sys; import meizel.entry as e; assert pathlib.Path(e.__file__).resolve().is_relative_to(pathlib.Path(sys.prefix).resolve()), e.__file__; b = e._find_rust_binary(); assert b is not None and b.resolve() == (pathlib.Path(sys.prefix) / "bin" / "meizel-rs").resolve(), b'
             env -i PATH="$SMOKE_PATH" HOME="$RUNNER_TEMP" TMPDIR="$RUNNER_TEMP" \
               MEIZEL_ENGINE=rust "$SMOKE_VENV/bin/python" -m meizel --repo "$GITHUB_WORKSPACE" check
             env -i PATH="$SMOKE_PATH" HOME="$RUNNER_TEMP" TMPDIR="$RUNNER_TEMP" \
