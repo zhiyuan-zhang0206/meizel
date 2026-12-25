@@ -109,8 +109,6 @@ def main() -> int:
         "}\n\n",
         _emit_str_slice("STDLIB_MODULE_NAMES", list(sys.stdlib_module_names)),
         "\n",
-        _emit_str_slice("BUILTIN_MODULE_NAMES", list(sys.builtin_module_names)),
-        "\n",
         _emit_str_slice("PYTHON_KEYWORDS", keywords),
         "\n",
         _emit_str_slice("ALL_KNOWN_STDLIB", list(ALL_KNOWN_STDLIB)),

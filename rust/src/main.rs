@@ -16,6 +16,7 @@ mod roles;
 mod rule;
 mod tables;
 #[allow(dead_code)]
+#[rustfmt::skip]
 mod tables_gen;
 mod ts_config;
 mod ts_scanner;

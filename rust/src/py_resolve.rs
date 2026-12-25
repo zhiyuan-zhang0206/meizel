@@ -403,7 +403,7 @@ fn load_standalone_projects(
                 .as_str()
                 .ok_or_else(|| format!("{ppath}: invalid wheel package path"))?;
             let name = pkg.rsplit('/').next().unwrap_or(pkg);
-            if tables().stdlib_modules.contains(name) || tables().builtin_modules.contains(name) {
+            if tables().stdlib_modules.contains(name) {
                 return Err(format!(
                     "{project}: native package alias '{name}' collides with the standard library"
                 ));

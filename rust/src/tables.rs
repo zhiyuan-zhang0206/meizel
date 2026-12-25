@@ -4,15 +4,14 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::model::{ItemReads, Language, PurityItem};
 use crate::tables_gen::{
-    ALLOWED_STDLIB_MODULES, ALWAYS_MODULE_NAMES, BUILTIN_MODULE_NAMES, CHANNEL_MODULES,
-    DEFAULT_IMPURE_CALLS, FILESYSTEM_READS, IMPURE_DOTTED_STDLIB_MODULES, IMPURE_STDLIB_MODULES,
-    INTERVAL_CLOCKS, METHOD_READS, MethodReadSpec, SEEDABLE_GENERATORS, SLEEP_CALLS,
-    STDLIB_MODULE_NAMES, SURFACE_EXACT, SURFACE_PATTERNS, SURFACE_TOP_LEVEL, SurfaceJudgment,
+    ALLOWED_STDLIB_MODULES, ALWAYS_MODULE_NAMES, CHANNEL_MODULES, DEFAULT_IMPURE_CALLS,
+    FILESYSTEM_READS, IMPURE_DOTTED_STDLIB_MODULES, IMPURE_STDLIB_MODULES, INTERVAL_CLOCKS,
+    METHOD_READS, MethodReadSpec, SEEDABLE_GENERATORS, SLEEP_CALLS, STDLIB_MODULE_NAMES,
+    SURFACE_EXACT, SURFACE_PATTERNS, SURFACE_TOP_LEVEL, SurfaceJudgment,
 };
 
 pub struct Tables {
     pub stdlib_modules: FxHashSet<&'static str>,
-    pub builtin_modules: FxHashSet<&'static str>,
     pub allowed_stdlib: FxHashSet<&'static str>,
     pub impure_stdlib: FxHashSet<&'static str>,
     pub impure_dotted_stdlib: FxHashSet<&'static str>,
@@ -53,7 +52,6 @@ pub fn tables() -> &'static Tables {
         }
         Tables {
             stdlib_modules: STDLIB_MODULE_NAMES.iter().copied().collect(),
-            builtin_modules: BUILTIN_MODULE_NAMES.iter().copied().collect(),
             allowed_stdlib: ALLOWED_STDLIB_MODULES.iter().copied().collect(),
             impure_stdlib: IMPURE_STDLIB_MODULES.iter().copied().collect(),
             impure_dotted_stdlib: IMPURE_DOTTED_STDLIB_MODULES.iter().copied().collect(),
