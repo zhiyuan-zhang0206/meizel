@@ -1,4 +1,4 @@
-"""`debt carry`: recorded debt follows a file that git sees as renamed, and a symbol moved by hand.
+"""`debt carry`: recorded debt follows renamed files and symbols moved by hand.
 
 A baseline names files, so moving a file leaves its entries behind (paid, but not removed) and the
 violations at the new place unrecorded. Carrying relocates the entries; it never adds one, never
@@ -71,22 +71,68 @@ def default_base(repo: Checkout) -> str:
 
 
 def renames_since(repo: Checkout, base: str) -> dict[str, str]:
-    """`old -> new` for the files git detects as renamed between `base` and the working tree."""
+    """File moves between `base` and the working tree, excluding manifests."""
     if base.startswith("-"):
         raise MeizelError(f"{base}: not a git ref")
-    listing = repo.run_text("diff", "-M", "--name-status", "-z", base).split("\0")
+    listing = iter(
+        repo.run_text("diff", "-M", "-l0", "--name-status", "-z", base, "--").split("\0")
+    )
     found: dict[str, str] = {}
-    index = 0
-    while index < len(listing) and listing[index]:
-        status = listing[index]
-        if status.startswith("R"):
-            old, new = listing[index + 1], listing[index + 2]
-            if old.rsplit("/", 1)[-1] != MANIFEST and new.rsplit("/", 1)[-1] != MANIFEST:
-                found[old] = new
-            index += 3
-        else:
-            index += 2
+    deleted: set[str] = set()
+    added: set[str] = set()
+    for status in listing:
+        if not status:
+            break
+        path = next(listing)
+        if status.startswith(("R", "C")):
+            new = next(listing)
+            if (
+                status.startswith("R")
+                and path.rsplit("/", 1)[-1] != MANIFEST
+                and new.rsplit("/", 1)[-1] != MANIFEST
+            ):
+                found[path] = new
+        elif path.rsplit("/", 1)[-1] != MANIFEST:
+            if status == "D":
+                deleted.add(path)
+            elif status == "A":
+                added.add(path)
+    if found and deleted and added:
+        found.update(_directory_renames(found, repo.universe().dirs, deleted, added))
     return found
+
+
+def _directory_renames(
+    moved: dict[str, str], current_dirs: frozenset[str], deleted: set[str], added: set[str]
+) -> dict[str, str]:
+    # Only Git's own pairs establish a directory move. Each matching trailing component is
+    # evidence for one prefix pair, and any file left under the old prefix rules it out.
+    destinations: dict[str, set[str]] = {}
+    for source, target in moved.items():
+        old, new = source, target
+        while True:
+            old_dir, _, old_name = old.rpartition("/")
+            new_dir, _, new_name = new.rpartition("/")
+            if not old_dir or not new_dir or old_dir == new_dir or old_name != new_name:
+                break
+            if old_dir not in current_dirs:
+                destinations.setdefault(old_dir, set()).add(new_dir)
+            old, new = old_dir, new_dir
+
+    directories = {old: next(iter(news)) for old, news in destinations.items() if len(news) == 1}
+    sources: dict[str, list[str]] = {}
+    for old in deleted:
+        directory = parent_of(old)
+        while directory:
+            if directory in directories:
+                new = directories[directory] + old[len(directory) :]
+                if new in added:
+                    sources.setdefault(new, []).append(old)
+                    break
+            directory = parent_of(directory)
+    # Two emptied directories can have Git evidence for the same destination. Claim a target
+    # only if its deepest matching directory move identifies one source.
+    return {olds[0]: new for new, olds in sources.items() if len(olds) == 1}
 
 
 # The directory that owns an edge's debt: the lowest common directory of its two files.

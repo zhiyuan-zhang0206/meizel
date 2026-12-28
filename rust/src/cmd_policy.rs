@@ -3,7 +3,7 @@ use std::fs;
 use std::path::Path;
 
 use crate::manifest::{Manifest, load_manifests};
-use crate::model::{OS_KINDS, py_repr};
+use crate::model::{OS_KINDS, parent_of, py_repr};
 use crate::py_json::{PyJson, format_pretty};
 use crate::universe::{MANIFEST, Universe};
 
@@ -826,13 +826,15 @@ pub(crate) fn renames_since(
         return Err(format!("{base}: not a git ref"));
     }
     let bytes = universe
-        .run_git(&["diff", "-M", "--name-status", "-z", base])
+        .run_git(&["diff", "-M", "-l0", "--name-status", "-z", base, "--"])
         .map_err(|e| e.to_string())?;
     let parts: Vec<&str> = bytes
         .split(|&b| b == 0)
         .map(|s| std::str::from_utf8(s).map_err(|e| format!("non-UTF-8 git diff path: {e}")))
         .collect::<Result<_, _>>()?;
     let mut found = BTreeMap::new();
+    let mut deleted = BTreeSet::new();
+    let mut added = BTreeSet::new();
     let mut index = 0;
     while index < parts.len() && !parts[index].is_empty() {
         let status = parts[index];
@@ -848,10 +850,74 @@ pub(crate) fn renames_since(
             }
             index += 3;
         } else {
+            let path = parts[index + 1];
+            if path.rsplit('/').next() != Some(MANIFEST) {
+                match status {
+                    "D" => {
+                        deleted.insert(path);
+                    }
+                    "A" => {
+                        added.insert(path);
+                    }
+                    _ => {}
+                }
+            }
             index += 2;
         }
     }
+    if !found.is_empty() && !deleted.is_empty() && !added.is_empty() {
+        found.extend(directory_renames(universe, &found, &deleted, &added));
+    }
     Ok(found)
+}
+
+fn directory_renames(
+    universe: &Universe,
+    moved: &BTreeMap<String, String>,
+    deleted: &BTreeSet<&str>,
+    added: &BTreeSet<&str>,
+) -> BTreeMap<String, String> {
+    // Only Git's own same-suffix pairs establish a move out of an emptied directory.
+    let mut destinations: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    for (old, new) in moved {
+        let (mut old, mut new) = (old.as_str(), new.as_str());
+        while let (Some((old_dir, old_name)), Some((new_dir, new_name))) =
+            (old.rsplit_once('/'), new.rsplit_once('/'))
+        {
+            if old_dir == new_dir || old_name != new_name {
+                break;
+            }
+            if !universe.dirs.contains(old_dir) {
+                destinations.entry(old_dir).or_default().insert(new_dir);
+            }
+            (old, new) = (old_dir, new_dir);
+        }
+    }
+    let directories: BTreeMap<&str, &str> = destinations
+        .into_iter()
+        .filter(|(_, news)| news.len() == 1)
+        .map(|(old, news)| (old, *news.first().unwrap()))
+        .collect();
+    let mut sources: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for &old in deleted {
+        let mut directory = parent_of(old);
+        while !directory.is_empty() {
+            if let Some(new_dir) = directories.get(directory)
+                && let Some(&new) =
+                    added.get(format!("{new_dir}{}", &old[directory.len()..]).as_str())
+            {
+                sources.entry(new).or_default().push(old);
+                break;
+            }
+            directory = parent_of(directory);
+        }
+    }
+    // Each source chooses its deepest match. A destination contested by two sources is ambiguous.
+    sources
+        .into_iter()
+        .filter(|(_, olds)| olds.len() == 1)
+        .map(|(new, olds)| (olds[0].to_string(), new.to_string()))
+        .collect()
 }
 
 #[derive(Debug, Clone)]
