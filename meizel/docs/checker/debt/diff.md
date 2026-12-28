@@ -37,9 +37,12 @@ not a repair and must not look like one.
   the ref, and it would not declare a child that is not there. **content** is what the change
   records beyond that: judged. Every recorded key must be one the rules find in the ref, with no
   greater count, so a declaration cannot hide a new violation and a violation cannot ride along.
-  The reference's content is measured at the change's own paths — a file
-  git reports as renamed is moved before it is measured — so a rename is neither a rule change nor
-  growth, for file keys and edge keys alike, and a declaration that follows the rename lines up. Only
+  The reference's content is measured at the change's own paths. Git's rename pairs also
+  establish directory moves when all pairs preserving a relative path point to one destination
+  and no tracked files remain in the old directory. Unmatched deletions and additions with the
+  same relative path then follow the deepest matching move when the pairing is unique.
+  This keeps carried file and edge debt at the path where the change records it.
+  The replay drops roles for new top-level directories that have no files in the replay. Only
   the rule code and the policy are the change's own in that replay: every other file under `meizel/`
   (tests, the state rules, `allowances.py`) is content and is measured as the reference left it. A
   manifest that is malformed rather than merely ahead of the ref's content stops the comparison.
@@ -64,6 +67,7 @@ not a repair and must not look like one.
   A file the change moved is measured at the path the ref had it — the declarations are the ref's and name
   that path — so a rename is no repayment and no growth in this column either, and a read added while its
   file moves is the negative number it is.
+  When the ref declares roles, new paths outside those roles are omitted from this replay.
   Repaid is reported, never judged: the gate still fails on content growth alone.
 - Deleting a whole `[uses]` or `[exports]` entry is **not** a rule change: the reference's replay
   declares the legal edges it finds again, so the debt it uncovers is recorded as **content** growth.

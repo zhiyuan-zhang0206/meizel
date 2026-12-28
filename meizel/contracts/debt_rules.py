@@ -60,7 +60,12 @@ from meizel.contracts.debt_symbol import SymbolMove, defines, retarget_imports
 from meizel.contracts.declare import declare
 from meizel.contracts.policy import POLICY, load_policy, policy_at
 from meizel.contracts.policy import changes as policy_changes
-from meizel.contracts.sync import prepare_policy_snapshot, prune, regenerate_role_regions
+from meizel.contracts.sync import (
+    prepare_policy_snapshot,
+    prune,
+    regenerate_role_regions,
+    remove_entries,
+)
 from meizel.graph.model import Code, Diagnostic, MeizelError
 from meizel.graph.universe import MANIFEST, Checkout, EditPlan, Universe
 from meizel.language import invalidate_policy_caches
@@ -420,14 +425,36 @@ def _apply_deletions(repo: Checkout, ref: str, base: Checkout, moved: Mapping[st
     base.stage_all()
 
 
+def _declared_roles(checkout: Checkout) -> Mapping[str, tuple[str, ...]]:
+    if checkout.has_file(MANIFEST):
+        try:
+            return checkout.tree.roles()
+        except MeizelError:
+            # Manifests need not declare roles. Replay validation reports malformed declarations.
+            return {}
+    return {}
+
+
 # The head's manifests, minus their debt tables, over the base's content: what is measured is the
 # head's device, and what it is measured in is the base's code. A manifest the head dropped is dropped
 # from the base too, so deleting a declaration reads as a rule change as well.
 def _apply_declarations(repo: Checkout, base: Checkout) -> None:
     staged = base.universe()
-    head_paths = {path for path in repo.universe().files if path.rsplit("/", 1)[-1] == MANIFEST}
+    head = repo.universe()
+    head_paths = {path for path in head.files if path.rsplit("/", 1)[-1] == MANIFEST}
     base_paths = {path for path in staged.files if path.rsplit("/", 1)[-1] == MANIFEST}
     wanted = {path: set_debt(repo.load_text(path, default=""), {}) for path in sorted(head_paths)}
+    if MANIFEST in wanted:
+        # A role introduced for new content can name a directory that has no files in this replay.
+        # Like an export for a new file, it has no site to measure until that content exists.
+        replay_files = (staged.files - base_paths) | {
+            path for path, text in wanted.items() if text or path in base_paths
+        }
+        replay_tops = {path.split("/", 1)[0] for path in replay_files if "/" in path}
+        absent = head.dirs - replay_tops
+        removals = {role: set(names) & absent for role, names in _declared_roles(repo).items()}
+        if any(removals.values()):
+            wanted[MANIFEST] = remove_entries(wanted[MANIFEST], {"roles": removals})
     writes = {
         base.root / path: text
         for path, text in wanted.items()
@@ -454,11 +481,16 @@ def _apply_content(repo: Checkout, ref: str, checkout: Checkout, moved: Mapping[
     # mirror of `_apply_renames`, which moves the ref's content to the change's paths for `found`.
     device = set(_changed_under(repo, ref, list(RULE_PATHS)))
     back = {new: old for old, new in moved.items()}
+    named = {name for names in _declared_roles(checkout).values() for name in names}
     for rel in _changed_under(repo, ref, []):
         if rel in device or rel.rsplit("/", 1)[-1] == MANIFEST:
             continue
         target = back.get(rel, rel)
         if repo.has_file(rel):
+            # The ref's roles cannot measure a package first declared by the change.
+            top, slash, _ = target.partition("/")
+            if named and slash and top not in named:
+                continue
             path = checkout.root / target
             dirs.append(path.parent)
             byte_writes[path] = repo.load_bytes(rel)
@@ -468,11 +500,6 @@ def _apply_content(repo: Checkout, ref: str, checkout: Checkout, moved: Mapping[
     # all of it, because the ref's device cannot read its own roles over a tree without that directory.
     # Keeping the ref's files there measures their debt as unpaid, the stricter side of `repaid`.
     head_tops = {path.split("/", 1)[0] for path in repo.universe().files} if deletes else set()
-    named = (
-        {name for names in checkout.tree.roles().values() for name in names}
-        if deletes and checkout.has_file(MANIFEST)
-        else set()
-    )
     kept = [
         path
         for path in deletes

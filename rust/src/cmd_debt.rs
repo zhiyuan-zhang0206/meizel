@@ -36,7 +36,7 @@ use crate::policy::{Policy, check_policy, load_policy};
 use crate::py_judge::{python_rules, python_sources};
 use crate::py_resolve::{PythonModules, ScopeArena, dotted_chain};
 use crate::py_scanner::{ScannerShared, scan_python_source};
-use crate::roles::{check_roles, select_packages};
+use crate::roles::{check_roles, read_roles, select_packages};
 use crate::rule::type_cast_diagnostics;
 use crate::rule::{
     Projection, ambient_diagnostics, any_collaborator_diagnostics, approval_problems,
@@ -4347,16 +4347,54 @@ fn apply_declarations(repo: &Universe, base: &Universe) -> Result<(), String> {
         .cloned()
         .collect();
     let empty_debt = DebtTable::new();
+    let mut wanted: BTreeMap<&str, String> = head_paths
+        .iter()
+        .map(|path| {
+            (
+                path.as_str(),
+                set_debt(&repo.load_text(path).unwrap_or_default(), &empty_debt),
+            )
+        })
+        .collect();
+    let replay_tops: FxHashSet<&str> = staged
+        .files_sorted
+        .iter()
+        .map(String::as_str)
+        .filter(|p| !base_paths.contains(*p))
+        .chain(wanted.iter().filter_map(|(&path, text)| {
+            (!text.is_empty() || base_paths.contains(path)).then_some(path)
+        }))
+        .filter_map(|p| p.split_once('/').map(|(top, _)| top))
+        .collect();
+    // Declarations for directories holding only new content have no site in this replay.
+    let missing_roles: BTreeMap<String, BTreeSet<String>> = read_roles(repo)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|(role, dirs)| {
+            let absent: BTreeSet<String> = dirs
+                .into_iter()
+                .filter(|dir| repo.dirs.contains(dir) && !replay_tops.contains(dir.as_str()))
+                .collect();
+            (!absent.is_empty()).then_some((role, absent))
+        })
+        .collect();
+    if !missing_roles.is_empty()
+        && let Some(text) = wanted.get_mut(MANIFEST)
+    {
+        *text = mt_remove_entries(
+            text,
+            &BTreeMap::from([("roles".to_string(), missing_roles)]),
+        )?;
+    }
     let mut writes = BTreeMap::new();
-    for path in &head_paths {
-        let wanted = set_debt(&repo.load_text(path).unwrap_or_default(), &empty_debt);
-        let cur = if staged.files.contains(path.as_str()) {
+    for (path, text) in wanted {
+        let cur = if staged.files.contains(path) {
             staged.load_text(path).unwrap_or_default()
         } else {
             String::new()
         };
-        if cur != wanted {
-            writes.insert(base.root.join(path), wanted);
+        if cur != text {
+            writes.insert(base.root.join(path), text);
         }
     }
     let deletes: Vec<PathBuf> = base_paths
@@ -4383,6 +4421,11 @@ fn apply_content(
         .iter()
         .map(|(old, new)| (new.as_str(), old.as_str()))
         .collect();
+    let named: FxHashSet<String> = read_roles(checkout)
+        .unwrap_or_default()
+        .into_values()
+        .flatten()
+        .collect();
     let mut writes: BTreeMap<PathBuf, Vec<u8>> = BTreeMap::new();
     let mut deletes: Vec<PathBuf> = Vec::new();
     for rel in changed_under(repo, git_ref, &[])? {
@@ -4391,6 +4434,13 @@ fn apply_content(
         }
         let target = back.get(rel.as_str()).copied().unwrap_or(rel.as_str());
         if has_file(&repo.root, &rel) {
+            // The ref's roles cannot measure a package first declared by the change.
+            if !named.is_empty()
+                && let Some((top, _)) = target.split_once('/')
+                && !named.contains(top)
+            {
+                continue;
+            }
             writes.insert(checkout.root.join(target), load_bytes(&repo.root, &rel)?);
         } else if has_file(&checkout.root, target) {
             deletes.push(checkout.root.join(target));
@@ -4403,22 +4453,6 @@ fn apply_content(
             .iter()
             .map(|p| first_component(p))
             .collect()
-    };
-    let named: FxHashSet<String> = if !deletes.is_empty() && has_file(&checkout.root, MANIFEST) {
-        let text = checkout.load_text(MANIFEST).unwrap_or_default();
-        toml::from_str::<toml::Value>(&text)
-            .ok()
-            .and_then(|d| d.as_table().and_then(|t| t.get("roles")).cloned())
-            .map(|r| {
-                crate::roles::check_table(&r)
-                    .0
-                    .into_values()
-                    .flatten()
-                    .collect()
-            })
-            .unwrap_or_default()
-    } else {
-        FxHashSet::default()
     };
     let kept_deletes: Vec<PathBuf> = deletes
         .into_iter()

@@ -83,6 +83,108 @@ def test_a_renamed_directory_takes_its_recorded_debt_along(
     assert "no content growth" in out
 
 
+SHORT_FILE = "import os\nVALUE = os.environ['A']\n"
+REWRITTEN_SHORT_FILE = "import os\nRENAMED_VALUE = os.environ['B']\n"
+
+
+@pytest.mark.parametrize(
+    ("old", "new", "anchor"),
+    [
+        ("app", "moved", "app/sibling/anchor.py"),
+        ("app/inner", "app/moved", "app/inner/anchor.py"),
+    ],
+)
+def test_a_rewritten_file_follows_its_renamed_directory(
+    old: str, new: str, anchor: str, make_repo: RepoFactory, capsys: pytest.CaptureFixture[str]
+) -> None:
+    root = make_repo({**DIRECTORY, "app/inner/x.py": SHORT_FILE, anchor: "ANCHOR = 1\n"})
+    commit(root)
+    old_file = "app/inner/x.py"
+    new_file = new + old_file[len(old) :]
+    git(root, "mv", old, new)
+    changes = {new_file: REWRITTEN_SHORT_FILE, "meizel/rule.py": "RULE = 2\n"}
+    if old == "app":
+        changes["meizel.toml"] = '[roles]\napplication = ["moved"]\ntooling = ["meizel"]\n'
+        changes["moved/__init__.py"] = "PACKAGE = 1\n"
+        changes["moved/inner/__init__.py"] = "SUBPACKAGE = 1\n"
+    write(root, changes)
+    pairs = renamed(root)
+    assert (anchor, new + anchor[len(old) :]) in pairs
+    assert all(source != old_file for source, _ in pairs)
+
+    assert plain_diff(root) == 0
+    assert "meizel: rules +0 / content +0 / repaid +0 against HEAD" in capsys.readouterr().out
+
+    write(root, {new_file: REWRITTEN_SHORT_FILE + "OTHER = os.environ['C']\n"})
+    assert run(root, "debt", "record", ".") == 0
+    write(root, {})
+    capsys.readouterr()
+    assert plain_diff(root) == 1
+    out = capsys.readouterr().out
+    assert "x.py#environ os.environ (ambient-read) 2 recorded, 1 found" in out
+    assert "meizel: rules +0 / content +1 / repaid -1 against HEAD" in out
+
+
+@pytest.mark.parametrize("split_destination", [False, True], ids=["remaining-file", "split"])
+def test_a_directory_without_a_unique_move_does_not_carry_rewritten_files(
+    split_destination: bool, make_repo: RepoFactory, capsys: pytest.CaptureFixture[str]
+) -> None:
+    other = "app/inner/other.py"
+    root = make_repo(
+        {
+            **DIRECTORY,
+            "app/inner/x.py": SHORT_FILE,
+            "app/inner/anchor.py": "ANCHOR = 1\n",
+            other: "OTHER = 1\n",
+            "app/moved/__init__.py": "MOVED = 1\n",
+            "app/elsewhere/__init__.py": "ELSEWHERE = 1\n",
+        }
+    )
+    commit(root)
+    git(root, "mv", "app/inner/anchor.py", "app/moved/anchor.py")
+    if split_destination:
+        git(root, "mv", other, "app/elsewhere/other.py")
+    git(root, "rm", "app/inner/x.py", "app/inner/meizel.toml", "app/inner/__init__.py")
+    write(root, {"app/moved/x.py": REWRITTEN_SHORT_FILE, "meizel/rule.py": "RULE = 2\n"})
+    assert run(root, "debt", "record", ".") == 0
+    write(root, {})
+    assert ("app/inner/anchor.py", "app/moved/anchor.py") in renamed(root)
+    assert all(source != "app/inner/x.py" for source, _ in renamed(root))
+    capsys.readouterr()
+
+    assert plain_diff(root) == 1
+    assert "x.py#environ os.environ (ambient-read) 1 recorded, 0 found" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("rename", [False, True], ids=["new-package", "renamed-package"])
+def test_a_new_file_in_a_new_top_level_role_is_subject_to_the_content_gate(
+    rename: bool, make_repo: RepoFactory, capsys: pytest.CaptureFixture[str]
+) -> None:
+    root = make_repo(DECLARED)
+    commit(root)
+    if rename:
+        git(root, "mv", "app", "new")
+    packages = '["new"]' if rename else '["app", "new"]'
+    write(
+        root,
+        {
+            "meizel.toml": f'[roles]\napplication = {packages}\ntooling = ["meizel"]\n',
+            "new/new_file.py": "VALUE = 1\n",
+        },
+    )
+    assert plain_diff(root) == 0
+    assert "meizel: rules +0 / content +0 / repaid +0 against HEAD" in capsys.readouterr().out
+
+    write(root, {"new/new_file.py": SHORT_FILE})
+    assert run(root, "debt", "record", ".") == 0
+    write(root, {})
+    capsys.readouterr()
+    assert plain_diff(root) == 1
+    out = capsys.readouterr().out
+    assert "new_file.py#environ os.environ (ambient-read) 1 recorded, 0 found" in out
+    assert "meizel: rules +0 / content +1 / repaid +0 against HEAD" in out
+
+
 EDGE = {
     "meizel.toml": '[roles]\napplication = ["app", "lib"]\ntooling = ["meizel"]\n',
     "lib/__init__.py": "",

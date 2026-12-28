@@ -565,7 +565,7 @@ pub fn check_roles(
     Ok(found)
 }
 
-fn read_roles(universe: &Universe) -> Result<BTreeMap<String, Vec<String>>, String> {
+pub(crate) fn read_roles(universe: &Universe) -> Result<BTreeMap<String, Vec<String>>, String> {
     let label = universe.root.join(MANIFEST).display().to_string();
     let text = universe
         .load_text(MANIFEST)
