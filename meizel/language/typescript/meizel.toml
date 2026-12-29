@@ -8,7 +8,7 @@ exports = ["__init__.py"]
 "dependencies.py" = ["compiler"]
 "files.py" = ["compiler"]
 "frontend.py" = ["adapter.py", "cache.py", "comments.py", "files.py", "forms.py"]
-"tests" = ["adapter.py", "compiler", "files.py"]
+"tests" = ["adapter.py", "compiler", "dependencies.py", "files.py"]
 
 [purity]
 "." = "strict"

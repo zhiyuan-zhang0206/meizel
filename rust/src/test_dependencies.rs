@@ -10,9 +10,38 @@ use crate::cmd_query::python_reverse_edges;
 use crate::model::parent_of;
 use crate::policy::{Policy, parse_policy_text};
 use crate::ts_config::is_project;
-use crate::ts_scanner::scan_dependencies;
+use crate::ts_scanner::{discover_typescript_tests, scan_dependencies};
 use crate::ts_workspace::package_name;
 use crate::universe::{Universe, path_glob};
+
+#[path = "test_runner_queries.rs"]
+mod runner_queries;
+pub(crate) use runner_queries::{
+    PreparedRun, PythonSourceInputs, PythonTestInputs, RunnerProfile, TestQuery, prepare_run,
+    query_runner_tests, snapshot_digests,
+};
+
+struct GraphQuery<'a> {
+    changed: &'a [String],
+    language: &'a str,
+    base_ref: Option<&'a str>,
+    include_tests: bool,
+    package: Option<&'a str>,
+    config: Option<&'a str>,
+}
+
+impl<'a> GraphQuery<'a> {
+    fn impact(changed: &'a [String], language: &'a str, base_ref: Option<&'a str>) -> Self {
+        Self {
+            changed,
+            language,
+            base_ref,
+            include_tests: false,
+            package: None,
+            config: None,
+        }
+    }
+}
 
 const POLICY: &str = "meizel.policy.toml";
 const SOURCE_EXTENSIONS: &[&str] = &[".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"];
@@ -36,7 +65,7 @@ const NODE_BUILTINS: &str = "assert async_hooks buffer child_process cluster con
 #[derive(Debug, Clone, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 struct Issue {
     path: String,
-    code: &'static str,
+    code: String,
 }
 
 #[derive(Serialize)]
@@ -156,6 +185,15 @@ struct Consumption {
     reverse: BTreeMap<String, BTreeSet<String>>,
     problems: BTreeMap<Issue, BTreeSet<String>>,
     output: BTreeMap<String, &'static str>,
+    profiles: Vec<runner_queries::RunnerProfile>,
+    native_reasons: BTreeMap<String, BTreeSet<String>>,
+    forbidden: BTreeMap<String, String>,
+    native_source: BTreeMap<String, BTreeSet<String>>,
+    opaque: BTreeMap<String, String>,
+    pytest_unbounded: BTreeMap<String, String>,
+    unanchored_sites: BTreeMap<String, Vec<(usize, String)>>,
+    cwd_inputs: BTreeMap<String, Vec<String>>,
+    lockfiles: BTreeMap<String, BTreeSet<String>>,
     projects: BTreeSet<String>,
     execution_roots: BTreeSet<String>,
     contract_paths: BTreeSet<(String, bool)>,
@@ -177,19 +215,49 @@ impl Consumption {
         }
     }
 
-    fn problem(&mut self, path: &str, code: &'static str, scope: &str) {
+    fn consumes_bytes(
+        &mut self,
+        consumer: &str,
+        inputs: impl IntoIterator<Item = impl AsRef<str>>,
+    ) {
+        // Reading a file's bytes does not execute the file or follow its dependencies.
+        self.consumes(
+            consumer,
+            inputs.into_iter().map(|path| node("bytes", path.as_ref())),
+        );
+    }
+
+    fn problem(&mut self, path: &str, code: &str, scope: &str) {
         self.problems
             .entry(Issue {
                 path: path.to_owned(),
-                code,
+                code: code.to_owned(),
             })
             .or_default()
             .insert(scope.to_owned());
     }
 
+    fn forward(&self) -> BTreeMap<String, BTreeSet<String>> {
+        let mut forward: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for (path, consumers) in &self.reverse {
+            for consumer in consumers {
+                forward
+                    .entry(consumer.clone())
+                    .or_default()
+                    .insert(path.clone());
+            }
+        }
+        forward
+    }
+
     fn reachable(&self, seeds: BTreeSet<String>) -> BTreeSet<String> {
-        let mut pending: VecDeque<_> = seeds.iter().cloned().collect();
-        let mut reached = seeds;
+        let mut reached: BTreeSet<_> = seeds
+            .iter()
+            .map(|path| node("bytes", path))
+            .filter(|path| self.reverse.contains_key(path))
+            .collect();
+        reached.extend(seeds);
+        let mut pending: VecDeque<_> = reached.iter().cloned().collect();
         while let Some(path) = pending.pop_front() {
             if let Some(consumers) = self.reverse.get(&path) {
                 for consumer in consumers {
@@ -623,12 +691,87 @@ fn package_pins(
         &node("ts-pins", owner),
         pins.iter().filter(|pin| universe.files.contains(*pin)),
     );
+    graph
+        .lockfiles
+        .entry(node("ts-pins", owner))
+        .or_default()
+        .extend(
+            pins.into_iter()
+                .filter(|pin| universe.files.contains(pin) && TS_LOCKS.contains(&basename(pin))),
+        );
 }
 
-fn add_typescript(universe: &Universe, graph: &mut Consumption, policy: &Policy) {
+fn add_typescript(
+    universe: &Universe,
+    graph: &mut Consumption,
+    policy: &Policy,
+    query: &GraphQuery<'_>,
+) {
     let layout = typescript_layout(universe, graph, policy);
     let paths = universe.files_ending(SOURCE_EXTENSIONS);
-    let scan = scan_dependencies(universe, &paths, policy);
+    let scan = scan_dependencies(universe, &paths, policy, query.include_tests);
+    if query.include_tests {
+        let explicit_configs = query
+            .config
+            .and_then(|config| {
+                let package = query
+                    .package
+                    .unwrap_or_else(|| owner(config, &layout.roots));
+                local_path(if package == "." { "" } else { package }, config)
+                    .filter(|target| universe.files.contains(target))
+            })
+            .into_iter()
+            .collect::<Vec<_>>();
+        let roots = layout.roots.iter().cloned().collect::<Vec<_>>();
+        let catalog = discover_typescript_tests(universe, &roots, &scan, &explicit_configs);
+        graph.add_profiles(catalog.profiles.into_iter().map(|profile| {
+            runner_queries::RunnerProfile {
+                runner: profile.runner.to_string(),
+                package: profile.package,
+                config: profile.config,
+                files: profile.files,
+                inputs: profile.inputs,
+                incomplete_reason: profile.incomplete_reason.map(str::to_owned),
+                native_reasons: profile
+                    .native_reasons
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect(),
+            }
+        }));
+        for (path, reasons) in catalog.native_reasons {
+            graph
+                .native_reasons
+                .entry(path)
+                .or_default()
+                .extend(reasons.into_iter().map(str::to_owned));
+        }
+        for (path, facts) in &scan.runner_facts {
+            graph.consumes_bytes(
+                path,
+                facts
+                    .source_inputs
+                    .iter()
+                    .filter_map(|value| local_path(parent_of(path), value))
+                    .filter(|target| universe.files.contains(target)),
+            );
+            if let Some(reason) = facts.opaque_inputs.iter().min() {
+                graph
+                    .opaque
+                    .entry(path.clone())
+                    .or_insert_with(|| (*reason).to_owned());
+            }
+            graph.native_source.entry(path.clone()).or_default().extend(
+                facts
+                    .native_reasons
+                    .iter()
+                    .map(|reason| (*reason).to_owned()),
+            );
+            graph
+                .cwd_inputs
+                .insert(path.clone(), facts.cwd_inputs.clone());
+        }
+    }
     let owners: BTreeMap<_, _> = paths
         .iter()
         .map(|path| (path.as_str(), owner(path, &layout.roots)))
@@ -648,7 +791,7 @@ fn add_typescript(universe: &Universe, graph: &mut Consumption, policy: &Policy)
     for (path, package) in &owners {
         graph.output.insert((*path).to_owned(), "typescript");
         graph.consumes(path, [node("ts-pins", package)]);
-        graph.consumes(&node("ts-contents", package), [path]);
+        graph.consumes_bytes(&node("ts-contents", package), [path]);
     }
     for (path, code) in scan.problems {
         graph.problem(&path, code, owner(&path, &layout.roots));
@@ -673,7 +816,11 @@ fn add_typescript(universe: &Universe, graph: &mut Consumption, policy: &Policy)
                 graph.problem(&src, "unknown-typescript-loader", "");
             }
             if !import.targets.is_empty() {
-                graph.consumes(&src, &import.targets);
+                if matches!(suffix, "?raw" | "?url") {
+                    graph.consumes_bytes(&src, &import.targets);
+                } else {
+                    graph.consumes(&src, &import.targets);
+                }
                 for target in &import.targets {
                     let provider = owner(target, &layout.roots);
                     if provider != package {
@@ -938,7 +1085,7 @@ fn add_python(universe: &Universe, graph: &mut Consumption, changed: &[String]) 
             if universe.files.contains(&conf) {
                 graph.consumes(&path, [conf]);
             }
-            graph.consumes(&node("py-contents", directory), [&path]);
+            graph.consumes_bytes(&node("py-contents", directory), [&path]);
             if directory.is_empty() {
                 break;
             }
@@ -947,7 +1094,11 @@ fn add_python(universe: &Universe, graph: &mut Consumption, changed: &[String]) 
     }
     for path in pins {
         let root = parent_of(path);
-        graph.consumes(&node("py-pins", root), [path]);
+        let pin = node("py-pins", root);
+        graph.consumes(&pin, [path]);
+        if basename(path) == "uv.lock" {
+            graph.lockfiles.entry(pin).or_default().insert(path.clone());
+        }
         if requirements(path) {
             add_requirements(universe, graph, path, root, &mut requirements_seen);
         } else if path.ends_with("pyproject.toml") {
@@ -972,6 +1123,10 @@ fn matches(path: &str, declared: &str) -> bool {
 }
 
 fn add_contracts(snapshot: &Snapshot<'_>, graph: &mut Consumption, policy: &Policy) {
+    if policy.contract_edges.is_empty() {
+        return;
+    }
+    let forward = graph.forward();
     for (index, edge) in policy.contract_edges.iter().enumerate() {
         let marker = node(
             "contract",
@@ -979,13 +1134,20 @@ fn add_contracts(snapshot: &Snapshot<'_>, graph: &mut Consumption, policy: &Poli
         );
         for declared in &edge.inputs {
             graph.contract_paths.insert((declared.clone(), true));
+            let inputs: Vec<_> = snapshot
+                .universe
+                .files_sorted
+                .iter()
+                .filter(|path| matches(path, declared))
+                .collect();
+            graph.consumes_bytes(&marker, &inputs);
             graph.consumes(
                 &marker,
-                snapshot
-                    .universe
-                    .files_sorted
-                    .iter()
-                    .filter(|path| matches(path, declared)),
+                inputs
+                    .into_iter()
+                    .filter_map(|path| forward.get(path))
+                    .flatten()
+                    .filter(|pin| pin.starts_with("\0py-pins:") || pin.starts_with("\0ts-pins:")),
             );
         }
         for declared in &edge.consumers {
@@ -1030,7 +1192,7 @@ fn record_snapshot(
     snapshot: &Snapshot<'_>,
     graph: &mut Consumption,
     policy: &Policy,
-    changed: &[String],
+    query: &GraphQuery<'_>,
     languages: &BTreeSet<&str>,
 ) -> Result<(), String> {
     let universe = snapshot.universe;
@@ -1049,10 +1211,43 @@ fn record_snapshot(
         .global_prefixes
         .extend(policy.names("test-graph", "global-prefixes"));
     if languages.contains("python") && enabled.iter().any(|lang| lang == "python") {
-        add_python(universe, graph, changed);
+        add_python(universe, graph, query.changed);
+        if query.include_tests {
+            let inventory = crate::cmd_tests::python_test_inputs(universe, true)?;
+            graph.add_profiles(inventory.profiles);
+            for (path, facts) in inventory.sources {
+                graph.consumes(&path, &facts.imports);
+                for resource in &facts.resources {
+                    let directory = if resource == "." { "" } else { resource };
+                    graph.consumes_bytes(
+                        &path,
+                        universe
+                            .files
+                            .iter()
+                            .filter(|entry| within(entry, directory)),
+                    );
+                }
+                if !facts.unanchored_sites.is_empty() {
+                    graph
+                        .unanchored_sites
+                        .insert(path.clone(), facts.unanchored_sites);
+                }
+            }
+            graph.forbidden.extend(inventory.forbidden);
+            for (test, reason) in inventory.native_reasons {
+                graph.native_reasons.entry(test).or_default().insert(reason);
+            }
+            for (test, closure) in inventory.closures {
+                if let Some(reason) = closure.unbounded {
+                    graph.pytest_unbounded.insert(test, reason);
+                } else {
+                    graph.consumes_bytes(&test, closure.files.iter());
+                }
+            }
+        }
     }
     if languages.contains("typescript") && enabled.iter().any(|lang| lang == "typescript") {
-        add_typescript(universe, graph, policy);
+        add_typescript(universe, graph, policy, query);
     }
     add_contracts(snapshot, graph, policy);
     for path in snapshot.unavailable.iter().copied().chain(
@@ -1060,7 +1255,7 @@ fn record_snapshot(
             .directory_links
             .iter()
             .copied()
-            .filter(|path| changed.iter().any(|changed| changed == path)),
+            .filter(|path| query.changed.iter().any(|changed| changed == path)),
     ) {
         graph.problem(path, "unavailable-snapshot-path", "");
     }
@@ -1085,8 +1280,60 @@ pub(crate) fn impacted_files(
     }
     let head_universe = Universe::from_repo_with_untracked(&tracked.root, true)
         .map_err(|error| error.to_string())?;
-    let head = Snapshot::new(&head_universe, tracked, false);
-    let base_tree = base_ref.and_then(|reference| tracked.checkout_worktree(reference).ok());
+    let (mut graph, head_graph, selected) = dependency_graph(
+        tracked,
+        &head_universe,
+        &GraphQuery::impact(changed, language, base_ref),
+    )?;
+    let (mut affected, scopes, global) = affected_paths(&mut graph, changed);
+    if global {
+        affected.extend(head_graph.output.keys().cloned());
+        affected.extend(
+            head_graph
+                .projects
+                .iter()
+                .map(|config| node("project", config)),
+        );
+    }
+    let files: Vec<_> = head_graph
+        .output
+        .into_iter()
+        .filter(|(path, lang)| selected.contains(*lang) && affected.contains(path))
+        .map(|(path, _)| path)
+        .collect();
+    let projects: Vec<_> = head_graph
+        .projects
+        .into_iter()
+        .filter(|config| {
+            selected.contains("typescript") && affected.contains(&node("project", config))
+        })
+        .collect();
+    let (decision, reason) = if !scopes.is_empty() {
+        ("FULL", "incomplete-dependencies")
+    } else if files.is_empty() && projects.is_empty() {
+        ("SELECTED", "no-affected-files")
+    } else {
+        ("SELECTED", "affected")
+    };
+    Ok(ImpactedFiles {
+        decision,
+        reason,
+        files,
+        projects,
+        full_scopes: scopes,
+        diagnostics: graph.problems.into_keys().collect(),
+    })
+}
+
+fn dependency_graph(
+    tracked: &Universe,
+    head_universe: &Universe,
+    query: &GraphQuery<'_>,
+) -> Result<(Consumption, Consumption, BTreeSet<String>), String> {
+    let head = Snapshot::new(head_universe, tracked, false);
+    let base_tree = query
+        .base_ref
+        .and_then(|reference| tracked.checkout_worktree(reference).ok());
     let base = base_tree
         .as_ref()
         .map(|tree| Snapshot::new(&tree.universe, &tree.universe, true));
@@ -1103,6 +1350,7 @@ pub(crate) fn impacted_files(
         graph.problem(POLICY, "invalid-policy", "");
     }
     let head_enabled = head_policy.enabled_languages()?;
+    let language = query.language;
     if language != "all" && !head_enabled.iter().any(|enabled| enabled == language) {
         graph.problem(POLICY, "language-disabled", "");
     }
@@ -1114,15 +1362,37 @@ pub(crate) fn impacted_files(
     } else {
         BTreeSet::from([language])
     };
-    record_snapshot(&head, &mut graph, &head_policy, changed, &languages)?;
-    let head_output = graph.output.clone();
-    let head_projects = graph.projects.clone();
+    record_snapshot(&head, &mut graph, &head_policy, query, &languages)?;
+    graph.attach_runner_inputs(0);
+    let head_graph = Consumption {
+        output: graph.output.clone(),
+        projects: graph.projects.clone(),
+        profiles: graph.profiles.clone(),
+        native_reasons: graph.native_reasons.clone(),
+        native_source: graph.native_source.clone(),
+        opaque: graph.opaque.clone(),
+        pytest_unbounded: graph.pytest_unbounded.clone(),
+        ..Consumption::default()
+    };
     if let Some(base) = &base {
-        record_snapshot(base, &mut graph, &base_policy, changed, &languages)?;
-    } else if base_ref.is_some() {
+        let old_profiles = graph.profiles.len();
+        record_snapshot(base, &mut graph, &base_policy, query, &languages)?;
+        graph.attach_runner_inputs(old_profiles);
+    } else if query.base_ref.is_some() {
         graph.problem(".", "base-unavailable", "");
     }
     validate_contracts(&mut graph, &head, base.as_ref());
+    let selected = head_enabled
+        .into_iter()
+        .filter(|lang| language == "all" || language == lang)
+        .collect();
+    Ok((graph, head_graph, selected))
+}
+
+fn affected_paths(
+    graph: &mut Consumption,
+    changed: &[String],
+) -> (BTreeSet<String>, Vec<String>, bool) {
     let mut seeds: BTreeSet<_> = changed.iter().cloned().collect();
     for target in changed {
         let mut members = graph
@@ -1163,45 +1433,15 @@ pub(crate) fn impacted_files(
             .collect();
         affected.extend(graph.reachable(scope_paths));
     }
-    if global {
-        affected.extend(head_output.keys().cloned());
-        affected.extend(head_projects.iter().map(|config| node("project", config)));
-    }
-    let selected = |lang: &str| {
-        head_enabled.iter().any(|enabled| lang == enabled)
-            && (language == "all" || language == lang)
-    };
-    let files: Vec<_> = head_output
+    let scopes = scopes
         .into_iter()
-        .filter(|(path, lang)| selected(lang) && affected.contains(path))
-        .map(|(path, _)| path)
+        .map(|scope| {
+            if scope.is_empty() {
+                ".".to_owned()
+            } else {
+                scope.clone()
+            }
+        })
         .collect();
-    let projects: Vec<_> = head_projects
-        .into_iter()
-        .filter(|config| selected("typescript") && affected.contains(&node("project", config)))
-        .collect();
-    let (decision, reason) = if !scopes.is_empty() {
-        ("FULL", "incomplete-dependencies")
-    } else if files.is_empty() && projects.is_empty() {
-        ("SELECTED", "no-affected-files")
-    } else {
-        ("SELECTED", "affected")
-    };
-    Ok(ImpactedFiles {
-        decision,
-        reason,
-        files,
-        projects,
-        full_scopes: scopes
-            .iter()
-            .map(|scope| {
-                if scope.is_empty() {
-                    ".".to_owned()
-                } else {
-                    (*scope).clone()
-                }
-            })
-            .collect(),
-        diagnostics: graph.problems.into_keys().collect(),
-    })
+    (affected, scopes, global)
 }

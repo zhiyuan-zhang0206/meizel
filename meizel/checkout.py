@@ -18,7 +18,7 @@ import subprocess
 import sys
 from collections.abc import Callable, Collection, Generator, Mapping, Sequence
 from contextlib import ExitStack, closing, contextmanager, suppress
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import cache, partial
 from pathlib import Path
 
@@ -35,6 +35,7 @@ from meizel.roles import parse_roles
 from meizel.source_text import object_of, object_pairs
 from meizel.test_graph import (
     InputClosure,
+    derive_test_lanes,
     fact_cache_keys,
     hash_test_tree,
     input_closures,
@@ -48,10 +49,10 @@ from meizel.test_graph.dependencies import (
     DependencySnapshot,
     ImpactedFiles,
     ImpactQuery,
+    PythonTestInputs,
     impacted_files,
 )
 from meizel.test_graph.impact import select_impacted_tests
-from meizel.test_graph.lanes import derive_test_lanes
 from meizel.test_graph.model import (
     FileTestFacts,
     TestCheckout,
@@ -59,6 +60,14 @@ from meizel.test_graph.model import (
     TestGraphState,
     TestLanes,
     TestSelection,
+)
+from meizel.test_graph.runner_queries import (
+    PreparedRun,
+    RunRequest,
+    TestQuery,
+    prepare_run,
+    python_test_inputs,
+    query_tests,
 )
 
 POLICY_FILE = "meizel.policy.toml"
@@ -473,6 +482,61 @@ class GitRepo:
                 head, old, ImpactQuery(changed, language, jobs, base_ref is not None), readers
             )
 
+    def has_test_contracts(self, base_ref: str | None) -> bool:
+        head = self.load_text(POLICY_FILE, default="")
+        if "contract-edges" in head:
+            return True
+        return base_ref is not None and "contract-edges" in (
+            self.show_optional_text(base_ref, POLICY_FILE) or ""
+        )
+
+    def _python_test_inputs(self, universe: Universe) -> PythonTestInputs:
+        repo = self if universe.root == self.root else GitRepo(universe.root)
+        return python_test_inputs(universe, repo.test_graph_state())
+
+    def query_runner_tests(
+        self, query: ImpactQuery, base_ref: str | None, readers: DependencyReaders, *, listing: bool
+    ) -> TestQuery:
+        head = self.dependency_snapshot()
+        old = None
+        with ExitStack() as stack:
+            if base_ref is not None and query.changed:
+                with suppress(OSError, UnicodeError, MeizelError):
+                    old = stack.enter_context(self.checkout(base_ref)).dependency_snapshot(
+                        base=True
+                    )
+            return query_tests(
+                head,
+                old,
+                query,
+                replace(readers, python_tests=self._python_test_inputs),
+                listing=listing,
+            )
+
+    def prepare_test_run(self, request: RunRequest, readers: DependencyReaders) -> PreparedRun:
+        if _common_git_dir(self.root) is None:
+            raise MeizelError(f"{self.root}: the test cache needs a git checkout")
+        head = self.dependency_snapshot()
+        return prepare_run(
+            head,
+            replace(readers, python_tests=self._python_test_inputs),
+            request,
+            self.snapshot_digests(head),
+        )
+
+    def snapshot_digests(self, snapshot: DependencySnapshot | None = None) -> dict[str, str]:
+        snapshot = self.dependency_snapshot() if snapshot is None else snapshot
+        digests = {}
+        for path in sorted(snapshot.universe.files):
+            with (self.root / path).open("rb") as handle:
+                mode = os.fstat(handle.fileno()).st_mode & 0o111
+                content = hashlib.sha256(handle.read()).hexdigest()
+                digests[path] = f"raw:{content}:{mode:o}"
+        for path in sorted(snapshot.directory_links):
+            target = os.fsencode((self.root / path).readlink())
+            digests[path] = f"link:{hashlib.sha256(target).hexdigest()}"
+        return digests
+
     def test_lanes(self) -> TestLanes:
         return lanes_at(self.root, repo=self)
 
@@ -643,7 +707,7 @@ _CACHE_PUT_SQL = (
 _CACHE_LIST_SQL = "SELECT k, v FROM scan_cache WHERE substr(k, 1, ?) = ?"
 _CACHE_DELETE_SQL = "DELETE FROM scan_cache WHERE k = ?"
 _CACHE_EVICT_SQL = (
-    "SELECT rowid, sz FROM scan_cache WHERE (substr(k, 1, 5) = 'pass:') = ? "
+    "SELECT rowid, sz FROM scan_cache WHERE (substr(k, 1, 5) = 'pass:' OR substr(k, 1, 10) = 'test-pass:') = ? "
     "ORDER BY used_at, rowid LIMIT 256"
 )
 
@@ -749,7 +813,7 @@ def _salvage_cache_passes(db_path: Path, max_bytes: int) -> Generator[tuple[str,
     with suppress(sqlite3.Error), closing(sqlite3.connect(db_path, timeout=0.5)) as source:
         remaining = _cache_trim_target_bytes(max_bytes)
         for key, value in source.execute(
-            "SELECT k, v FROM scan_cache WHERE k >= 'pass:' AND k < 'pass;' LIMIT 50000"
+            "SELECT k, v FROM scan_cache WHERE (k >= 'pass:' AND k < 'pass;') OR (k >= 'test-pass:' AND k < 'test-pass;') LIMIT 50000"
         ):
             row = _cache_row(str(key), str(value))
             remaining -= row[2]

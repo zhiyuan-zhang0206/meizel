@@ -56,7 +56,7 @@ def scan_batch(
 
 
 def dependency_batch(
-    universe: Universe, contents: dict[str, str], policy: Policy
+    universe: Universe, contents: dict[str, str], policy: Policy, *, include_tests: bool = False
 ) -> Mapping[str, object]:
     config = load_ts_config(policy)
     request = {
@@ -65,6 +65,7 @@ def dependency_batch(
         "sources": contents,
         "config": {"aliases": config.aliases, "package_dirs": config.package_dirs},
         "dependencies": True,
+        "include_tests": include_tests,
     }
     output = run_node_analyzer(
         universe.repo.tree,

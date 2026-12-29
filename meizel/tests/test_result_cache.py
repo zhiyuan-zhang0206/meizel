@@ -5,10 +5,12 @@ from __future__ import annotations
 import json
 import platform
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import pytest
 
 from meizel.entry import host_environment, main, open_repository
+from meizel.tests.runner_cache_fixture import plan_evidence, write_receipt
 from meizel.tests.synthetic import RepoFactory, commit, git
 
 PYPROJECT = '[tool.pytest.ini_options]\ntestpaths = ["tests", "pkg/**/tests"]\n'
@@ -62,10 +64,26 @@ SOURCES = {
 }
 
 
-def cached(root: Path, capsys: pytest.CaptureFixture[str], *args: str) -> dict[str, object]:
-    assert main(["--repo", str(root), "--jobs", "1", "test-cache", *args]) == 0
-    out = capsys.readouterr().out.strip().splitlines()
-    return json.loads(out[-1] if args[0] != "plan" and args[0] != "report" else "\n".join(out))
+def cached(root: Path, capsys: pytest.CaptureFixture[str], *args: str) -> dict:
+    with TemporaryDirectory(dir=root.parent) as temporary:
+        if args[0] == "plan":
+            files = sorted(path.relative_to(root).as_posix() for path in root.rglob("test_*.py"))
+            args = (
+                *args,
+                *plan_evidence(
+                    Path(temporary), "pytest", ".", "pyproject.toml", files, ["uv.lock"]
+                ),
+            )
+        assert main(["--repo", str(root), "--jobs", "1", "test-cache", *args]) == 0
+    return json.loads(capsys.readouterr().out)
+
+
+def receipt_for_plan(
+    path: Path, plan_file: Path, report: Path, *, mode: str = "selected", exit_code: int = 0
+) -> list[str]:
+    plan = json.loads(plan_file.read_text(encoding="utf-8"))
+    receipt = write_receipt(path, plan, [report], mode=mode, exit_code=exit_code)
+    return ["--junit", str(report), "--receipt", str(receipt)]
 
 
 def junit(path: Path, passed: list[str], failed: list[str] = []) -> Path:  # noqa: B006
@@ -130,12 +148,15 @@ def test_a_plan_follows_the_content_of_a_closure_and_nothing_else(
     assert first["skippable"] == []
     keys = first["keys"]
     assert isinstance(keys, dict)
-    assert first["uncacheable"] == {"tests/test_slow.py": "marker:network"}
+    assert first["uncacheable"] == {
+        "tests/test_repo_read.py": "unanchored-read:tests/test_repo_read.py",
+        "tests/test_slow.py": "marker:network",
+    }
     (root / "scripts/tool.py").write_text("VALUE = 2\n", encoding="utf-8")
     unrelated = cached(root, capsys, "plan")["keys"]
     assert isinstance(unrelated, dict)
     assert unrelated["pkg/tests/test_calc.py"] == keys["pkg/tests/test_calc.py"]
-    assert unrelated["tests/test_repo_read.py"] != keys["tests/test_repo_read.py"]
+    assert "tests/test_repo_read.py" not in unrelated
     (root / "pkg/calc.py").write_text("def double(x: int) -> int:\n    return 2 * x\n", "utf-8")
     edited = cached(root, capsys, "plan")["keys"]
     assert isinstance(edited, dict)
@@ -149,12 +170,12 @@ def test_the_environment_the_arguments_and_the_lane_are_part_of_the_key(
     root = make_repo(SOURCES)
     base = cached(root, capsys, "plan")["keys"]
     assert isinstance(base, dict)
-    for extra in (["--env", "IMAGE=b"], ["--pytest-arg=-m", "--pytest-arg=slow"]):
-        other = cached(root, capsys, "plan", *extra)["keys"]
-        assert isinstance(other, dict)
-        assert other["pkg/tests/test_calc.py"] != base["pkg/tests/test_calc.py"], extra
-    same = cached(root, capsys, "plan", "--pytest-arg=-q", "--pytest-arg=pkg/tests/test_calc.py")
-    assert isinstance(same["keys"], dict)
+    other = cached(root, capsys, "plan", "--env", "IMAGE=b")["keys"]
+    assert other["pkg/tests/test_calc.py"] != base["pkg/tests/test_calc.py"]
+    filtered = cached(root, capsys, "plan", "--pytest-arg=-m", "--pytest-arg=slow")
+    assert filtered["decision"] == "FULL"
+    assert filtered["keys"] == {}
+    same = cached(root, capsys, "plan", "--pytest-arg=-q")
     assert same["keys"]["pkg/tests/test_calc.py"] == base["pkg/tests/test_calc.py"]
 
 
@@ -163,17 +184,30 @@ def test_only_a_pass_is_recorded_and_a_recorded_pass_skips_until_something_chang
 ) -> None:
     root = make_repo(SOURCES)
     plan = tmp_path / "plan.json"
-    plan.write_text(json.dumps(cached(root, capsys, "plan")), encoding="utf-8")
+    initial = cached(root, capsys, "plan")
+    plan.write_text(json.dumps(initial), encoding="utf-8")
+    failed = "pkg/tests/test_resource.py"
     report = junit(
-        tmp_path / "junit.xml",
-        ["pkg/tests/test_calc.py", "tests/test_scratch.py", "tests/test_slow.py"],
-        failed=["pkg/tests/test_resource.py"],
+        tmp_path / "junit.xml", [test for test in initial["run"] if test != failed], failed=[failed]
     )
-    recorded = cached(root, capsys, "record", "--plan", str(plan), "--junit", str(report))
-    assert recorded["tests"] == ["pkg/tests/test_calc.py", "tests/test_scratch.py"]
+    receipt = tmp_path / "receipt.json"
+    rejected = cached(
+        root,
+        capsys,
+        "record",
+        "--plan",
+        str(plan),
+        *receipt_for_plan(receipt, plan, report, exit_code=1),
+    )
+    assert rejected["tests"] == []
+    assert cached(root, capsys, "plan")["skippable"] == []
+    report = junit(report, initial["run"])
+    recorded = cached(
+        root, capsys, "record", "--plan", str(plan), *receipt_for_plan(receipt, plan, report)
+    )
+    assert recorded["tests"] == sorted(initial["keys"])
     second = cached(root, capsys, "plan")
-    assert second["skippable"] == ["pkg/tests/test_calc.py", "tests/test_scratch.py"]
-    assert isinstance(second["run"], list)
+    assert second["skippable"] == sorted(initial["keys"])
     assert "pkg/tests/test_calc.py" not in second["run"]
     (root / "pkg/calc.py").write_text("def double(x: int) -> int:\n    return x + x\n", "utf-8")
     third = cached(root, capsys, "plan")
@@ -184,25 +218,39 @@ def test_a_skippable_test_that_failed_is_reported_and_strict_fails_the_run(
     make_repo: RepoFactory, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     root = make_repo(SOURCES)
+    tests = tmp_path / "tests.txt"
+    test = "pkg/tests/test_calc.py"
+    tests.write_text(test + "\n", encoding="utf-8")
     first = tmp_path / "plan.json"
-    first.write_text(json.dumps(cached(root, capsys, "plan")), encoding="utf-8")
-    ok = junit(tmp_path / "ok.xml", ["pkg/tests/test_calc.py"])
-    cached(root, capsys, "record", "--plan", str(first), "--junit", str(ok))
+    first.write_text(
+        json.dumps(cached(root, capsys, "plan", "--tests-file", str(tests))), encoding="utf-8"
+    )
+    ok = junit(tmp_path / "ok.xml", [test])
+    receipt = tmp_path / "receipt.json"
+    cached(root, capsys, "record", "--plan", str(first), *receipt_for_plan(receipt, first, ok))
     again = tmp_path / "again.json"
-    again.write_text(json.dumps(cached(root, capsys, "plan")), encoding="utf-8")
-    bad = junit(tmp_path / "bad.xml", [], failed=["pkg/tests/test_calc.py"])
-    durations = tmp_path / "durations.json"
-    durations.write_text('{"pkg/tests/test_calc.py": 4.5}', encoding="utf-8")
-    report = cached(root, capsys, "report", "--plan", str(again), "--junit", str(bad))
-    assert report["would_skip_failed"] == ["pkg/tests/test_calc.py"]
-    args = ["--repo", str(root), "test-cache", "report", "--plan", str(again), "--junit", str(bad)]
-    assert main([*args, "--strict"]) == 1
+    shadow = cached(root, capsys, "plan", "--tests-file", str(tests))
+    again.write_text(json.dumps(shadow), encoding="utf-8")
+    bad = junit(tmp_path / "bad.xml", [t for t in shadow["collected"] if t != test], failed=[test])
+    evidence = receipt_for_plan(receipt, again, bad, mode="shadow", exit_code=1)
+    report = cached(root, capsys, "report", "--plan", str(again), *evidence)
+    assert report["would_skip_failed"] == [test]
+    args = ["--repo", str(root), "test-cache", "report", "--plan", str(again)]
+    assert main([*args, *evidence, "--strict"]) == 1
     capsys.readouterr()
-    good = junit(tmp_path / "good.xml", ["pkg/tests/test_calc.py"])
+    durations = tmp_path / "durations.json"
+    durations.write_text(json.dumps({test: 4.5}), encoding="utf-8")
+    good = junit(tmp_path / "good.xml", shadow["collected"])
     saved = cached(
-        root, capsys, "report", "--plan", str(again), "--junit", str(good),
-        "--durations", str(durations),
-    )  # fmt: skip
+        root,
+        capsys,
+        "report",
+        "--plan",
+        str(again),
+        *receipt_for_plan(receipt, again, good, mode="shadow"),
+        "--durations",
+        str(durations),
+    )
     assert saved["would_skip_passed"] == 1
     assert saved["saved_seconds"] == 4.5
 
@@ -212,9 +260,21 @@ def test_passes_travel_between_checkouts_as_lines_and_expire(
 ) -> None:
     root = make_repo(SOURCES)
     plan = tmp_path / "plan.json"
-    plan.write_text(json.dumps(cached(root, capsys, "plan")), encoding="utf-8")
-    ok = junit(tmp_path / "ok.xml", ["pkg/tests/test_calc.py"])
-    cached(root, capsys, "record", "--plan", str(plan), "--junit", str(ok))
+    test = "pkg/tests/test_calc.py"
+    tests = tmp_path / "tests.txt"
+    tests.write_text(test + "\n", encoding="utf-8")
+    plan.write_text(
+        json.dumps(cached(root, capsys, "plan", "--tests-file", str(tests))), encoding="utf-8"
+    )
+    ok = junit(tmp_path / "ok.xml", [test])
+    cached(
+        root,
+        capsys,
+        "record",
+        "--plan",
+        str(plan),
+        *receipt_for_plan(tmp_path / "receipt.json", plan, ok),
+    )
     assert main(["--repo", str(root), "test-cache", "export"]) == 0
     exported = capsys.readouterr().out
     assert len(exported.splitlines()) == 1
@@ -247,15 +307,18 @@ def test_a_host_supplies_the_closures_its_own_selection_knows(
     )
     narrow = cached(root, capsys, "plan", "--closures-file", str(closures))
     assert isinstance(narrow["keys"], dict)
-    assert list(narrow["keys"]) == ["pkg/tests/test_calc.py", "tests/test_scratch.py"]
-    assert narrow["unbounded"] == {"tests/test_scratch.py": "tree-scan"}
+    assert list(narrow["keys"]) == ["pkg/tests/test_calc.py", "pkg/tests/test_resource.py"]
+    assert narrow["unbounded"] == {
+        "tests/test_repo_read.py": "unanchored-read:tests/test_repo_read.py",
+        "tests/test_scratch.py": "tree-scan",
+    }
     (root / "README.md").write_text("# changed\n", encoding="utf-8")
     moved = cached(root, capsys, "plan", "--closures-file", str(closures))
     assert isinstance(moved["keys"], dict)
     assert moved["keys"]["pkg/tests/test_calc.py"] == narrow["keys"]["pkg/tests/test_calc.py"]
-    assert moved["keys"]["tests/test_scratch.py"] != narrow["keys"]["tests/test_scratch.py"]
+    assert "tests/test_scratch.py" not in moved["keys"]
     assert isinstance(narrow["uncacheable"], dict)
-    assert set(narrow["uncacheable"]) >= {"pkg/tests/test_resource.py"}
+    assert narrow["uncacheable"]["tests/test_scratch.py"] == "tree-scan"
 
 
 def test_a_test_in_the_native_lane_is_never_cached(
