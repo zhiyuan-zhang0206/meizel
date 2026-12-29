@@ -526,8 +526,14 @@ def test_dynamic_loop_and_helper_inputs_stay_native(tmp_path: Path, registration
 @pytest.mark.parametrize(
     ("registration", "expected"),
     [
-        ("const rows = [{ data: ['a'] }]; consume(rows[0].data[0]); test.each(rows)('case', () => {});", ()),
-        ("const rows = [{ label: 'a' }]; describe.each(rows)('suite', () => test('case', () => {}));", ()),
+        (
+            "const rows = [{ data: ['a'] }]; consume(rows[0].data[0]); test.each(rows)('case', () => {});",
+            (),
+        ),
+        (
+            "const rows = [{ label: 'a' }]; describe.each(rows)('suite', () => test('case', () => {}));",
+            (),
+        ),
         ("describe.each([1, 2].map(_ => 'row'))('suite', name => test('case', () => {}));", ()),
         (
             "const rows = [{ label: 'a' }]; "
