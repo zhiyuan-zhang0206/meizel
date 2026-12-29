@@ -331,6 +331,19 @@ fn origin(expr: &ast::Expr, path: &str, aliases: &Aliases, bindings: &Bindings) 
             {
                 return origin(&a.value, path, aliases, bindings);
             }
+            if let ast::Expr::Attribute(a) = &*c.func
+                && a.attr.as_str() == "with_name"
+                && let Some(name_arg @ ast::Expr::StringLiteral(s)) = argument(c, &["name"])
+            {
+                let name = s.value.to_str();
+                if !matches!(name, "" | "." | "..")
+                    && !absolute(name)
+                    && !name.contains(['/', '\\'])
+                {
+                    let base = repo_parent(origin(&a.value, path, aliases, bindings), Some(1));
+                    return join(base, name_arg);
+                }
+            }
         }
         _ => {}
     }

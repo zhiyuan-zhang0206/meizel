@@ -313,6 +313,7 @@ def test_host_environment_uses_os_name_without_kernel_release() -> None:
         ("open('/proc/thread-self/cwd/cfg')\n", "proc-working-directory"),
         ("from pathlib import Path\n(Path(__file__).parent / name).is_file()\n", "unresolved-file-anchor"),
         ("from pathlib import Path\n(Path(__file__).parent / '../cfg').read_bytes()\n", "unresolved-file-anchor"),
+        ("from pathlib import Path\nPath(__file__).with_name(variable).read_text()\n", "unresolved-file-anchor"),
         ("import os\ndef load(path):\n    path.read_text()\n    os.open(path, 0)\n", None),
     ],
 )  # fmt: skip
@@ -345,6 +346,7 @@ def test_inline_file_anchors_hash_their_target_and_track_a_previously_absent_fil
         "    assert (Path(__file__).parents[2] / 'fixtures/absent.cfg').exists()\n"
         "    assert (Path(__file__).parents[2] / 'fixtures/nested').glob('*.txt')\n"
         "    assert glob.glob(str(Path(__file__).parents[2] / 'fixtures/stdlib/*.txt'))\n"
+        "    assert (Path(__file__).parents[2] / 'fixtures/template.cfg').with_name('sibling.cfg').exists()\n"
     )
     test = "pkg/tests/test_inline.py"
     root = make_repo(
@@ -382,6 +384,10 @@ def test_inline_file_anchors_hash_their_target_and_track_a_previously_absent_fil
     (root / "fixtures/stdlib/input.txt").write_text("changed\n", encoding="utf-8")
     globbed = cached(root, capsys, "plan")["keys"]
     assert isinstance(globbed, dict) and globbed[test] != listed[test]
+    (root / "fixtures/sibling.cfg").write_text("new\n", encoding="utf-8")
+    git(root, "add", "fixtures/sibling.cfg")
+    sibling = cached(root, capsys, "plan")["keys"]
+    assert isinstance(sibling, dict) and sibling[test] != globbed[test]
 
 
 @pytest.mark.parametrize("mode", ["assume-clean", "unsafe"])

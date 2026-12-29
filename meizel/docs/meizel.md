@@ -192,7 +192,8 @@ would have fared.
   `__file__` paths and SQLite extension loading or `ATTACH`. A helper that consumes a path parameter
   takes its input from the caller. Projects must model path-producing callers and opaque operations
   for the dependency graph to give a sound closure. A statically resolved `__file__` operand adds a
-  resource edge wherever the operand is used, including inline reads and filesystem probes.
+  resource edge when the operand is used by a read or filesystem probe. Inline anchors can also
+  select a sibling with a literal filename.
 - **External effects** live in `[test-cache.external-effects]`. A named module or its most specific
   dotted member can be `"clean"` or `"unsafe"`. An unsafe import downgrades its consumers to whole-tree
   keys, including consumers of project modules or pytest setup that import it.

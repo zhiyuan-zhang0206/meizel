@@ -224,6 +224,19 @@ def _origin(
             return _origin(expr.args[0], path, aliases, bindings)
         if isinstance(expr.func, ast.Attribute) and expr.func.attr == "resolve":
             return _origin(expr.func.value, path, aliases, bindings)
+        if (
+            isinstance(expr.func, ast.Attribute)
+            and expr.func.attr == "with_name"
+            and (name_arg := _argument(expr, frozenset({"name"}))) is not None
+            and isinstance(name_arg, ast.Constant)
+            and isinstance(name_arg.value, str)
+            and name_arg.value not in {"", ".", ".."}
+            and not _is_absolute(name_arg.value)
+            and "/" not in name_arg.value
+            and "\\" not in name_arg.value
+        ):
+            base = _repo_parent(_origin(expr.func.value, path, aliases, bindings), 1)
+            return _join(base, name_arg)
     return _Origin("file-escape" if _mentions_file(expr, bindings) else "unknown")
 
 
