@@ -2,6 +2,7 @@
 use super::*;
 use rayon::prelude::*;
 use sha2::{Digest, Sha256};
+use std::io::Read;
 
 use crate::cmd_tests::InputClosure;
 
@@ -16,12 +17,19 @@ pub(crate) struct RunnerProfile {
     pub native_reasons: Vec<String>,
 }
 
+pub(crate) struct PythonSourceInputs {
+    pub imports: Vec<String>,
+    pub resources: Vec<String>,
+    pub opaque: Option<String>,
+    pub unanchored_sites: Vec<(usize, String)>,
+}
+
 pub(crate) struct PythonTestInputs {
     pub profiles: Vec<RunnerProfile>,
     pub native_reasons: BTreeMap<String, String>,
     pub forbidden: BTreeMap<String, String>,
     pub closures: BTreeMap<String, InputClosure>,
-    pub unanchored_sites: BTreeMap<String, Vec<(usize, String)>>,
+    pub sources: BTreeMap<String, PythonSourceInputs>,
 }
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
@@ -90,6 +98,20 @@ impl Consumption {
             return;
         }
         let forward = self.forward();
+        // A contract identifies inputs without describing the producer's working directory.
+        for marker in forward
+            .keys()
+            .filter(|marker| marker.starts_with("\0contract:"))
+        {
+            if inputs(&forward, marker, None).iter().any(|path| {
+                self.cwd_inputs
+                    .get(path)
+                    .is_some_and(|paths| !paths.is_empty())
+            }) {
+                self.opaque
+                    .insert(marker.clone(), "unresolved-runner-input".into());
+            }
+        }
         let mut extras = BTreeMap::<String, BTreeSet<String>>::new();
         for profile in &self.profiles[start..] {
             if profile.runner == "pytest" {
@@ -381,22 +403,21 @@ fn run_closures(
                         .flatten()
                         .cloned(),
                 );
-            } else {
-                reasons.extend(
-                    paths
-                        .iter()
-                        .filter_map(|path| graph.native_source.get(path))
-                        .flatten()
-                        .cloned(),
-                );
             }
+            reasons.extend(
+                paths
+                    .iter()
+                    .filter_map(|path| graph.native_source.get(path))
+                    .flatten()
+                    .cloned(),
+            );
             if tests.contains_key(test) {
                 reasons.insert("overlapping-runner-profiles".into());
             }
-            let unbounded = paths
-                .iter()
-                .filter_map(|path| graph.opaque.get(path))
-                .min()
+            let unbounded = graph
+                .opaque
+                .get(test)
+                .or_else(|| paths.iter().filter_map(|path| graph.opaque.get(path)).min())
                 .cloned();
             let files = paths
                 .into_iter()
@@ -417,9 +438,21 @@ fn run_closures(
 }
 
 fn digest_path(universe: &Universe, path: &str) -> Result<(String, String), String> {
-    let data = std::fs::read(universe.root.join(path))
-        .map_err(|_| format!("{path}: cannot read snapshot input"))?;
-    Ok((path.to_owned(), format!("raw:{:x}", Sha256::digest(data))))
+    let cannot_read = |_| format!("{path}: cannot read snapshot input");
+    let mut file = std::fs::File::open(universe.root.join(path)).map_err(cannot_read)?;
+    #[cfg(unix)]
+    let mode = {
+        use std::os::unix::fs::PermissionsExt;
+        file.metadata().map_err(cannot_read)?.permissions().mode() & 0o111
+    };
+    #[cfg(not(unix))]
+    let mode = 0;
+    let mut data = Vec::new();
+    file.read_to_end(&mut data).map_err(cannot_read)?;
+    Ok((
+        path.to_owned(),
+        format!("raw:{:x}:{mode:o}", Sha256::digest(data)),
+    ))
 }
 
 fn hash_snapshot(snapshot: &Snapshot<'_>) -> Result<BTreeMap<String, String>, String> {

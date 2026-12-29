@@ -54,8 +54,12 @@ impl Fixture {
     }
 
     fn run(&self, args: &[&str]) -> Output {
+        self.run_on("2026-12-29", args)
+    }
+
+    fn run_on(&self, today: &str, args: &[&str]) -> Output {
         Command::new(env!("CARGO_BIN_EXE_meizel-rs"))
-            .env("MEIZEL_TODAY", "2026-12-29")
+            .env("MEIZEL_TODAY", today)
             .arg("--repo")
             .arg(&self.0)
             .arg("test-cache")
@@ -119,7 +123,7 @@ fn pytest_plan_matches_python_golden_and_requires_fresh_receipt() {
     let key = &plan["keys"][test];
     assert_eq!(
         key,
-        "1110dbfc0306a02dafc7c7f5b7d9514939da87070e8914aecacddc1f970aa30b"
+        "80d0eb0ea450a3caec0ef369e8c81924b2a730aad0ec01308049972cc3c1af50"
     );
     assert_eq!(plan["run"], json!([test]));
     repo.json(".git/plan.json", &plan);
@@ -159,7 +163,7 @@ fn pytest_plan_matches_python_golden_and_requires_fresh_receipt() {
         &json!({
             "schema": "v2", "plan_id": plan["plan_id"], "snapshot": plan["snapshot"],
             "invocation": plan["invocation"], "nonce": "fixture-once", "read_only": true,
-            "mode": "selected", "attempted": [test], "exit_code": 0, "reports": [digest],
+            "completed_day": "2026-12-29", "mode": "selected", "attempted": [test], "exit_code": 0, "reports": [digest],
         }),
     );
     assert_eq!(
@@ -191,6 +195,96 @@ fn pytest_plan_matches_python_golden_and_requires_fresh_receipt() {
     let rejected = repo.run(&command);
     assert_eq!(rejected.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&rejected.stderr).contains("plan_id"));
+}
+
+#[test]
+fn replayed_receipt_keeps_the_runner_completion_day() {
+    let test = "tests/test_example.py";
+    let repo = Fixture::new(&[(test, "def test_example():\n    assert True\n")]);
+    repo.json(
+        ".git/inventory.json",
+        &json!({
+            "schema": "v2", "runner": "pytest", "package": ".", "config": null,
+            "profile": "smoke", "files": [test],
+        }),
+    );
+    repo.json(
+        ".git/execution.json",
+        &json!({
+            "schema": "v2", "runner": "pytest", "package": ".", "config": null,
+            "profile": "smoke", "runtime": {"pytest": "9.0.3", "python": "3.12.12"},
+            "platform": "linux", "architecture": "aarch64", "dependency_identity": "image:example",
+            "lockfiles": [], "isolated": true, "deterministic": true, "environment": {},
+        }),
+    );
+    let plan = repo.plan(&[]);
+    assert!(plan["keys"][test].is_string(), "{plan}");
+    let report =
+        format!("<testsuite><testcase file=\"{test}\" name=\"test_example\"/></testsuite>");
+    repo.write(".git/report.xml", &report);
+    repo.json(".git/plan.json", &plan);
+    let receipt_file = ".git/receipt.json";
+    let mut receipt = json!({
+        "schema": "v2", "plan_id": plan["plan_id"], "snapshot": plan["snapshot"],
+        "invocation": plan["invocation"], "nonce": "receipt-replay-test", "read_only": true,
+        "completed_day": "2026-12-29", "mode": "selected", "attempted": [test], "exit_code": 0,
+        "reports": [format!("{:x}", Sha256::digest(report.as_bytes()))],
+    });
+    let record = [
+        "record",
+        "--plan",
+        ".git/plan.json",
+        "--junit",
+        ".git/report.xml",
+        "--receipt",
+        receipt_file,
+    ];
+    repo.json(receipt_file, &receipt);
+    assert_eq!(repo.call(0, &record)["recorded"], 1);
+    assert_eq!(repo.plan(&["--ttl-days=1"])["skippable"], json!([test]));
+
+    let expired_plan = [
+        "plan",
+        "--inventory",
+        ".git/inventory.json",
+        "--execution",
+        ".git/execution.json",
+        "--ttl-days=1",
+    ];
+    let later = "2026-12-31";
+    let call_later = |args: &[&str]| -> Value {
+        let result = repo.run_on(later, args);
+        assert!(result.status.success(), "{result:?}");
+        serde_json::from_slice(&result.stdout).unwrap()
+    };
+    assert_eq!(call_later(&expired_plan)["skippable"], json!([]));
+    assert_eq!(call_later(&record)["recorded"], 1);
+    assert_eq!(call_later(&expired_plan)["skippable"], json!([]));
+    let row = call_later(&["export"]);
+    let pass: Value = serde_json::from_str(row["v"].as_str().unwrap()).unwrap();
+    assert_eq!(pass["day"], "2026-12-29");
+
+    receipt["completed_day"] = json!("2027-01-01");
+    repo.json(receipt_file, &receipt);
+    assert_eq!(
+        call_later(&record),
+        json!({
+            "recorded": 0, "tests": [], "diagnostics": ["receipt-future-completion"],
+        })
+    );
+    assert_eq!(call_later(&expired_plan)["skippable"], json!([]));
+
+    let mut future_pass = pass;
+    future_pass["day"] = receipt["completed_day"].clone();
+    repo.json(
+        ".git/future-pass.jsonl",
+        &json!({"k": row["k"], "v": future_pass.to_string()}),
+    );
+    assert_eq!(
+        call_later(&["import", ".git/future-pass.jsonl"])["imported"],
+        0
+    );
+    assert_eq!(call_later(&expired_plan)["skippable"], json!([]));
 }
 
 #[test]
@@ -237,7 +331,7 @@ fn vitest_scope_and_argv_are_bound_before_keys() {
     );
     assert_eq!(
         plan["keys"][test],
-        "33c44eac4cc0e6af666e0b08cd567d7d3c7780a4bb9da46d2d7b905443fb082a"
+        "761bb7796aebb3174ffa6e3103f2c34ff06336b3af397f52c4d27e1fa1dcb274"
     );
     assert_eq!(
         plan,

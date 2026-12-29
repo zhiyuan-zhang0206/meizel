@@ -15,6 +15,7 @@ from meizel.graph.universe import Universe, parent_of
 from meizel.source_text import is_mapping, is_object_list, object_mapping, object_of
 from meizel.test_graph.closure import InputClosure
 from meizel.test_graph.dependency_paths import file_at, local_path, path_owner, scope_node, within
+from meizel.test_graph.model import FACT_SYNTAX_ERROR, FACT_UNANCHORED_READ, FileTestFacts
 from meizel.test_graph.ts_runner import discover_typescript_tests
 from meizel.test_graph.ts_runner_model import (
     CompilerProject,
@@ -103,7 +104,7 @@ class PythonTestInputs:
     native_reasons: Mapping[str, str]
     forbidden: Mapping[str, str]
     closures: Mapping[str, InputClosure]
-    unanchored_sites: Mapping[str, tuple[tuple[int, str], ...]]
+    sources: Mapping[str, FileTestFacts]
 
 
 @dataclass(frozen=True, slots=True)
@@ -225,7 +226,16 @@ def _add_profiles(graph: Consumption, profiles: Iterable[RunnerProfile]) -> None
 
 
 def _attach_runner_inputs(graph: Consumption, profiles: Iterable[RunnerProfile]) -> None:
+    if not graph.ts_facts:
+        return
     forward = graph.forward_inputs()
+    # A contract identifies inputs without describing the producer's working directory.
+    for marker in forward:
+        if marker.startswith("\0contract:") and any(
+            (facts := graph.ts_facts.get(path)) is not None and facts.cwd_inputs
+            for path in input_paths(forward, marker)
+        ):
+            graph.opaque[marker] = "unresolved-runner-input"
     for profile in profiles:
         if profile.runner == "pytest":
             continue
@@ -748,7 +758,21 @@ def _add_python_tests(universe: Universe, graph: Consumption, readers: Dependenc
         return
     inventory = readers.python_tests(universe)
     _add_profiles(graph, inventory.profiles)
-    graph.unanchored_sites.update(inventory.unanchored_sites)
+    for path, facts in inventory.sources.items():
+        graph.consumes(path, facts.imports)
+        for resource in facts.resources:
+            directory = "" if resource == "." else resource
+            graph.consumes(path, (entry for entry in universe.files if within(entry, directory)))
+        if facts.unanchored_sites:
+            graph.unanchored_sites[path] = facts.unanchored_sites
+        if facts.flags & FACT_SYNTAX_ERROR:
+            graph.opaque[path] = f"syntax-error:{path}"
+        elif facts.unknown_sites:
+            graph.opaque[path] = "unknown-dependency"
+        elif facts.flags & FACT_UNANCHORED_READ:
+            graph.opaque[path] = f"unanchored-read:{path}"
+        elif facts.unsafe_external_packages:
+            graph.opaque[path] = f"external-unsafe:{path}:{facts.unsafe_external_packages[0]}"
     graph.forbidden.update(inventory.forbidden)
     for test, reason in inventory.native_reasons.items():
         graph.native_reasons[test].add(reason)

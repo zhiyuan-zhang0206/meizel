@@ -526,10 +526,12 @@ class GitRepo:
 
     def snapshot_digests(self, snapshot: DependencySnapshot | None = None) -> dict[str, str]:
         snapshot = self.dependency_snapshot() if snapshot is None else snapshot
-        digests = {
-            path: f"raw:{hashlib.sha256(self.load_bytes(path)).hexdigest()}"
-            for path in sorted(snapshot.universe.files)
-        }
+        digests = {}
+        for path in sorted(snapshot.universe.files):
+            with (self.root / path).open("rb") as handle:
+                mode = os.fstat(handle.fileno()).st_mode & 0o111
+                content = hashlib.sha256(handle.read()).hexdigest()
+                digests[path] = f"raw:{content}:{mode:o}"
         for path in sorted(snapshot.directory_links):
             target = os.fsencode((self.root / path).readlink())
             digests[path] = f"link:{hashlib.sha256(target).hexdigest()}"

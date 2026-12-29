@@ -21,3 +21,17 @@ or unsuccessful execution before writing any passes.
 Existing recorded passes were produced without that evidence. Version-one
 imports are admitted to their original namespace and never satisfy a
 version-two key.
+
+## Review findings
+
+A runtime contract can reach source code that no runner would discover as a
+test. Its resolved imports and anchored resources therefore participate in the
+same closure as a test's own imports. Unanchored reads and unsafe external
+effects follow the producer into its consumers. A contract supplies no evidence
+of the producer's working directory, so an input relative to that directory
+prevents reuse through the contract.
+
+File executability is part of the snapshot and of dependent result keys. Direct
+invocation can fail after a permission-only edit to a script with identical
+bytes. A pass also retains the receipt's UTC completion day so replaying the
+original report cannot renew its lifetime.

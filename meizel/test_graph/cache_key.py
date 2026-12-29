@@ -7,11 +7,23 @@ import tomllib
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 
-__all__ = ["SCHEMA", "CachePolicy", "closure_digest", "normalize_pytest_args", "result_key"]
+__all__ = [
+    "SCHEMA",
+    "CachePolicy",
+    "closure_digest",
+    "is_digest",
+    "normalize_pytest_args",
+    "result_key",
+]
 
 # A change to what a key is made of, or to how a pass is stored, bumps this: every earlier entry
 # stops matching instead of meaning something else.
 SCHEMA = "v1"
+_DIGEST = re.compile(r"[0-9a-f]{64}")
+
+
+def is_digest(value: str) -> bool:
+    return _DIGEST.fullmatch(value) is not None
 
 
 # What the test cache reads from `[test-cache]` in `meizel.policy.toml`: the environment variables

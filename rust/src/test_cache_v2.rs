@@ -103,6 +103,7 @@ pub(crate) fn run(
             vitest_json,
             receipt.as_deref(),
             OutcomeCommand::Report {
+                today,
                 durations: durations.as_deref(),
                 strict: *strict,
             },
@@ -891,6 +892,7 @@ enum OutcomeCommand<'a> {
         run: &'a str,
     },
     Report {
+        today: &'a str,
         durations: Option<&'a str>,
         strict: bool,
     },
@@ -905,6 +907,9 @@ fn outcomes_run(
     receipt: Option<&str>,
     command: OutcomeCommand<'_>,
 ) -> CommandResult {
+    let today = match command {
+        OutcomeCommand::Record { today, .. } | OutcomeCommand::Report { today, .. } => today,
+    };
     let (plan, document) = read_plan(base, plan)?;
     let (format, paths) = if vitest_json.is_empty() {
         ("junit", junit)
@@ -930,20 +935,23 @@ fn outcomes_run(
         receipt.as_ref(),
         current.as_deref(),
         &report_digests,
+        today,
     );
     match command {
-        OutcomeCommand::Record { today, run } => {
-            let value = format!(
-                "{{\"day\":{},\"run\":{},\"schema\":\"{SCHEMA}\"}}",
-                crate::cmd_tests::py_json_str(today),
-                crate::cmd_tests::py_json_str(run),
-            );
-            let entries = assessment
-                .recordable
-                .iter()
-                .map(|test| (format!("{PASS_PREFIX}{}", plan.keys[test]), value.clone()))
-                .collect();
-            cache_put_many(universe, &entries);
+        OutcomeCommand::Record { run, .. } => {
+            if let Some(completed_day) = assessment.completed_day {
+                let value = format!(
+                    "{{\"day\":{},\"run\":{},\"schema\":\"{SCHEMA}\"}}",
+                    crate::cmd_tests::py_json_str(completed_day),
+                    crate::cmd_tests::py_json_str(run),
+                );
+                let entries = assessment
+                    .recordable
+                    .iter()
+                    .map(|test| (format!("{PASS_PREFIX}{}", plan.keys[test]), value.clone()))
+                    .collect();
+                cache_put_many(universe, &entries);
+            }
             response(
                 0,
                 &json!({
@@ -954,7 +962,9 @@ fn outcomes_run(
                 JsonFmt::Default,
             )
         }
-        OutcomeCommand::Report { durations, strict } => {
+        OutcomeCommand::Report {
+            durations, strict, ..
+        } => {
             let durations = read_durations(base, durations)?;
             let mut passed = 0;
             let mut saved_seconds = 0.0;
@@ -1028,7 +1038,7 @@ fn pass_is_within_ttl(value: &Value, today: &str, ttl_days: i64) -> bool {
     let (Some(today), Some(day)) = (date_to_jdn(today), date_to_jdn(day)) else {
         return false;
     };
-    today - day <= ttl_days
+    (0..=ttl_days).contains(&(today - day))
 }
 
 fn is_fresh_pass(value: &str, schema: &str, today: &str, ttl_days: i64) -> bool {

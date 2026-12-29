@@ -205,6 +205,131 @@ def test_vitest_plan_records_only_proven_complete_passes(
     assert output(root, capsys, *plan_args, *evidence)["skippable"] == []
 
 
+@pytest.mark.parametrize(
+    ("producer_path", "producer", "reason"),
+    [
+        (
+            "producer.py",
+            "from pathlib import Path\nprint(Path('front/payload.txt').read_text())\n",
+            "unanchored-read:producer.py",
+        ),
+        (
+            "producer.py",
+            "from pathlib import Path\nprint((Path(__file__).parent / 'front/payload.txt').read_text())\n",
+            None,
+        ),
+        ("producer.py", "import vendor\n", "external-unsafe:producer.py:vendor"),
+        (
+            "producer.mjs",
+            "import { readFileSync } from 'node:fs';\nconsole.log(readFileSync('front/payload.txt', 'utf8'));\n",
+            "unresolved-runner-input",
+        ),
+    ],
+)
+def test_contract_consumes_producer_inputs(
+    make_repo: RepoFactory,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+    producer_path: str,
+    producer: str,
+    reason: str | None,
+) -> None:
+    test = "tests/test_contract.py"
+    invocation = (
+        f"[sys.executable, '{producer_path}']"
+        if producer_path.endswith(".py")
+        else f"['node', '{producer_path}']"
+    )
+    root = make_repo(
+        {
+            "meizel.policy.toml": (
+                '[test-graph]\nfrontend-prefixes = ["front/"]\n'
+                "[[test-graph.contract-edges]]\n"
+                f'consumers = ["{test}"]\ninputs = ["{producer_path}"]\n'
+                '[test-cache.external-effects]\nvendor = "unsafe"\n'
+            ),
+            producer_path: producer,
+            test: (
+                "import subprocess, sys\n"
+                "def test_contract():\n"
+                f"    assert subprocess.check_output({invocation}, text=True).strip() == 'good'\n"
+            ),
+            "front/payload.txt": "good\n",
+            "pyproject.toml": "[tool.pytest.ini_options]\n",
+            "uv.lock": "version = 1\n",
+        }
+    )
+    evidence = plan_evidence(tmp_path, "pytest", ".", "pyproject.toml", [test], ["uv.lock"])
+    plan = output(root, capsys, "test-cache", "plan", "--lane", "all", *evidence)
+    assert plan["decision"] == "SELECTED"
+
+    write(root, {"front/payload.txt": "bad\n"})
+    changed = output(root, capsys, "test-cache", "plan", "--lane", "all", *evidence)
+    selection = output(
+        root, capsys, "tests", "--lang", "all", "--json", "--changed", "front/payload.txt"
+    )
+    if reason is not None:
+        assert plan["keys"] == changed["keys"] == {}
+        assert plan["unbounded"] == {test: reason}
+        if reason.startswith("unanchored-read:"):
+            assert plan["unanchored_sites"]["producer.py"][0][0] == 2
+    else:
+        assert changed["keys"][test] != plan["keys"][test]
+    assert test in selection["tests"]
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires Unix executable bits")
+def test_snapshot_and_key_include_executable_permissions(
+    make_repo: RepoFactory, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    test = "tests/test_launch.py"
+    root = make_repo(
+        {
+            "meizel.policy.toml": (
+                f'[[test-graph.contract-edges]]\nconsumers = ["{test}"]\ninputs = ["launch.sh"]\n'
+            ),
+            "launch.sh": "#!/bin/sh\nprintf 'good\\n'\n",
+            test: (
+                "import subprocess\n"
+                "def test_launch():\n"
+                "    assert subprocess.check_output(['./launch.sh']).strip() == b'good'\n"
+            ),
+            "pyproject.toml": "",
+            "uv.lock": "version = 1\n",
+        }
+    )
+    launcher = root / "launch.sh"
+    launcher.chmod(0o755)
+    evidence = plan_evidence(tmp_path, "pytest", ".", "pyproject.toml", [test], ["uv.lock"])
+    plan = output(root, capsys, "test-cache", "plan", *evidence)
+    plan_file = tmp_path / "plan.json"
+    plan_file.write_text(json.dumps(plan), encoding="utf-8")
+    report = tmp_path / "junit.xml"
+    report.write_text(
+        f'<testsuite tests="1"><testcase file="{test}" name="test_launch"/></testsuite>',
+        encoding="utf-8",
+    )
+    receipt = write_receipt(tmp_path / "receipt.json", plan, [report])
+    launcher.chmod(0o644)
+    changed = output(root, capsys, "test-cache", "plan", *evidence)
+    assert changed["snapshot"] != plan["snapshot"]
+    assert changed["keys"][test] != plan["keys"][test]
+    recorded = output(
+        root,
+        capsys,
+        "test-cache",
+        "record",
+        "--plan",
+        str(plan_file),
+        "--junit",
+        str(report),
+        "--receipt",
+        str(receipt),
+    )
+    assert recorded["recorded"] == 0
+    assert "snapshot-mismatch" in recorded["diagnostics"]
+
+
 def test_runner_cli_bytes_match_the_native_engine(
     make_repo: RepoFactory,
     capsys: pytest.CaptureFixture[str],

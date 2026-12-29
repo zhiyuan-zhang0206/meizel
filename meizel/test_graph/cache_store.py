@@ -12,8 +12,8 @@ __all__ = [
     "SCHEMA",
     "decode_pass",
     "encode_pass",
-    "is_digest",
     "is_fresh",
+    "parse_utc_day",
     "pass_key",
     "pass_schema",
 ]
@@ -22,11 +22,6 @@ SCHEMA = "v2"
 PASS_PREFIX = f"test-pass:{SCHEMA}:"
 LEGACY_PASS_PREFIX = "test-pass:v1:"  # noqa: S105 - SQLite key namespace.
 _DAY = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
-_DIGEST = re.compile(r"[0-9a-f]{64}")
-
-
-def is_digest(value: str) -> bool:
-    return _DIGEST.fullmatch(value) is not None
 
 
 def pass_key(key: str) -> str:
@@ -52,14 +47,18 @@ def pass_schema(record: dict[str, object]) -> str | None:
     return SCHEMA if schema == SCHEMA and isinstance(record.get("run"), str) else None
 
 
+def parse_utc_day(value: object) -> date | None:
+    if not isinstance(value, str) or not _DAY.fullmatch(value):
+        return None
+    try:
+        return date.fromisoformat(value)
+    except ValueError:
+        return None
+
+
 def is_fresh(value: str, today: str, ttl_days: int, *, schema: str = SCHEMA) -> bool:
     record = decode_pass(value)
     if record is None or pass_schema(record) != schema:
         return False
-    day = record.get("day")
-    if not isinstance(day, str) or not _DAY.fullmatch(day) or not _DAY.fullmatch(today):
-        return False
-    try:
-        return (date.fromisoformat(today) - date.fromisoformat(day)).days <= ttl_days
-    except ValueError:
-        return False
+    day, as_of = parse_utc_day(record.get("day")), parse_utc_day(today)
+    return day is not None and as_of is not None and 0 <= (as_of - day).days <= ttl_days

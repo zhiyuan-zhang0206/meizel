@@ -682,19 +682,16 @@ def _outcomes(
     receipt = _evidence(deps, opts.receipt) if opts.receipt is not None else None
     parsed = parse_reports(repo.root, plan, report_format, texts)
     return parsed.outcomes, evaluate_outcomes(
-        plan, parsed, receipt, _snapshot(repo), report_digests
+        plan, parsed, receipt, _snapshot(repo), report_digests, deps.today
     )
 
 
 def _record(repo: CacheRepository, deps: CacheDeps, opts: CacheRecord) -> int:
     plan = _read_plan(deps, opts.plan)
     _, assessment = _outcomes(repo, deps, opts, plan)
-    repo.cache_put_many(
-        {
-            pass_key(plan["keys"][test]): encode_pass(deps.today, opts.run)
-            for test in assessment.recordable
-        }
-    )
+    if assessment.completed_day is not None:
+        value = encode_pass(assessment.completed_day, opts.run)
+        repo.cache_put_many({pass_key(plan["keys"][test]): value for test in assessment.recordable})
     print(
         json.dumps(
             {

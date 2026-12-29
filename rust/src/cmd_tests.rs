@@ -3230,7 +3230,7 @@ pub(crate) fn python_test_inputs(
     universe: &Universe,
     use_cache: bool,
 ) -> Result<crate::test_dependencies::PythonTestInputs, String> {
-    use crate::test_dependencies::{PythonTestInputs, RunnerProfile};
+    use crate::test_dependencies::{PythonSourceInputs, PythonTestInputs, RunnerProfile};
     let scanner = fallback_scanner_digest(&universe.root);
     let mut state = load_test_graph_state(universe, &scanner, None, use_cache)?;
     let checkout = &mut state.checkout;
@@ -3298,13 +3298,14 @@ pub(crate) fn python_test_inputs(
         }
         files.sort();
         all_tests.extend(files.iter().cloned());
-        let inputs = config.iter().cloned().collect();
+        let mut inputs = checkout.global_files.clone();
+        inputs.extend(config.iter().cloned());
         profiles.push(RunnerProfile {
             runner: "pytest".into(),
             package,
             config,
             files,
-            inputs,
+            inputs: inputs.into_iter().collect(),
             incomplete_reason: None,
             native_reasons: Vec::new(),
         });
@@ -3332,11 +3333,32 @@ pub(crate) fn python_test_inputs(
         native_reasons,
         forbidden,
         closures,
-        unanchored_sites: state
+        sources: state
             .facts
-            .iter()
-            .filter(|(_, facts)| !facts.unanchored_sites.is_empty())
-            .map(|(path, facts)| (path.clone(), facts.unanchored_sites.clone()))
+            .into_iter()
+            .map(|(path, facts)| {
+                let opaque = if facts.flags & FACT_SYNTAX_ERROR != 0 {
+                    Some(format!("syntax-error:{path}"))
+                } else if !facts.unknown_sites.is_empty() {
+                    Some("unknown-dependency".into())
+                } else if facts.flags & FACT_UNANCHORED_READ != 0 {
+                    Some(format!("unanchored-read:{path}"))
+                } else {
+                    facts
+                        .unsafe_external_packages
+                        .first()
+                        .map(|package| format!("external-unsafe:{path}:{package}"))
+                };
+                (
+                    path,
+                    PythonSourceInputs {
+                        imports: facts.imports,
+                        resources: facts.resources,
+                        opaque,
+                        unanchored_sites: facts.unanchored_sites,
+                    },
+                )
+            })
             .collect(),
     })
 }

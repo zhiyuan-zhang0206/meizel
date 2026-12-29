@@ -1,6 +1,6 @@
 # Pure Python test, fixture, lane-derivation, runtime-impact and result-cache models.
 
-from meizel.test_graph.cache_key import CachePolicy, normalize_pytest_args
+from meizel.test_graph.cache_key import CachePolicy, is_digest, normalize_pytest_args
 from meizel.test_graph.cache_outcomes import (
     ShadowReport,
     outcomes_from_junit,
@@ -14,7 +14,6 @@ from meizel.test_graph.cache_store import (
     SCHEMA,
     decode_pass,
     encode_pass,
-    is_digest,
     is_fresh,
     pass_key,
     pass_schema,

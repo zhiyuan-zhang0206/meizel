@@ -29,9 +29,13 @@ def test_runner_evidence(name: str) -> None:
 
     parsed = parse_reports(PurePath("/checkout"), plan, case["format"], texts)
     assessment = evaluate_outcomes(
-        plan, parsed, receipt, case.get("current_snapshot", "tree"), digests
+        plan, parsed, receipt, case.get("current_snapshot", "tree"), digests, _FIXTURE["today"]
     )
     assert parsed.outcomes == case["outcomes"]
     assert assessment.diagnostics == tuple(case["diagnostics"])
     assert assessment.recordable == tuple(case["recordable"])
     assert assessment.strict_ok == case["strict_ok"]
+    completed_day = (
+        receipt["completed_day"] if receipt is not None and not case["diagnostics"] else None
+    )
+    assert assessment.completed_day == completed_day

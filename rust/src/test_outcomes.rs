@@ -7,16 +7,19 @@ use quick_xml::Reader;
 use quick_xml::events::{BytesStart, Event};
 use serde_json::Value;
 
+use crate::cmd_tests::date_to_jdn;
+
 #[derive(Default)]
 pub(crate) struct ParsedReports {
     pub(crate) outcomes: BTreeMap<String, String>,
     diagnostics: BTreeSet<&'static str>,
 }
 
-pub(crate) struct RunAssessment {
+pub(crate) struct RunAssessment<'a> {
     pub(crate) diagnostics: Vec<String>,
     pub(crate) recordable: Vec<String>,
     pub(crate) strict_ok: bool,
+    pub(crate) completed_day: Option<&'a str>,
 }
 
 fn outcome(verdicts: &BTreeSet<&str>) -> &'static str {
@@ -479,6 +482,7 @@ struct ReceiptFields<'a> {
     attempted: BTreeSet<&'a str>,
     exit_code: i64,
     digests: Vec<&'a str>,
+    completed_day: &'a str,
 }
 
 fn receipt_fields(receipt: &Value) -> Option<ReceiptFields<'_>> {
@@ -517,22 +521,27 @@ fn receipt_fields(receipt: &Value) -> Option<ReceiptFields<'_>> {
     {
         return None;
     }
+    let completed_day = receipt["completed_day"].as_str()?;
+    date_to_jdn(completed_day)?;
     Some(ReceiptFields {
         shadow,
         attempted,
         exit_code: receipt["exit_code"].as_i64()?,
         digests,
+        completed_day,
     })
 }
 
-pub(crate) fn evaluate_outcomes(
+pub(crate) fn evaluate_outcomes<'a>(
     plan: &Value,
     parsed: &ParsedReports,
-    receipt: Option<&Value>,
+    receipt: Option<&'a Value>,
     current_snapshot: Option<&str>,
     report_digests: &[String],
-) -> RunAssessment {
+    today: &str,
+) -> RunAssessment<'a> {
     let mut diagnostics = parsed.diagnostics.clone();
+    let mut completed_day = None;
     if current_snapshot.filter(|snapshot| !snapshot.is_empty()) != plan["snapshot"].as_str() {
         diagnostics.insert("snapshot-mismatch");
     }
@@ -545,6 +554,12 @@ pub(crate) fn evaluate_outcomes(
                 diagnostics.insert("invalid-receipt");
             }
             Some(fields) => {
+                completed_day = Some(fields.completed_day);
+                if date_to_jdn(today).is_none() {
+                    diagnostics.insert("invalid-cache-day");
+                } else if fields.completed_day > today {
+                    diagnostics.insert("receipt-future-completion");
+                }
                 for (key, diagnostic) in [
                     ("plan_id", "receipt-plan-mismatch"),
                     ("snapshot", "receipt-snapshot-mismatch"),
@@ -610,6 +625,7 @@ pub(crate) fn evaluate_outcomes(
         Vec::new()
     };
     RunAssessment {
+        completed_day: completed_day.filter(|_| diagnostics.is_empty()),
         diagnostics: diagnostics.into_iter().map(str::to_owned).collect(),
         recordable,
         strict_ok,
@@ -675,8 +691,17 @@ mod tests {
                 case["format"].as_str().expect("report format"),
                 &texts,
             );
+            let today = fixture["today"].as_str().expect("fixture UTC date");
             let assessment =
-                evaluate_outcomes(&plan, &parsed, receipt.as_ref(), snapshot, &digests);
+                evaluate_outcomes(&plan, &parsed, receipt.as_ref(), snapshot, &digests, today);
+            let completed_day = receipt
+                .as_ref()
+                .and_then(|receipt| receipt["completed_day"].as_str())
+                .filter(|_| case["diagnostics"].as_array().unwrap().is_empty());
+            assert_eq!(
+                assessment.completed_day, completed_day,
+                "{name}: completed day"
+            );
             assert_eq!(json!(parsed.outcomes), case["outcomes"], "{name}: outcomes");
             assert_eq!(
                 json!(assessment.diagnostics),

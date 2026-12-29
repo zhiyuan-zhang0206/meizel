@@ -210,8 +210,10 @@ Vitest v5 JSON report. A v2 receipt carries `plan_id`, `snapshot`,
 `invocation`, a non-empty `nonce`, `read_only`, `mode` (`selected` or
 `shadow`), the repository-relative `attempted` file list, the actual runner
 `exit_code`, and `reports` containing the SHA-256 digests of the raw report
-files in argument order. Use `run` from the plan as the expected selected
-inventory and `collected` for shadow. Enable `addFileAttribute` for Vitest
+files in argument order. Set `completed_day` to the UTC calendar date
+(`YYYY-MM-DD`) when the runner completed. A missing, invalid, or future
+completion date invalidates the receipt. Use `run` from the plan as the
+expected selected inventory and `collected` for shadow. Enable `addFileAttribute` for Vitest
 JUnit. An incomplete report or unsuccessful execution makes the batch
 ineligible for recording. A reusable Vitest file has at least one passing
 assertion and all of its reported cases pass.
@@ -224,8 +226,10 @@ Unsafe imports flow through project modules and pytest setup to their consumers.
 Set `unknown-external = "unsafe"` to require declarations for otherwise unknown
 Python imports. The default is `"assume-clean"`.
 
-Passes expire after `--ttl-days` (14 by default). `export` and `import` exchange
-JSON lines; `prune` clears expired entries from the SQLite store. Older pass
+Passes expire after `--ttl-days` (14 by default), measured from the run's
+`completed_day`. Recording the same receipt again preserves its expiry.
+`export` and `import` exchange JSON lines. `prune` clears expired entries from
+the SQLite store. Older pass
 imports remain in their original namespace.
 
 ## Type-only guards

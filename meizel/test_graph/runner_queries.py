@@ -118,7 +118,12 @@ def python_test_inputs(universe: Universe, state: TestGraphState) -> PythonTestI
         all_tests.update(files)
         profiles.append(
             RunnerProfile(
-                "pytest", package, config, tuple(sorted(files)), (config,) if config else (), None
+                "pytest",
+                package,
+                config,
+                tuple(sorted(files)),
+                tuple(sorted(checkout.global_files | ({config} if config else set()))),
+                None,
             )
         )
     suite = replace(checkout, collectable=frozenset(all_tests))
@@ -130,13 +135,8 @@ def python_test_inputs(universe: Universe, state: TestGraphState) -> PythonTestI
         raw = state.facts.get(test)
         if raw is not None and (markers := sorted(set(raw.markers) & policy.uncacheable_markers)):
             forbidden[test] = f"marker:{markers[0]}"
-    sites = {
-        path: facts.unanchored_sites
-        for path, facts in state.facts.items()
-        if facts.unanchored_sites
-    }
     return PythonTestInputs(
-        tuple(profiles), reasons, forbidden, input_closures(suite, state.facts), sites
+        tuple(profiles), reasons, forbidden, input_closures(suite, state.facts), state.facts
     )
 
 
@@ -248,14 +248,13 @@ def _run_closures(
             sources = set(profile.native_reasons)
             if profile.runner == "pytest":
                 sources.update(graph.native_reasons.get(test, ()))
-            else:
-                for path in paths:
-                    if (facts := graph.ts_facts.get(path)) is not None:
-                        sources.update(facts.native_reasons)
+            for path in paths:
+                if (facts := graph.ts_facts.get(path)) is not None:
+                    sources.update(facts.native_reasons)
             if test in tests:
                 sources.add("overlapping-runner-profiles")
             tests[test] = min(sources) if sources else None
-            reason = min(
+            reason = graph.opaque.get(test) or min(
                 (graph.opaque[path] for path in paths if path in graph.opaque), default=None
             )
             closures[test] = InputClosure(frozenset((paths & digests.keys()) | pins), reason)

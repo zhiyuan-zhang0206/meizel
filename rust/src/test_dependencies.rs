@@ -17,8 +17,8 @@ use crate::universe::{Universe, path_glob};
 #[path = "test_runner_queries.rs"]
 mod runner_queries;
 pub(crate) use runner_queries::{
-    PreparedRun, PythonTestInputs, RunnerProfile, TestQuery, prepare_run, query_runner_tests,
-    snapshot_digests,
+    PreparedRun, PythonSourceInputs, PythonTestInputs, RunnerProfile, TestQuery, prepare_run,
+    query_runner_tests, snapshot_digests,
 };
 
 struct GraphQuery<'a> {
@@ -1174,7 +1174,27 @@ fn record_snapshot(
         if query.include_tests {
             let inventory = crate::cmd_tests::python_test_inputs(universe, true)?;
             graph.add_profiles(inventory.profiles);
-            graph.unanchored_sites.extend(inventory.unanchored_sites);
+            for (path, facts) in inventory.sources {
+                graph.consumes(&path, &facts.imports);
+                for resource in &facts.resources {
+                    let directory = if resource == "." { "" } else { resource };
+                    graph.consumes(
+                        &path,
+                        universe
+                            .files
+                            .iter()
+                            .filter(|entry| within(entry, directory)),
+                    );
+                }
+                if !facts.unanchored_sites.is_empty() {
+                    graph
+                        .unanchored_sites
+                        .insert(path.clone(), facts.unanchored_sites);
+                }
+                if let Some(reason) = facts.opaque {
+                    graph.opaque.insert(path, reason);
+                }
+            }
             graph.forbidden.extend(inventory.forbidden);
             for (test, reason) in inventory.native_reasons {
                 graph.native_reasons.entry(test).or_default().insert(reason);

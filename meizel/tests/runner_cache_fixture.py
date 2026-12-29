@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from datetime import UTC, datetime
 from pathlib import Path
 
 
@@ -56,6 +57,7 @@ def write_receipt(
     *,
     mode: str = "selected",
     exit_code: int = 0,
+    completed_day: str | None = None,
 ) -> Path:
     path.write_text(
         json.dumps(
@@ -65,6 +67,9 @@ def write_receipt(
                 "snapshot": plan["snapshot"],
                 "invocation": plan["invocation"],
                 "nonce": "fixture-invocation",
+                "completed_day": (
+                    datetime.now(UTC).date().isoformat() if completed_day is None else completed_day
+                ),
                 "read_only": True,
                 "mode": mode,
                 "attempted": plan["run"] if mode == "selected" else plan["collected"],

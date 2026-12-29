@@ -3,15 +3,16 @@
 from __future__ import annotations
 
 import json
-import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from datetime import date
 from pathlib import PurePath
 from xml.etree import ElementTree
 
 from meizel.source_text import is_mapping, is_object_list
+from meizel.test_graph.cache_key import is_digest
+from meizel.test_graph.cache_store import parse_utc_day
 
-_DIGEST = re.compile(r"[0-9a-f]{64}")
 _INCOMPLETE = frozenset({"skipped", "pending", "todo", "disabled"})
 _STATUS = _INCOMPLETE | {"passed", "failed"}
 
@@ -27,6 +28,7 @@ class RunAssessment:
     diagnostics: tuple[str, ...]
     recordable: tuple[str, ...]
     strict_ok: bool
+    completed_day: str | None
 
 
 def _outcome(verdicts: set[str]) -> str:
@@ -314,7 +316,16 @@ def parse_reports(
     return ParsedReports(dict(sorted(reader.outcomes.items())), tuple(sorted(reader.diagnostics)))
 
 
-def _receipt_fields(receipt: object) -> tuple[str, set[str], int, list[str]] | None:
+@dataclass(frozen=True, slots=True)
+class _ReceiptFields:
+    mode: str
+    attempted: set[str]
+    exit_code: int
+    digests: list[str]
+    completed_day: date
+
+
+def _receipt_fields(receipt: object) -> _ReceiptFields | None:
     if not isinstance(receipt, dict):
         return None
     mode, attempted, code, digests = (
@@ -324,11 +335,13 @@ def _receipt_fields(receipt: object) -> tuple[str, set[str], int, list[str]] | N
         receipt.get("reports"),
     )
     nonce = receipt.get("nonce")
+    completed_day = parse_utc_day(receipt.get("completed_day"))
     if (
         receipt.get("schema") != "v2"
         or not isinstance(nonce, str)
         or not nonce.strip()
         or receipt.get("read_only") is not True
+        or completed_day is None
         or mode not in ("selected", "shadow")
         or not all(
             isinstance(receipt.get(key), str) for key in ("plan_id", "snapshot", "invocation")
@@ -339,11 +352,11 @@ def _receipt_fields(receipt: object) -> tuple[str, set[str], int, list[str]] | N
         or type(code) is not int
         or not -(2**63) <= code < 2**63
         or not isinstance(digests, list)
-        or not all(isinstance(digest, str) and _DIGEST.fullmatch(digest) for digest in digests)
+        or not all(isinstance(digest, str) and is_digest(digest) for digest in digests)
         or len(set(digests)) != len(digests)
     ):
         return None
-    return mode, set(attempted), code, digests
+    return _ReceiptFields(mode, set(attempted), code, digests, completed_day)
 
 
 def evaluate_outcomes(
@@ -352,9 +365,11 @@ def evaluate_outcomes(
     receipt: object,
     current_snapshot: str | None,
     report_digests: Sequence[str],
+    today: str,
 ) -> RunAssessment:
     """Check evidence for atomic recording and for a strict shadow report."""
     diagnostics = set(parsed.diagnostics)
+    completed_day = None
     if not current_snapshot or plan["snapshot"] != current_snapshot:
         diagnostics.add("snapshot-mismatch")
     if receipt is None:
@@ -362,7 +377,12 @@ def evaluate_outcomes(
     elif not isinstance(receipt, dict) or (fields := _receipt_fields(receipt)) is None:
         diagnostics.add("invalid-receipt")
     else:
-        mode, attempted, exit_code, digests = fields
+        completed_day = fields.completed_day.isoformat()
+        as_of = parse_utc_day(today)
+        if as_of is None:
+            diagnostics.add("invalid-cache-day")
+        elif fields.completed_day > as_of:
+            diagnostics.add("receipt-future-completion")
         for key, diagnostic in (
             ("plan_id", "receipt-plan-mismatch"),
             ("snapshot", "receipt-snapshot-mismatch"),
@@ -371,13 +391,14 @@ def evaluate_outcomes(
             if not plan[key] or receipt[key] != plan[key]:
                 diagnostics.add(diagnostic)
         expected = _planned_paths(
-            plan, "collected" if mode == "shadow" or plan["decision"] == "FULL" else "run"
+            plan,
+            "collected" if fields.mode == "shadow" or plan["decision"] == "FULL" else "run",
         )
-        if attempted != expected:
+        if fields.attempted != expected:
             diagnostics.add("receipt-attempted-mismatch")
-        if digests != list(report_digests):
+        if fields.digests != list(report_digests):
             diagnostics.add("receipt-report-mismatch")
-        if exit_code != 0:
+        if fields.exit_code != 0:
             diagnostics.add("runner-nonzero")
         if expected - parsed.outcomes.keys():
             diagnostics.add("reported-missing-files")
@@ -406,4 +427,9 @@ def evaluate_outcomes(
         if not diagnostics
         else ()
     )
-    return RunAssessment(tuple(sorted(diagnostics)), recordable, strict_ok)
+    return RunAssessment(
+        tuple(sorted(diagnostics)),
+        recordable,
+        strict_ok,
+        completed_day if not diagnostics else None,
+    )
