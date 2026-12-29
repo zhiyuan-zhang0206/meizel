@@ -85,14 +85,29 @@ fn ts_call_kind(name: &str) -> Option<&'static str> {
     }
 }
 
+#[path = "ts_dependency_scan.rs"]
+mod dependency_scan;
+pub(crate) use dependency_scan::scan_dependencies;
+
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+enum ModuleConditions {
+    Lint,
+    Types,
+    Import,
+    Require,
+}
+
 type TsResolver = ResolverGeneric<Workspace>;
+type ResolverCache = FxHashMap<(Option<PathBuf>, ModuleConditions), Arc<TsResolver>>;
 
 struct TsResolverCtx<'u> {
     universe: &'u Universe,
     root: PathBuf,
     canon_root: PathBuf,
     workspace: Workspace,
-    resolvers: Mutex<FxHashMap<Option<PathBuf>, Arc<TsResolver>>>,
+    resolvers: Mutex<ResolverCache>,
+    snapshot: bool,
+    project_owners: FxHashMap<String, Vec<PathBuf>>,
     config_aliases: Vec<(String, String)>,
 }
 
@@ -106,6 +121,8 @@ impl<'u> TsResolverCtx<'u> {
             canon_root,
             workspace: Workspace::discover(universe, &config.package_dirs),
             resolvers: Mutex::default(),
+            snapshot: false,
+            project_owners: FxHashMap::default(),
             config_aliases: config
                 .aliases
                 .iter()
@@ -128,7 +145,9 @@ impl<'u> TsResolverCtx<'u> {
                 .strip_prefix(&self.root)
                 .ok()
                 .map(|p| p.to_string_lossy().replace('\\', "/"));
-            if rel.is_some_and(|r| self.universe.files.contains(&r)) || cand.is_file() {
+            if rel.is_some_and(|r| self.universe.files.contains(&r))
+                || (!self.snapshot && cand.is_file())
+            {
                 return Some(cand);
             }
             if dir == self.root {
@@ -140,16 +159,47 @@ impl<'u> TsResolverCtx<'u> {
     }
 
     fn resolver(&self, importer: &Path) -> Arc<TsResolver> {
-        let tsconfig = self.nearest_tsconfig(importer);
+        self.resolver_for(importer, ModuleConditions::Lint)
+    }
+
+    fn resolver_for(&self, importer: &Path, conditions: ModuleConditions) -> Arc<TsResolver> {
+        let tsconfig = self.nearest_tsconfig(importer).or_else(|| {
+            self.relative(importer)
+                .and_then(|path| self.project_owners.get(&path)?.first().cloned())
+        });
+        self.resolver_for_config(tsconfig, conditions)
+    }
+
+    fn resolver_for_config(
+        &self,
+        tsconfig: Option<PathBuf>,
+        conditions: ModuleConditions,
+    ) -> Arc<TsResolver> {
         let mut cache = self.resolvers.lock().unwrap();
         Arc::clone(
             cache
-                .entry(tsconfig.clone())
-                .or_insert_with(|| Arc::new(self.build_resolver(tsconfig))),
+                .entry((tsconfig.clone(), conditions))
+                .or_insert_with(|| Arc::new(self.build_resolver(tsconfig, conditions))),
         )
     }
 
-    fn build_resolver(&self, tsconfig: Option<PathBuf>) -> TsResolver {
+    fn build_resolver(
+        &self,
+        tsconfig: Option<PathBuf>,
+        conditions: ModuleConditions,
+    ) -> TsResolver {
+        let (condition_names, main_fields): (&[&str], &[&str]) = match conditions {
+            ModuleConditions::Lint => (
+                &["types", "import", "require", "default"],
+                &["types", "typings", "main"],
+            ),
+            ModuleConditions::Types => (
+                &["types", "import", "default"],
+                &["types", "typings", "main"],
+            ),
+            ModuleConditions::Import => (&["import", "default"], &["main"]),
+            ModuleConditions::Require => (&["require", "node", "default"], &["main"]),
+        };
         let opts = ResolveOptions {
             tsconfig: tsconfig.map(|config_file| {
                 TsconfigDiscovery::Manual(TsconfigOptions {
@@ -194,26 +244,30 @@ impl<'u> TsResolverCtx<'u> {
                     vec![".cts".to_string(), ".d.cts".to_string(), ".cjs".to_string()],
                 ),
             ],
-            condition_names: vec![
-                "types".to_string(),
-                "import".to_string(),
-                "require".to_string(),
-                "default".to_string(),
-            ],
-            main_fields: vec![
-                "types".to_string(),
-                "typings".to_string(),
-                "main".to_string(),
-            ],
+            condition_names: condition_names.iter().map(|s| (*s).to_owned()).collect(),
+            main_fields: main_fields.iter().map(|s| (*s).to_owned()).collect(),
             ..ResolveOptions::default()
         };
         TsResolver::new_with_file_system(self.workspace.clone(), opts)
     }
 
     fn resolve(&self, spec: &str, importer_rel: &str) -> Option<String> {
-        let clean = clean_specifier(spec);
+        self.resolve_with(spec, importer_rel, ModuleConditions::Lint)
+    }
+
+    fn resolve_with(
+        &self,
+        spec: &str,
+        importer_rel: &str,
+        conditions: ModuleConditions,
+    ) -> Option<String> {
         let importer = self.root.join(importer_rel);
-        let resolver = self.resolver(&importer);
+        let resolver = self.resolver_for(&importer, conditions);
+        self.resolve_module(spec, &importer, &resolver)
+    }
+
+    fn resolve_module(&self, spec: &str, importer: &Path, resolver: &TsResolver) -> Option<String> {
+        let clean = clean_specifier(spec);
         let alias = self
             .config_aliases
             .iter()
@@ -225,10 +279,10 @@ impl<'u> TsResolverCtx<'u> {
         let resolved = alias
             .and_then(|(_, target)| {
                 resolver
-                    .resolve_file(&importer, self.root.join(target).to_str()?)
+                    .resolve_file(importer, self.root.join(target).to_str()?)
                     .ok()
             })
-            .or_else(|| resolver.resolve_file(&importer, clean).ok());
+            .or_else(|| resolver.resolve_file(importer, clean).ok());
         if let Some(resolved) = resolved {
             return self.relative(&resolved.full_path());
         }
@@ -249,7 +303,10 @@ impl<'u> TsResolverCtx<'u> {
 
     fn local_specifier(&self, spec: &str, importer_rel: &str) -> bool {
         let spec = clean_specifier(spec);
-        if spec.starts_with(['.', '#']) || self.workspace.owns(spec) {
+        if spec.starts_with(['.', '#'])
+            || (self.snapshot && spec.starts_with('/'))
+            || self.workspace.owns(spec)
+        {
             return true;
         }
         if self
@@ -273,7 +330,7 @@ impl<'u> TsResolverCtx<'u> {
     }
 }
 
-fn clean_specifier(spec: &str) -> &str {
+pub(crate) fn clean_specifier(spec: &str) -> &str {
     let offset = usize::from(spec.starts_with('#'));
     let suffix = spec[offset..]
         .find(['?', '#'])

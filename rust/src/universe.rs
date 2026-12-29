@@ -543,3 +543,24 @@ impl Drop for TempWorktree {
         let _ = fs::remove_dir_all(&self.parent);
     }
 }
+
+pub(crate) fn path_glob(pattern: &str) -> Result<regex::Regex, regex::Error> {
+    let mut expression = String::from("^");
+    let mut chars = pattern.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '*' if chars.next_if_eq(&'*').is_some() => {
+                if chars.next_if_eq(&'/').is_some() {
+                    expression.push_str("(?:.*/)?");
+                } else {
+                    expression.push_str(".*");
+                }
+            }
+            '*' => expression.push_str("[^/]*"),
+            '?' => expression.push_str("[^/]"),
+            ch => expression.push_str(&regex::escape(&ch.to_string())),
+        }
+    }
+    expression.push('$');
+    regex::Regex::new(&expression)
+}

@@ -7,8 +7,11 @@ from collections.abc import Sequence
 from meizel.allowances import Policy
 from meizel.graph.universe import Universe
 from meizel.language.frontends import enabled_frontends
+from meizel.language.python import python_reverse_edges
+from meizel.language.typescript import scan_dependencies
+from meizel.test_graph.dependencies import DependencyReaders
 
-__all__ = ["reverse_closure"]
+__all__ = ["dependency_readers", "reverse_closure"]
 
 
 # The files that import, however far, one of the `changed` files, over every enabled language: None
@@ -23,3 +26,11 @@ def reverse_closure(
             return None
         reached |= found
     return frozenset(reached)
+
+
+def _enabled(policy: Policy) -> set[str]:
+    return {frontend.name for frontend in enabled_frontends(policy)}
+
+
+def dependency_readers() -> DependencyReaders:
+    return DependencyReaders(_enabled, python_reverse_edges, scan_dependencies)

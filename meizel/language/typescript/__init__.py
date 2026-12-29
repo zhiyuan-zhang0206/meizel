@@ -3,7 +3,13 @@
 
 from __future__ import annotations
 
+from meizel.language.typescript.dependencies import scan_dependencies
 from meizel.language.typescript.files import typescript_files, typescript_scopes
 from meizel.language.typescript.frontend import TYPESCRIPT
 
-__all__ = ["TYPESCRIPT", "typescript_files", "typescript_scopes"]
+__all__ = [
+    "TYPESCRIPT",
+    "scan_dependencies",
+    "typescript_files",
+    "typescript_scopes",
+]

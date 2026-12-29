@@ -10,6 +10,7 @@ import {semantics} from './semantics.mjs';
 function main() {
   const input = JSON.parse(fs.readFileSync(0, 'utf8'));
   const context = project(ts, input);
+  if (input.dependencies) return produceDependencies(input, context);
   const tests = new Set(input.tests);
   const sources = [];
   for (const name of Object.keys(input.sources)) {
@@ -33,5 +34,34 @@ function main() {
     sources.push(result);
   }
   process.stdout.write(JSON.stringify({version: 1, sources}) + '\n');
+}
+function produceDependencies(input, context) {
+  const sources = {};
+  for (const name of Object.keys(input.sources)) {
+    const absolute = context.absolute(name);
+    const tree = context.program.getSourceFile(absolute);
+    if (!tree || tree.parseDiagnostics.length) {
+      sources[name] = {error: 'invalid-typescript-source'};
+      continue;
+    }
+    const facts = {specifiers: new Set(), dynamic: false};
+    imports(ts, context, tree, undefined, facts);
+    for (const ref of tree.referencedFiles) {
+      facts.specifiers.add(ref.fileName.startsWith('.') ? ref.fileName : './' + ref.fileName);
+    }
+    for (const ref of tree.typeReferenceDirectives) {
+      const name = ref.fileName.startsWith('@') ? ref.fileName.slice(1).replace('/', '__') : ref.fileName;
+      facts.specifiers.add('@types/' + name);
+    }
+    const config = context.owningConfig(absolute);
+    sources[name] = {
+      imports: [...facts.specifiers].map(spec => [spec, context.dependencyTargets(spec, absolute), context.localSpecifier(spec, absolute)]),
+      dynamic: facts.dynamic,
+      config: config ? context.relative(config) : null,
+    };
+  }
+  process.stdout.write(JSON.stringify({
+    sources, projects: Object.fromEntries(context.projects), invalid_projects: [...context.projectErrors],
+  }) + '\n');
 }
 try { main(); } catch (error) { console.error(String(error)); process.exitCode = 1; }

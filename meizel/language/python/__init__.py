@@ -35,6 +35,7 @@ from meizel.language.python.resolve import (
     module_bindings,
     python_modules,
     python_reverse_closure,
+    python_reverse_edges,
 )
 from meizel.language.python.scanner import scan_tree
 
@@ -59,6 +60,7 @@ __all__ = [
     "python_modules",
     "python_record",
     "python_reverse_closure",
+    "python_reverse_edges",
     "scan_tree",
     "store_cached_sources",
     "type_checking_in_scope",

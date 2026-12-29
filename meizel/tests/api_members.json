@@ -3,7 +3,7 @@
     "ANY_SECTION": "value",
     "Declaration": "class(table, entry, shown)",
     "POLICY": "value",
-    "Policy": "class(external, dynamic_attrs, loads, default_arguments, listed, named, unless, lines, state_kinds, sections)",
+    "Policy": "class(external, dynamic_attrs, loads, default_arguments, listed, named, unless, lines, state_kinds, sections, contract_edges)",
     "RULES": "value",
     "Removal": "class(declared, why, replacement)",
     "RemovalReport": "class(removed, added, declared, unanswered, unused, problems)",

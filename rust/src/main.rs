@@ -28,6 +28,7 @@ mod tables;
 #[allow(dead_code)]
 #[rustfmt::skip]
 mod tables_gen;
+mod test_dependencies;
 mod ts_config;
 mod ts_scanner;
 mod ts_workspace;
@@ -97,11 +98,19 @@ enum Commands {
     },
     /// Show a node's view of the graph
     Explain { path: String },
-    /// Print tracked Python files in the reverse-import closure of changed files
+    /// Query files and TypeScript projects affected by changed paths
     Impacted {
         /// Select Python reverse-import closure (default)
-        #[arg(long)]
+        #[arg(long, conflicts_with = "lang")]
         python: bool,
+        #[arg(long, value_parser = ["python", "typescript", "all"])]
+        lang: Option<String>,
+        /// Include dependencies from this Git revision
+        #[arg(long)]
+        base_ref: Option<String>,
+        /// Emit the impact decision as JSON
+        #[arg(long = "json")]
+        as_json: bool,
         /// Changed repository paths
         paths: Vec<String>,
     },
@@ -599,11 +608,47 @@ fn run() -> Result<i32, String> {
             println!("{}", cmd_query::run_explain(&universe, &rel)?);
             Ok(0)
         }
-        Commands::Impacted { python: _, paths } => {
+        Commands::Impacted {
+            python: _,
+            lang,
+            base_ref,
+            as_json,
+            paths,
+        } => {
             let targets: Vec<String> = paths
                 .iter()
                 .map(|raw| relative_target(&root, &base, raw))
                 .collect::<Result<_, _>>()?;
+            let language = lang.as_deref().unwrap_or("python");
+            let text = universe.load_text("meizel.policy.toml").unwrap_or_default();
+            let has_contracts = if text.contains("contract-edges") {
+                let (parsed, problems) = policy::parse_policy_text(&text);
+                !parsed.contract_edges.is_empty() || !problems.is_empty()
+            } else {
+                false
+            };
+            if as_json || base_ref.is_some() || language != "python" || has_contracts {
+                let result = test_dependencies::impacted_files(
+                    &universe,
+                    &targets,
+                    language,
+                    base_ref.as_deref(),
+                )?;
+                if as_json {
+                    println!(
+                        "{}",
+                        serde_json::to_string(&result).map_err(|e| e.to_string())?
+                    );
+                    return Ok(0);
+                }
+                if result.decision == "FULL" {
+                    return Err(format!("cannot compute impacted files: {}", result.reason));
+                }
+                for path in result.files {
+                    println!("{path}");
+                }
+                return Ok(0);
+            }
             for item in cmd_query::run_impacted(&universe, &targets)? {
                 println!("{item}");
             }

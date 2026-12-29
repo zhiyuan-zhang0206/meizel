@@ -66,6 +66,7 @@ pub(crate) enum Shape {
     Reasons,
     Readers,
     Names,
+    ContractEdges,
 }
 
 impl Shape {
@@ -74,6 +75,7 @@ impl Shape {
             Shape::Reasons => "reasons",
             Shape::Readers => "readers",
             Shape::Names => "names",
+            Shape::ContractEdges => "contract-edges",
         }
     }
 }
@@ -127,6 +129,7 @@ fn builtin_rule_sections(rule: &str) -> Option<BTreeMap<String, Shape>> {
             m.insert("enabled".to_string(), Shape::Names);
         }
         "test-graph" => {
+            m.insert("contract-edges".into(), Shape::ContractEdges);
             for s in [
                 "native-fixtures",
                 "native-markers",
@@ -184,6 +187,7 @@ fn builtin_rule_sections(rule: &str) -> Option<BTreeMap<String, Shape>> {
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct PolicyFull {
+    contract_edges: Vec<crate::policy::ContractEdge>,
     pub external: BTreeMap<String, String>,
     pub dynamic_attrs: BTreeMap<String, String>,
     pub loads: BTreeMap<String, Vec<String>>,
@@ -549,6 +553,7 @@ pub(crate) fn parse_policy_full(text: &str, infer: bool) -> (PolicyFull, Vec<Str
     let mut listed = BTreeMap::new();
     let mut named = BTreeMap::new();
     let mut unless = BTreeMap::new();
+    let mut contract_edges = Vec::new();
     let all_rules: Vec<String> = BUILTIN_RULES
         .iter()
         .map(|s| (*s).to_string())
@@ -574,6 +579,9 @@ pub(crate) fn parse_policy_full(text: &str, infer: bool) -> (PolicyFull, Vec<Str
                 format!("[{rule}.{section}]")
             };
             match shape {
+                Some(Shape::ContractEdges) => {
+                    contract_edges = crate::policy::parse_contract_edges(value, &mut problems);
+                }
                 Some(Shape::Reasons) => {
                     listed.insert(
                         (rule.clone(), section.clone()),
@@ -615,6 +623,7 @@ pub(crate) fn parse_policy_full(text: &str, infer: bool) -> (PolicyFull, Vec<Str
 
     (
         PolicyFull {
+            contract_edges,
             external,
             dynamic_attrs,
             loads,
@@ -1462,6 +1471,28 @@ pub fn run_policy_show(
 
     if as_json {
         let mut obj = BTreeMap::new();
+        if !policy.contract_edges.is_empty() {
+            let paths =
+                |values: Vec<String>| PyJson::Arr(values.into_iter().map(PyJson::Str).collect());
+            obj.insert(
+                "contract_edges".into(),
+                PyJson::Arr(
+                    policy
+                        .contract_edges
+                        .into_iter()
+                        .map(|edge| {
+                            PyJson::Obj(
+                                [
+                                    ("consumers".into(), paths(edge.consumers)),
+                                    ("inputs".into(), paths(edge.inputs)),
+                                ]
+                                .into(),
+                            )
+                        })
+                        .collect(),
+                ),
+            );
+        }
         obj.insert(
             "default_arguments".to_string(),
             PyJson::Arr(default_arguments.into_iter().map(PyJson::Str).collect()),
@@ -1564,6 +1595,13 @@ pub fn run_policy_show(
         for name in names {
             lines.push(format!("[{rule}.{sec}] {name}"));
         }
+    }
+    for edge in policy.contract_edges {
+        lines.push(format!(
+            "[test-graph.contract-edges] {} <- {}",
+            edge.consumers.join(", "),
+            edge.inputs.join(", ")
+        ));
     }
     if lines.is_empty() {
         lines.push("(empty policy)".to_string());

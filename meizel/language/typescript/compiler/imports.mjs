@@ -1,11 +1,15 @@
 // Import syntax comes from the compiler; policy resolution never promotes untracked files to facts.
 // See meizel/docs/checker/typescript.md.
-export function imports(ts, context, tree, result) {
+export function imports(ts, context, tree, result, dependencies) {
   const bindings = new Map();
   const line = node => tree.getLineAndCharacterOfPosition(node.getStart(tree)).line + 1;
   const record = (literal, node, names, kind = 'import') => {
     if (!literal || !ts.isStringLiteralLike(literal)) return undefined;
     const spec = literal.text;
+    if (dependencies) {
+      dependencies.specifiers.add(spec);
+      return {target: spec, firstParty: false, spec};
+    }
     const module = context.resolve(spec, tree.fileName);
     const dst = module && context.relative(module.resolvedFileName);
     if (dst && context.tracked.has(dst)) {
@@ -59,10 +63,45 @@ export function imports(ts, context, tree, result) {
           for (const element of named) if (ts.isIdentifier(element.name)) bind(element.name, origin, element.dotDotDotToken ? '' : (element.propertyName ?? element.name).getText(tree));
         }
       }
+      else if (dependencies) dependencies.dynamic = true;
       else result.restricted.push([line(node), requireCall(node) ? 'require()' : 'import()', 'computed target']);
+    }
+    if (dependencies && ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)) {
+      const {expression: receiver, name} = node.expression;
+      if (ts.isIdentifier(receiver)) {
+        const binding = bindings.get(context.checker.getSymbolAtLocation(receiver));
+        const vitest = binding?.spec === 'vitest' && ['vi', 'vitest'].includes(binding.member);
+        const global = !context.checker.getSymbolAtLocation(receiver)?.declarations?.length &&
+          ['vi', 'vitest'].includes(receiver.text);
+        if ((vitest || global) && ['mock', 'doMock', 'unmock', 'doUnmock', 'importActual', 'importMock'].includes(name.text)) {
+          const arg = node.arguments[0];
+          if (!arg || (!ts.isStringLiteralLike(arg) &&
+            !(ts.isCallExpression(arg) && arg.expression.kind === ts.SyntaxKind.ImportKeyword))) dependencies.dynamic = true;
+          else if (ts.isStringLiteralLike(arg)) record(arg, node, []);
+        }
+      }
+      if (ts.isMetaProperty(receiver) && receiver.keywordToken === ts.SyntaxKind.ImportKeyword &&
+        ['glob', 'globEager'].includes(name.text)) dependencies.dynamic = true;
+    }
+    if (dependencies && ts.isNewExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === 'URL') {
+      const base = node.arguments?.[1];
+      const url = base && ts.isPropertyAccessExpression(base) && base.name.text === 'url' &&
+        ts.isMetaProperty(base.expression) && base.expression.keywordToken === ts.SyntaxKind.ImportKeyword;
+      const local = context.checker.getSymbolAtLocation(node.expression)?.declarations
+        ?.some(declaration => !declaration.getSourceFile().isDeclarationFile);
+      if (url && !local) {
+        const arg = node.arguments?.[0];
+        if (!arg || !ts.isStringLiteralLike(arg)) dependencies.dynamic = true;
+        else if (!/^[a-z][a-z0-9+.-]*:/i.test(arg.text) && !arg.text.startsWith('//')) {
+          dependencies.specifiers.add(arg.text.startsWith('.') || arg.text.startsWith('/') ? arg.text : './' + arg.text);
+        }
+      }
     }
     ts.forEachChild(node, visit);
   }
-  visit(tree);
+  if (dependencies) {
+    for (const node of tree.statements) if (ts.isImportDeclaration(node)) visit(node);
+    for (const node of tree.statements) if (!ts.isImportDeclaration(node)) visit(node);
+  } else visit(tree);
   return {bindings, record};
 }

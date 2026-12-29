@@ -1063,3 +1063,67 @@ fn facts_explicit_target_invalidates_on_cross_file_dep_and_ts_tsconfig_variants(
     .unwrap();
     assert_matches_no_cache(&ts_repo, "ts-enum-newline-removed");
 }
+
+#[test]
+fn impacted_typescript_scopes_independent_locks_and_preserves_old_edges() {
+    let repo = TempRepo::new(
+        "impacted-locks",
+        &[
+            (
+                "a/package.json",
+                r#"{"name":"provider","exports":"./index.ts"}"#,
+            ),
+            ("a/pnpm-lock.yaml", "lockfileVersion: 9.0"),
+            ("a/tsconfig.json", "{}"),
+            ("a/index.ts", "export const value = 1;"),
+            ("b/package.json", r#"{"name":"other"}"#),
+            ("b/package-lock.json", "{}"),
+            ("b/tsconfig.json", "{}"),
+            ("b/index.ts", "export const other = 1;"),
+            (
+                "c/package.json",
+                r#"{"name":"consumer","dependencies":{"provider":"workspace:*"}}"#,
+            ),
+            ("c/tsconfig.json", r#"{"references":[{"path":"../a"}]}"#),
+            ("c/index.ts", "export {value} from 'provider';"),
+        ],
+    );
+    let output = repo.run(&[
+        "impacted",
+        "--lang",
+        "typescript",
+        "--json",
+        "a/pnpm-lock.yaml",
+    ]);
+    assert!(output.status.success(), "{:?}", output.stderr);
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(json["decision"], "SELECTED");
+    assert_eq!(
+        json["files"],
+        serde_json::json!(["a/index.ts", "c/index.ts"])
+    );
+    assert_eq!(
+        json["projects"],
+        serde_json::json!(["a/tsconfig.json", "c/tsconfig.json"])
+    );
+
+    run_git(&repo.0, &["mv", "a/index.ts", "a/replacement.ts"]);
+    fs::write(
+        repo.0.join("a/package.json"),
+        r#"{"name":"provider","exports":"./replacement.ts"}"#,
+    )
+    .unwrap();
+    let output = repo.run(&[
+        "impacted",
+        "--lang",
+        "typescript",
+        "--base-ref",
+        "HEAD",
+        "--json",
+        "a/index.ts",
+    ]);
+    assert!(output.status.success(), "{:?}", output.stderr);
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(json["decision"], "SELECTED");
+    assert_eq!(json["files"], serde_json::json!(["c/index.ts"]));
+}

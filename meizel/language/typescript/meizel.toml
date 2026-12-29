@@ -1,10 +1,11 @@
 exports = ["__init__.py"]
 
 [uses]
-"__init__.py" = ["files.py", "frontend.py"]
+"__init__.py" = ["dependencies.py", "files.py", "frontend.py"]
 "adapter.py" = ["compiler"]
 "cache.py" = ["adapter.py", "compiler"]
 "comments.py" = []
+"dependencies.py" = ["compiler"]
 "files.py" = ["compiler"]
 "frontend.py" = ["adapter.py", "cache.py", "comments.py", "files.py", "forms.py"]
 "tests" = ["adapter.py", "compiler", "files.py"]

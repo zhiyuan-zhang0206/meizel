@@ -1,4 +1,4 @@
-exports = ["impact.py", "lanes.py", "model.py"]
+exports = ["dependencies.py", "impact.py", "lanes.py", "model.py"]
 
 [uses]
 "__init__.py" = ["cache_key.py", "cache_outcomes.py", "cache_plan.py", "cache_store.py", "checkout_plan.py", "closure.py", "model.py", "scan_facts.py"]

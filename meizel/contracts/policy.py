@@ -81,7 +81,7 @@ def _nested_names(
 
 # Machine-readable view of a validated `Policy` (every allowance field minus source line text).
 def _policy_payload(policy: Policy, *, present: bool) -> dict[str, object]:
-    return {
+    payload: dict[str, object] = {
         "default_arguments": sorted(policy.default_arguments),
         "dynamic_attrs": dict(sorted(policy.dynamic_attrs.items())),
         "external": dict(sorted(policy.external.items())),
@@ -96,6 +96,13 @@ def _policy_payload(policy: Policy, *, present: bool) -> dict[str, object]:
         "state_kinds": sorted(policy.state_kinds),
         "unless": _nested_reasons(policy.unless),
     }
+
+    if policy.contract_edges:
+        payload["contract_edges"] = [
+            {"consumers": list(edge.consumers), "inputs": list(edge.inputs)}
+            for edge in policy.contract_edges
+        ]
+    return payload
 
 
 def _policy_summary_lines(policy: Policy, *, present: bool) -> list[str]:
@@ -124,6 +131,10 @@ def _policy_summary_lines(policy: Policy, *, present: bool) -> list[str]:
     for (rule, section), names in sorted(policy.named.items()):
         for name in names:
             lines.append(f"[{rule}.{section}] {name}")
+    for edge in policy.contract_edges:
+        lines.append(
+            f"[test-graph.contract-edges] {', '.join(edge.consumers)} <- {', '.join(edge.inputs)}"
+        )
     return lines or ["(empty policy)"]
 
 
@@ -138,7 +149,23 @@ def load_policy(universe: Universe, text: str | None = None) -> tuple[Policy, li
         return parse_policy(text)
     if POLICY not in universe.files:
         return Policy(), []
-    return parse_policy(universe.repo.load_text(POLICY))
+    policy, problems = parse_policy(universe.repo.load_text(POLICY))
+    paths = {path for edge in policy.contract_edges for path in (*edge.inputs, *edge.consumers)}
+    for path in sorted(paths):
+        if not (
+            path.removesuffix("/") in universe.dirs
+            if path.endswith("/")
+            else path in universe.files
+        ):
+            problems.append(
+                Diagnostic(
+                    POLICY,
+                    1,
+                    Code.POLICY_SYNTAX,
+                    f"[test-graph.contract-edges] missing path {path}",
+                )
+            )
+    return policy, problems
 
 
 def _site(manifest: Manifest, name: str) -> str:

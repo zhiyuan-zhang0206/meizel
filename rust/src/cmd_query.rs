@@ -1767,6 +1767,39 @@ pub fn run_impacted(universe: &Universe, targets: &[String]) -> Result<Vec<Strin
     if py_changed.is_empty() {
         return Ok(Vec::new());
     }
+    let reverse = python_reverse_edges(universe, &py_changed)?;
+    let existing = &universe.files;
+    let mut reached: FxHashSet<String> = py_changed.iter().cloned().collect();
+    let mut frontier: FxHashSet<String> = py_changed.into_iter().collect();
+    while !frontier.is_empty() {
+        let mut next: FxHashSet<String> = FxHashSet::default();
+        for item in &frontier {
+            if let Some(preds) = reverse.get(item) {
+                for p in preds {
+                    if !reached.contains(p) {
+                        next.insert(p.clone());
+                    }
+                }
+            }
+        }
+        reached.extend(next.iter().cloned());
+        frontier = next;
+    }
+
+    let mut out: Vec<String> = reached
+        .into_iter()
+        .filter(|p| p.ends_with(".py") && existing.contains(p))
+        .collect();
+    out.sort();
+    Ok(out)
+}
+
+/// Reverse file edges retain deleted import names supplied by the changed-path set.
+pub(crate) fn python_reverse_edges(
+    universe: &Universe,
+    changed_paths: &[String],
+) -> Result<FxHashMap<String, FxHashSet<String>>, String> {
+    let py_changed = normalize_py_paths(changed_paths);
     let existing: FxHashSet<String> = universe
         .files_sorted
         .iter()
@@ -1774,7 +1807,7 @@ pub fn run_impacted(universe: &Universe, targets: &[String]) -> Result<Vec<Strin
         .cloned()
         .collect();
     if existing.is_empty() {
-        return Ok(Vec::new());
+        return Ok(FxHashMap::default());
     }
     let mut deleted: Vec<String> = py_changed
         .iter()
@@ -1818,29 +1851,7 @@ pub fn run_impacted(universe: &Universe, targets: &[String]) -> Result<Vec<Strin
         }
     }
 
-    let mut reached: FxHashSet<String> = py_changed.iter().cloned().collect();
-    let mut frontier: FxHashSet<String> = py_changed.into_iter().collect();
-    while !frontier.is_empty() {
-        let mut next: FxHashSet<String> = FxHashSet::default();
-        for item in &frontier {
-            if let Some(preds) = reverse.get(item) {
-                for p in preds {
-                    if !reached.contains(p) {
-                        next.insert(p.clone());
-                    }
-                }
-            }
-        }
-        reached.extend(next.iter().cloned());
-        frontier = next;
-    }
-
-    let mut out: Vec<String> = reached
-        .into_iter()
-        .filter(|p| existing.contains(p))
-        .collect();
-    out.sort();
-    Ok(out)
+    Ok(reverse)
 }
 
 // ---------------------------------------------------------------------------

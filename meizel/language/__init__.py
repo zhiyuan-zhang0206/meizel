@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from meizel.language.closure import reverse_closure
+from meizel.language.closure import dependency_readers, reverse_closure
 from meizel.language.comment_scan import CommentBlock, CommentLink, CommentOptions, CommentScan
 from meizel.language.facts import facts_report
 from meizel.language.file_scan import FileScan
@@ -46,6 +46,7 @@ __all__ = [
     "StateKinds",
     "ambient_sources",
     "candidates_of",
+    "dependency_readers",
     "enabled_frontends",
     "facts_report",
     "frontend_of",
