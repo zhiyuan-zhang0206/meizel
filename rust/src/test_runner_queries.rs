@@ -20,7 +20,6 @@ pub(crate) struct RunnerProfile {
 pub(crate) struct PythonSourceInputs {
     pub imports: Vec<String>,
     pub resources: Vec<String>,
-    pub opaque: Option<String>,
     pub unanchored_sites: Vec<(usize, String)>,
 }
 
@@ -98,20 +97,6 @@ impl Consumption {
             return;
         }
         let forward = self.forward();
-        // A contract identifies inputs without describing the producer's working directory.
-        for marker in forward
-            .keys()
-            .filter(|marker| marker.starts_with("\0contract:"))
-        {
-            if inputs(&forward, marker, None).iter().any(|path| {
-                self.cwd_inputs
-                    .get(path)
-                    .is_some_and(|paths| !paths.is_empty())
-            }) {
-                self.opaque
-                    .insert(marker.clone(), "unresolved-runner-input".into());
-            }
-        }
         let mut extras = BTreeMap::<String, BTreeSet<String>>::new();
         for profile in &self.profiles[start..] {
             if profile.runner == "pytest" {
@@ -134,7 +119,7 @@ impl Consumption {
             }
         }
         for (test, paths) in extras {
-            self.consumes(&test, paths);
+            self.consumes_bytes(&test, paths);
         }
     }
 }
@@ -242,6 +227,7 @@ pub(crate) fn query_runner_tests(
         if listing
             || global_change
             || affected.contains(&test)
+            || head.pytest_unbounded.contains_key(&test)
             || paths.iter().any(|path| head.opaque.contains_key(path))
         {
             selected.push(test);
@@ -414,13 +400,21 @@ fn run_closures(
             if tests.contains_key(test) {
                 reasons.insert("overlapping-runner-profiles".into());
             }
-            let unbounded = graph
-                .opaque
-                .get(test)
-                .or_else(|| paths.iter().filter_map(|path| graph.opaque.get(path)).min())
-                .cloned();
+            let unbounded = if profile.runner == "pytest" {
+                graph.pytest_unbounded.get(test)
+            } else {
+                graph
+                    .opaque
+                    .get(test)
+                    .or_else(|| paths.iter().filter_map(|path| graph.opaque.get(path)).min())
+            }
+            .cloned();
             let files = paths
                 .into_iter()
+                .map(|path| match path.strip_prefix("\0bytes:") {
+                    Some(file) => file.to_owned(),
+                    None => path,
+                })
                 .filter(|path| digests.contains_key(path))
                 .chain(pins.iter().cloned())
                 .collect();

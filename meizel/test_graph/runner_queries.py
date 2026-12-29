@@ -24,7 +24,13 @@ from meizel.test_graph.dependencies import (
     input_paths,
     runner_profile_node,
 )
-from meizel.test_graph.dependency_paths import local_path, path_owner, scope_node, within
+from meizel.test_graph.dependency_paths import (
+    input_file,
+    local_path,
+    path_owner,
+    scope_node,
+    within,
+)
 from meizel.test_graph.lanes import derive_test_lanes
 from meizel.test_graph.model import TestGraphState
 from meizel.test_graph.pytest_collection import candidate_test_files, collectable_from_ini
@@ -122,7 +128,7 @@ def python_test_inputs(universe: Universe, state: TestGraphState) -> PythonTestI
                 package,
                 config,
                 tuple(sorted(files)),
-                tuple(sorted(checkout.global_files | ({config} if config else set()))),
+                (config,) if config else (),
                 None,
             )
         )
@@ -185,6 +191,7 @@ def query_tests(
             listing
             or global_change
             or test in affected
+            or test in head_view.pytest_unbounded
             or any(p in head_view.opaque for p in inputs)
         ):
             selected.append(test)
@@ -254,10 +261,14 @@ def _run_closures(
             if test in tests:
                 sources.add("overlapping-runner-profiles")
             tests[test] = min(sources) if sources else None
-            reason = graph.opaque.get(test) or min(
-                (graph.opaque[path] for path in paths if path in graph.opaque), default=None
-            )
-            closures[test] = InputClosure(frozenset((paths & digests.keys()) | pins), reason)
+            if profile.runner == "pytest":
+                reason = graph.pytest_unbounded.get(test)
+            else:
+                reason = graph.opaque.get(test) or min(
+                    (graph.opaque[path] for path in paths if path in graph.opaque), default=None
+                )
+            files = {input_file(path) for path in paths} & digests.keys()
+            closures[test] = InputClosure(frozenset(files | pins), reason)
     return tests, closures
 
 

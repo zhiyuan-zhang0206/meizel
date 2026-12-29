@@ -28,3 +28,7 @@ def local_path(directory: str, target: str) -> str | None:
         return None
     path = posixpath.normpath(file_at(directory, target))
     return path if path != ".." and not path.startswith("../") else None
+
+
+def input_file(path: str) -> str:
+    return path.removeprefix("\0bytes:")

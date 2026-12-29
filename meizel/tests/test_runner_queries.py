@@ -205,54 +205,72 @@ def test_vitest_plan_records_only_proven_complete_passes(
     assert output(root, capsys, *plan_args, *evidence)["skippable"] == []
 
 
+def test_byte_inputs_do_not_execute_sources(
+    make_repo: RepoFactory, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    data_test = "tests/test_data.py"
+    import_test = "tests/test_import.py"
+    root = make_repo(
+        {
+            "pyproject.toml": "",
+            "uv.lock": "version = 1\n",
+            "conftest.py": "from tests.fixtures import leak_guard\n",
+            "tests/__init__.py": "",
+            "tests/fixtures/__init__.py": "",
+            "tests/fixtures/leak_guard.py": "from pathlib import Path\nPath('guard.log').read_text()\n",
+            "assets/__init__.py": "",
+            "assets/probe.py": "from pathlib import Path\nPath('payload.txt').read_text()\n",
+            data_test: (
+                "from pathlib import Path\n"
+                "def test_data():\n"
+                "    assert list((Path(__file__).parents[1] / 'assets').glob('*.py'))\n"
+            ),
+            import_test: "from assets import probe\n\ndef test_import():\n    assert probe\n",
+        }
+    )
+    evidence = plan_evidence(
+        tmp_path, "pytest", ".", "pyproject.toml", [data_test, import_test], ["uv.lock"]
+    )
+    plan = output(root, capsys, "test-cache", "plan", *evidence)
+    assert plan["decision"] == "SELECTED"
+    assert set(plan["keys"]) == {data_test}
+    assert plan["unbounded"] == {import_test: "unanchored-read:assets/probe.py"}
+    write(root, {"assets/probe.py": "from pathlib import Path\nPath('other.txt').read_text()\n"})
+    changed = output(root, capsys, "test-cache", "plan", *evidence)
+    assert changed["keys"][data_test] != plan["keys"][data_test]
+
+
 @pytest.mark.parametrize(
-    ("producer_path", "producer", "reason"),
+    ("producer_path", "producer"),
     [
-        (
-            "producer.py",
-            "from pathlib import Path\nprint(Path('front/payload.txt').read_text())\n",
-            "unanchored-read:producer.py",
-        ),
-        (
-            "producer.py",
-            "from pathlib import Path\nprint((Path(__file__).parent / 'front/payload.txt').read_text())\n",
-            None,
-        ),
-        ("producer.py", "import vendor\n", "external-unsafe:producer.py:vendor"),
+        ("producer.py", "import vendor\nfrom pathlib import Path\nPath('data.txt').read_text()\n"),
         (
             "producer.mjs",
-            "import { readFileSync } from 'node:fs';\nconsole.log(readFileSync('front/payload.txt', 'utf8'));\n",
-            "unresolved-runner-input",
+            "import { readFileSync } from 'node:fs';\nconsole.log(readFileSync('data.txt', 'utf8'));\n",
         ),
     ],
 )
-def test_contract_consumes_producer_inputs(
+def test_contract_hashes_declared_bytes_without_executing_them(
     make_repo: RepoFactory,
     capsys: pytest.CaptureFixture[str],
     tmp_path: Path,
     producer_path: str,
     producer: str,
-    reason: str | None,
 ) -> None:
     test = "tests/test_contract.py"
-    invocation = (
-        f"[sys.executable, '{producer_path}']"
-        if producer_path.endswith(".py")
-        else f"['node', '{producer_path}']"
-    )
     root = make_repo(
         {
             "meizel.policy.toml": (
                 '[test-graph]\nfrontend-prefixes = ["front/"]\n'
                 "[[test-graph.contract-edges]]\n"
-                f'consumers = ["{test}"]\ninputs = ["{producer_path}"]\n'
+                f'consumers = ["{test}"]\ninputs = ["{producer_path}", "front/payload.txt"]\n'
                 '[test-cache.external-effects]\nvendor = "unsafe"\n'
             ),
             producer_path: producer,
             test: (
-                "import subprocess, sys\n"
+                "from pathlib import Path\n"
                 "def test_contract():\n"
-                f"    assert subprocess.check_output({invocation}, text=True).strip() == 'good'\n"
+                f"    assert (Path(__file__).parents[1] / '{producer_path}').read_bytes()\n"
             ),
             "front/payload.txt": "good\n",
             "pyproject.toml": "[tool.pytest.ini_options]\n",
@@ -260,21 +278,16 @@ def test_contract_consumes_producer_inputs(
         }
     )
     evidence = plan_evidence(tmp_path, "pytest", ".", "pyproject.toml", [test], ["uv.lock"])
-    plan = output(root, capsys, "test-cache", "plan", "--lane", "all", *evidence)
+    plan = output(root, capsys, "test-cache", "plan", *evidence)
     assert plan["decision"] == "SELECTED"
-
+    assert plan["unbounded"] == {}
+    assert set(plan["keys"]) == {test}
     write(root, {"front/payload.txt": "bad\n"})
-    changed = output(root, capsys, "test-cache", "plan", "--lane", "all", *evidence)
+    changed = output(root, capsys, "test-cache", "plan", *evidence)
+    assert changed["keys"][test] != plan["keys"][test]
     selection = output(
         root, capsys, "tests", "--lang", "all", "--json", "--changed", "front/payload.txt"
     )
-    if reason is not None:
-        assert plan["keys"] == changed["keys"] == {}
-        assert plan["unbounded"] == {test: reason}
-        if reason.startswith("unanchored-read:"):
-            assert plan["unanchored_sites"]["producer.py"][0][0] == 2
-    else:
-        assert changed["keys"][test] != plan["keys"][test]
     assert test in selection["tests"]
 
 

@@ -178,7 +178,9 @@ Use `meizel tests --lang typescript --changed ... --json` to select Vitest and
 Playwright files. Python remains the default. `--lang all` selects both
 languages, and `--lane` filters the result. Supply both names of a rename and a
 comparison ref when an old import or contract can still identify a consumer.
-Runtime contract edges can connect any repository inputs to those consumers.
+Runtime contract edges connect declared input file contents to consumers.
+Declare each input that a separately launched producer reads. An explicit
+input directory covers the bytes of its files.
 
 A v2 cache plan describes one pytest or Vitest invocation. A runner's collected
 file inventory is the authority on membership. Run collection with the same

@@ -46,9 +46,7 @@ def _imports(raw: object) -> tuple[ModuleImport, ...]:
     return tuple(result)
 
 
-def _runner_facts(
-    raw: object, path: str, tracked: frozenset[str]
-) -> tuple[SourceTestFacts, tuple[ModuleImport, ...]]:
+def _runner_facts(raw: object, path: str, tracked: frozenset[str]) -> SourceTestFacts:
     facts = _table(raw)
     runner, config_runner = facts.get("runner"), facts.get("config_runner")
     if runner is not None and not isinstance(runner, str):
@@ -58,13 +56,11 @@ def _runner_facts(
     options = facts.get("config_options")
     source_inputs = _strings(facts.get("source_inputs"))
     opaque = set(_strings(facts.get("opaque_inputs")))
-    imports: list[ModuleImport] = []
-    for value in source_inputs:
-        target = posixpath.normpath(posixpath.join(parent_of(path), value))
-        if target in tracked:
-            imports.append(ModuleImport("./" + value, (target,), local=True))
-        else:
-            opaque.add("typescript-unavailable-file-input")
+    if any(
+        posixpath.normpath(posixpath.join(parent_of(path), value)) not in tracked
+        for value in source_inputs
+    ):
+        opaque.add("typescript-unavailable-file-input")
     return SourceTestFacts(
         runner=runner,
         native_reasons=_strings(facts.get("native_reasons")),
@@ -73,7 +69,7 @@ def _runner_facts(
         opaque_inputs=tuple(sorted(opaque)),
         config_runner=config_runner,
         config_options=None if options is None else _table(options),
-    ), tuple(imports)
+    )
 
 
 def _read_batch(
@@ -97,9 +93,7 @@ def _read_batch(
             raise MeizelError("invalid TypeScript dependency source")
         imports = _imports(row.get("imports"))
         if include_tests:
-            facts, files = _runner_facts(row.get("runner_facts"), path, tracked)
-            result.runner_facts[path] = facts
-            imports += files
+            result.runner_facts[path] = _runner_facts(row.get("runner_facts"), path, tracked)
         result.sources[path] = SourceDependencies(imports, config, dynamic)
     for path, value in _table(raw.get("projects")).items():
         row = _table(value)

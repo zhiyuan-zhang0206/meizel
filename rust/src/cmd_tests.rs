@@ -3298,14 +3298,13 @@ pub(crate) fn python_test_inputs(
         }
         files.sort();
         all_tests.extend(files.iter().cloned());
-        let mut inputs = checkout.global_files.clone();
-        inputs.extend(config.iter().cloned());
+        let inputs = config.iter().cloned().collect();
         profiles.push(RunnerProfile {
             runner: "pytest".into(),
             package,
             config,
             files,
-            inputs: inputs.into_iter().collect(),
+            inputs,
             incomplete_reason: None,
             native_reasons: Vec::new(),
         });
@@ -3337,24 +3336,11 @@ pub(crate) fn python_test_inputs(
             .facts
             .into_iter()
             .map(|(path, facts)| {
-                let opaque = if facts.flags & FACT_SYNTAX_ERROR != 0 {
-                    Some(format!("syntax-error:{path}"))
-                } else if !facts.unknown_sites.is_empty() {
-                    Some("unknown-dependency".into())
-                } else if facts.flags & FACT_UNANCHORED_READ != 0 {
-                    Some(format!("unanchored-read:{path}"))
-                } else {
-                    facts
-                        .unsafe_external_packages
-                        .first()
-                        .map(|package| format!("external-unsafe:{path}:{package}"))
-                };
                 (
                     path,
                     PythonSourceInputs {
                         imports: facts.imports,
                         resources: facts.resources,
-                        opaque,
                         unanchored_sites: facts.unanchored_sites,
                     },
                 )
@@ -4330,9 +4316,29 @@ fn build_runtime_edges(
                 deps.insert(dep.clone());
             }
         }
-        deps.extend(facts.resources.iter().cloned());
     }
     RuntimeEdgesResult::Edges(edges, missing_scopes)
+}
+
+fn add_resource_consumers(
+    reverse: &mut BTreeMap<String, BTreeSet<String>>,
+    facts_by_file: &BTreeMap<String, FileTestFacts>,
+) {
+    // Resolve readers through execution before adding opaque file contents to the reverse index.
+    let mut readers: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for (path, tests) in reverse.iter() {
+        if let Some(facts) = facts_by_file.get(path) {
+            for resource in &facts.resources {
+                readers
+                    .entry(resource.clone())
+                    .or_default()
+                    .extend(tests.iter().cloned());
+            }
+        }
+    }
+    for (resource, tests) in readers {
+        reverse.entry(resource).or_default().extend(tests);
+    }
 }
 
 fn collect_tainted_and_diagnostics(
@@ -4436,9 +4442,10 @@ fn select_impacted_tests(
         RuntimeEdgesResult::Edges(e, m) => (e, m),
         RuntimeEdgesResult::Full(sel) => return sel,
     };
-    let reverse = propagate_test_consumers(&edges, &checkout.collectable);
+    let mut reverse = propagate_test_consumers(&edges, &checkout.collectable);
     let (tainted, diagnostics) =
         collect_tainted_and_diagnostics(&reverse, facts_by_file, &missing_scopes);
+    add_resource_consumers(&mut reverse, facts_by_file);
 
     let graph = &checkout.graph;
     if cleaned.iter().all(|p| is_frontend_only_path(p, graph)) {
@@ -4552,7 +4559,7 @@ fn input_closures(
                 .collect();
         }
     };
-    let reverse = propagate_test_consumers(&edges, &checkout.collectable);
+    let mut reverse = propagate_test_consumers(&edges, &checkout.collectable);
     let (tainted, _) = collect_tainted_and_diagnostics(&reverse, facts_by_file, &missing_scopes);
 
     let mut unbounded: BTreeMap<String, String> = tainted
@@ -4609,6 +4616,7 @@ fn input_closures(
         }
     }
 
+    add_resource_consumers(&mut reverse, facts_by_file);
     let graph = &checkout.graph;
     let mut bounded: BTreeMap<String, BTreeSet<String>> = checkout
         .collectable

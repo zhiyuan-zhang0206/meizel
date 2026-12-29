@@ -190,6 +190,7 @@ struct Consumption {
     forbidden: BTreeMap<String, String>,
     native_source: BTreeMap<String, BTreeSet<String>>,
     opaque: BTreeMap<String, String>,
+    pytest_unbounded: BTreeMap<String, String>,
     unanchored_sites: BTreeMap<String, Vec<(usize, String)>>,
     cwd_inputs: BTreeMap<String, Vec<String>>,
     lockfiles: BTreeMap<String, BTreeSet<String>>,
@@ -212,6 +213,18 @@ impl Consumption {
                     .insert(consumer.to_owned());
             }
         }
+    }
+
+    fn consumes_bytes(
+        &mut self,
+        consumer: &str,
+        inputs: impl IntoIterator<Item = impl AsRef<str>>,
+    ) {
+        // Reading a file's bytes does not execute the file or follow its dependencies.
+        self.consumes(
+            consumer,
+            inputs.into_iter().map(|path| node("bytes", path.as_ref())),
+        );
     }
 
     fn problem(&mut self, path: &str, code: &str, scope: &str) {
@@ -238,8 +251,13 @@ impl Consumption {
     }
 
     fn reachable(&self, seeds: BTreeSet<String>) -> BTreeSet<String> {
-        let mut pending: VecDeque<_> = seeds.iter().cloned().collect();
-        let mut reached = seeds;
+        let mut reached: BTreeSet<_> = seeds
+            .iter()
+            .map(|path| node("bytes", path))
+            .filter(|path| self.reverse.contains_key(path))
+            .collect();
+        reached.extend(seeds);
+        let mut pending: VecDeque<_> = reached.iter().cloned().collect();
         while let Some(path) = pending.pop_front() {
             if let Some(consumers) = self.reverse.get(&path) {
                 for consumer in consumers {
@@ -729,6 +747,14 @@ fn add_typescript(
                 .extend(reasons.into_iter().map(str::to_owned));
         }
         for (path, facts) in &scan.runner_facts {
+            graph.consumes_bytes(
+                path,
+                facts
+                    .source_inputs
+                    .iter()
+                    .filter_map(|value| local_path(parent_of(path), value))
+                    .filter(|target| universe.files.contains(target)),
+            );
             if let Some(reason) = facts.opaque_inputs.iter().min() {
                 graph
                     .opaque
@@ -765,7 +791,7 @@ fn add_typescript(
     for (path, package) in &owners {
         graph.output.insert((*path).to_owned(), "typescript");
         graph.consumes(path, [node("ts-pins", package)]);
-        graph.consumes(&node("ts-contents", package), [path]);
+        graph.consumes_bytes(&node("ts-contents", package), [path]);
     }
     for (path, code) in scan.problems {
         graph.problem(&path, code, owner(&path, &layout.roots));
@@ -790,7 +816,11 @@ fn add_typescript(
                 graph.problem(&src, "unknown-typescript-loader", "");
             }
             if !import.targets.is_empty() {
-                graph.consumes(&src, &import.targets);
+                if matches!(suffix, "?raw" | "?url") {
+                    graph.consumes_bytes(&src, &import.targets);
+                } else {
+                    graph.consumes(&src, &import.targets);
+                }
                 for target in &import.targets {
                     let provider = owner(target, &layout.roots);
                     if provider != package {
@@ -1055,7 +1085,7 @@ fn add_python(universe: &Universe, graph: &mut Consumption, changed: &[String]) 
             if universe.files.contains(&conf) {
                 graph.consumes(&path, [conf]);
             }
-            graph.consumes(&node("py-contents", directory), [&path]);
+            graph.consumes_bytes(&node("py-contents", directory), [&path]);
             if directory.is_empty() {
                 break;
             }
@@ -1093,6 +1123,10 @@ fn matches(path: &str, declared: &str) -> bool {
 }
 
 fn add_contracts(snapshot: &Snapshot<'_>, graph: &mut Consumption, policy: &Policy) {
+    if policy.contract_edges.is_empty() {
+        return;
+    }
+    let forward = graph.forward();
     for (index, edge) in policy.contract_edges.iter().enumerate() {
         let marker = node(
             "contract",
@@ -1100,13 +1134,20 @@ fn add_contracts(snapshot: &Snapshot<'_>, graph: &mut Consumption, policy: &Poli
         );
         for declared in &edge.inputs {
             graph.contract_paths.insert((declared.clone(), true));
+            let inputs: Vec<_> = snapshot
+                .universe
+                .files_sorted
+                .iter()
+                .filter(|path| matches(path, declared))
+                .collect();
+            graph.consumes_bytes(&marker, &inputs);
             graph.consumes(
                 &marker,
-                snapshot
-                    .universe
-                    .files_sorted
-                    .iter()
-                    .filter(|path| matches(path, declared)),
+                inputs
+                    .into_iter()
+                    .filter_map(|path| forward.get(path))
+                    .flatten()
+                    .filter(|pin| pin.starts_with("\0py-pins:") || pin.starts_with("\0ts-pins:")),
             );
         }
         for declared in &edge.consumers {
@@ -1178,7 +1219,7 @@ fn record_snapshot(
                 graph.consumes(&path, &facts.imports);
                 for resource in &facts.resources {
                     let directory = if resource == "." { "" } else { resource };
-                    graph.consumes(
+                    graph.consumes_bytes(
                         &path,
                         universe
                             .files
@@ -1191,9 +1232,6 @@ fn record_snapshot(
                         .unanchored_sites
                         .insert(path.clone(), facts.unanchored_sites);
                 }
-                if let Some(reason) = facts.opaque {
-                    graph.opaque.insert(path, reason);
-                }
             }
             graph.forbidden.extend(inventory.forbidden);
             for (test, reason) in inventory.native_reasons {
@@ -1201,9 +1239,9 @@ fn record_snapshot(
             }
             for (test, closure) in inventory.closures {
                 if let Some(reason) = closure.unbounded {
-                    graph.opaque.insert(test, reason);
+                    graph.pytest_unbounded.insert(test, reason);
                 } else {
-                    graph.consumes(&test, closure.files.iter());
+                    graph.consumes_bytes(&test, closure.files.iter());
                 }
             }
         }
@@ -1333,6 +1371,7 @@ fn dependency_graph(
         native_reasons: graph.native_reasons.clone(),
         native_source: graph.native_source.clone(),
         opaque: graph.opaque.clone(),
+        pytest_unbounded: graph.pytest_unbounded.clone(),
         ..Consumption::default()
     };
     if let Some(base) = &base {

@@ -428,7 +428,7 @@ fn scan_source(
                 resolver.resolver_for_config(Some(config.clone()), ModuleConditions::Types)
             }))
             .collect();
-    let mut imports: Vec<_> = imports
+    let imports: Vec<_> = imports
         .into_iter()
         .map(|specifier| {
             let clean = clean_specifier(&specifier);
@@ -477,23 +477,14 @@ fn scan_source(
         .and_then(|project| resolver.relative(project.path()));
     let runner_facts = include_tests.then(|| {
         let mut facts = ts_test_facts::scan_test_facts(&parsed.program, &semantic);
-        for value in &facts.source_inputs {
-            let target =
-                resolver.relative(&normalize_join(&resolver.root.join(parent_of(path)), value));
-            if let Some(target) = target.filter(|target| resolver.universe.files.contains(target)) {
-                imports.push(ModuleImport {
-                    specifier: format!("./{value}"),
-                    targets: BTreeSet::from([target]),
-                    local: true,
-                });
-            } else if !facts
+        if facts.source_inputs.iter().any(|value| {
+            resolver
+                .relative(&normalize_join(&resolver.root.join(parent_of(path)), value))
+                .is_none_or(|target| !resolver.universe.files.contains(&target))
+        }) {
+            facts
                 .opaque_inputs
-                .contains(&"typescript-unavailable-file-input")
-            {
-                facts
-                    .opaque_inputs
-                    .push("typescript-unavailable-file-input");
-            }
+                .push("typescript-unavailable-file-input");
         }
         facts.opaque_inputs.sort_unstable();
         facts

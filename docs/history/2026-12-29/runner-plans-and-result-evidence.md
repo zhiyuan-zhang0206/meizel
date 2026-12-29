@@ -35,3 +35,6 @@ File executability is part of the snapshot and of dependent result keys. Direct
 invocation can fail after a permission-only edit to a script with identical
 bytes. A pass also retains the receipt's UTC completion day so replaying the
 original report cannot renew its lifetime.
+
+The [test input content and execution decision](test-input-content-and-execution.md)
+refines which properties a contract edge carries.

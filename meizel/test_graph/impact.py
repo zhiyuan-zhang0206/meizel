@@ -189,8 +189,20 @@ def _build_runtime_edges(
             )
         deps = edges.setdefault(rel, set())
         deps.update(dep for dep in facts.imports if dep not in checkout.global_files)
-        deps.update(facts.resources)
     return edges, missing_scopes
+
+
+def _add_resource_consumers(
+    reverse: dict[str, set[str]], facts_by_file: Mapping[str, FileTestFacts]
+) -> None:
+    # Resolve readers through execution before adding opaque file contents to the reverse index.
+    readers: dict[str, set[str]] = {}
+    for path, tests in reverse.items():
+        if (facts := facts_by_file.get(path)) is not None:
+            for resource in facts.resources:
+                readers.setdefault(resource, set()).update(tests)
+    for resource, tests in readers.items():
+        reverse.setdefault(resource, set()).update(tests)
 
 
 def _collect_tainted_and_diagnostics(
@@ -293,6 +305,7 @@ def select_impacted_tests(
     edges, missing_scopes = built
     reverse = propagate_test_consumers(edges, checkout.collectable)
     tainted, diagnostics = _collect_tainted_and_diagnostics(reverse, facts_by_file, missing_scopes)
+    _add_resource_consumers(reverse, facts_by_file)
 
     graph = checkout.graph
     if all(_is_frontend_only_path(p, graph) for p in cleaned):
@@ -405,9 +418,11 @@ def path_impacts(checkout: TestCheckout, facts_by_file: Mapping[str, FileTestFac
     edges, missing_scopes = built
     reverse = propagate_test_consumers(edges, checkout.collectable)
     tainted, _ = _collect_tainted_and_diagnostics(reverse, facts_by_file, missing_scopes)
+    unbounded = _unbounded_tests(checkout, facts_by_file, reverse, tainted)
+    _add_resource_consumers(reverse, facts_by_file)
     return PathImpacts(
         {path: _impacts_of_path(path, checkout, reverse) for path in sorted(checkout.all_files)},
-        _unbounded_tests(checkout, facts_by_file, reverse, tainted),
+        unbounded,
     )
 
 

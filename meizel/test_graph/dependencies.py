@@ -15,7 +15,7 @@ from meizel.graph.universe import Universe, parent_of
 from meizel.source_text import is_mapping, is_object_list, object_mapping, object_of
 from meizel.test_graph.closure import InputClosure
 from meizel.test_graph.dependency_paths import file_at, local_path, path_owner, scope_node, within
-from meizel.test_graph.model import FACT_SYNTAX_ERROR, FACT_UNANCHORED_READ, FileTestFacts
+from meizel.test_graph.model import FileTestFacts
 from meizel.test_graph.ts_runner import discover_typescript_tests
 from meizel.test_graph.ts_runner_model import (
     CompilerProject,
@@ -160,6 +160,7 @@ class Consumption:
     native_reasons: dict[str, set[str]] = field(default_factory=lambda: defaultdict(set))
     forbidden: dict[str, str] = field(default_factory=dict[str, str])
     opaque: dict[str, str] = field(default_factory=dict[str, str])
+    pytest_unbounded: dict[str, str] = field(default_factory=dict[str, str])
     unanchored_sites: dict[str, tuple[tuple[int, str], ...]] = field(
         default_factory=dict[str, tuple[tuple[int, str], ...]]
     )
@@ -177,12 +178,18 @@ class Consumption:
             if path != consumer:
                 self.reverse.setdefault(path, set()).add(consumer)
 
+    def consumes_bytes(self, consumer: str, inputs: Iterable[str]) -> None:
+        # Reading a file's bytes does not execute the file or follow its dependencies.
+        self.consumes(consumer, (scope_node("bytes", path) for path in inputs))
+
     def problem(self, path: str, code: str, scope: str = "") -> None:
         self.problems[Issue(path, code)].add(scope)
 
     def reachable(self, seeds: set[str]) -> set[str]:
-        reached = set(seeds)
-        pending = deque(seeds)
+        reached = seeds | {
+            node for path in seeds if (node := scope_node("bytes", path)) in self.reverse
+        }
+        pending = deque(reached)
         while pending:
             for consumer in self.reverse.get(pending.popleft(), set()) - reached:
                 reached.add(consumer)
@@ -229,13 +236,6 @@ def _attach_runner_inputs(graph: Consumption, profiles: Iterable[RunnerProfile])
     if not graph.ts_facts:
         return
     forward = graph.forward_inputs()
-    # A contract identifies inputs without describing the producer's working directory.
-    for marker in forward:
-        if marker.startswith("\0contract:") and any(
-            (facts := graph.ts_facts.get(path)) is not None and facts.cwd_inputs
-            for path in input_paths(forward, marker)
-        ):
-            graph.opaque[marker] = "unresolved-runner-input"
     for profile in profiles:
         if profile.runner == "pytest":
             continue
@@ -247,7 +247,7 @@ def _attach_runner_inputs(graph: Consumption, profiles: Iterable[RunnerProfile])
                 for rel in facts.cwd_inputs:
                     target = local_path(profile.package, rel)
                     if target in graph.available:
-                        graph.consumes(test, [target])
+                        graph.consumes_bytes(test, [target])
                     else:
                         graph.opaque.setdefault(test, "unresolved-runner-input")
 
@@ -527,7 +527,7 @@ def _add_typescript(
     for path, owner in owners.items():
         graph.output[path] = "typescript"
         graph.consumes(path, [scope_node("ts-pins", owner)])
-        graph.consumes(scope_node("ts-contents", owner), [path])
+        graph.consumes_bytes(scope_node("ts-contents", owner), [path])
     for path, code in scan.problems:
         graph.problem(path, code, path_owner(path, layout.roots))
     for path in universe.files_ending((".css",)):
@@ -575,6 +575,8 @@ def _add_typescript_tests(
     for path, reasons in catalog.native_reasons.items():
         graph.native_reasons[path].update(reasons)
     for path, facts in scan.runner_facts.items():
+        targets = [local_path(parent_of(path), value) for value in facts.source_inputs]
+        graph.consumes_bytes(path, (target for target in targets if target in universe.files))
         if facts.opaque_inputs:
             graph.opaque.setdefault(path, min(facts.opaque_inputs))
 
@@ -601,7 +603,10 @@ def _add_ts_imports(
             if suffix and suffix not in ("?raw", "?url"):
                 graph.problem(src, "unknown-typescript-loader")
             if dependency.targets:
-                graph.consumes(src, dependency.targets)
+                if suffix in ("?raw", "?url"):
+                    graph.consumes_bytes(src, dependency.targets)
+                else:
+                    graph.consumes(src, dependency.targets)
                 for target in dependency.targets:
                     provider = path_owner(target, layout.roots)
                     if provider != owner:
@@ -731,7 +736,7 @@ def _add_python(
             conf = file_at(current, "conftest.py")
             if conf in universe.files:
                 graph.consumes(path, [conf])
-            graph.consumes(scope_node("py-contents", current), [path])
+            graph.consumes_bytes(scope_node("py-contents", current), [path])
             if not current:
                 break
             current = parent_of(current)
@@ -762,25 +767,19 @@ def _add_python_tests(universe: Universe, graph: Consumption, readers: Dependenc
         graph.consumes(path, facts.imports)
         for resource in facts.resources:
             directory = "" if resource == "." else resource
-            graph.consumes(path, (entry for entry in universe.files if within(entry, directory)))
+            graph.consumes_bytes(
+                path, (entry for entry in universe.files if within(entry, directory))
+            )
         if facts.unanchored_sites:
             graph.unanchored_sites[path] = facts.unanchored_sites
-        if facts.flags & FACT_SYNTAX_ERROR:
-            graph.opaque[path] = f"syntax-error:{path}"
-        elif facts.unknown_sites:
-            graph.opaque[path] = "unknown-dependency"
-        elif facts.flags & FACT_UNANCHORED_READ:
-            graph.opaque[path] = f"unanchored-read:{path}"
-        elif facts.unsafe_external_packages:
-            graph.opaque[path] = f"external-unsafe:{path}:{facts.unsafe_external_packages[0]}"
     graph.forbidden.update(inventory.forbidden)
     for test, reason in inventory.native_reasons.items():
         graph.native_reasons[test].add(reason)
     for test, closure in inventory.closures.items():
         if closure.unbounded is not None:
-            graph.opaque[test] = closure.unbounded
+            graph.pytest_unbounded[test] = closure.unbounded
         else:
-            graph.consumes(test, closure.files)
+            graph.consumes_bytes(test, closure.files)
 
 
 def _workspace_patterns(workspace: Mapping[str, object]) -> tuple[tuple[str, ...], tuple[str, ...]]:
@@ -821,12 +820,25 @@ def _matches(path: str, declared: str) -> bool:
 
 
 def _add_contracts(snapshot: DependencySnapshot, graph: Consumption, policy: Policy) -> None:
+    if not policy.contract_edges:
+        return
     files = snapshot.universe.files
+    forward = graph.forward_inputs()
     for index, edge in enumerate(policy.contract_edges):
         marker = scope_node("contract", f"{'base' if snapshot.base else 'head'}:{index}")
         for declared in edge.inputs:
             graph.contract_paths.add((declared, True))
-            graph.consumes(marker, (path for path in files if _matches(path, declared)))
+            inputs = [path for path in files if _matches(path, declared)]
+            graph.consumes_bytes(marker, inputs)
+            graph.consumes(
+                marker,
+                (
+                    pin
+                    for path in inputs
+                    for pin in forward.get(path, ())
+                    if pin.startswith(("\0py-pins:", "\0ts-pins:"))
+                ),
+            )
         for declared in edge.consumers:
             graph.contract_paths.add((declared, False))
             for consumer in snapshot.tracked:
@@ -928,6 +940,7 @@ def _head_projection(graph: Consumption) -> Consumption:
         profiles=list(graph.profiles),
         native_reasons={p: set(reasons) for p, reasons in graph.native_reasons.items()},
         opaque=dict(graph.opaque),
+        pytest_unbounded=dict(graph.pytest_unbounded),
         ts_facts=dict(graph.ts_facts),
     )
 
