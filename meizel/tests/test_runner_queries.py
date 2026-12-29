@@ -407,3 +407,102 @@ def test_runner_cli_bytes_match_the_native_engine(
             text=True,
         )
         assert (rust.returncode, rust.stdout, rust.stderr) == (status, python.out, python.err)
+
+
+def test_cross_language_plan_only_reads_related_scope_diagnostics(
+    make_repo: RepoFactory, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    consumer = "services/client/tests/test_api.py"
+    policy = f'[[test-graph.contract-edges]]\nconsumers = ["{consumer}"]\ninputs = ["{{source}}"]\n'
+    root = make_repo(
+        {
+            "services/client/pyproject.toml": "",
+            "services/client/uv.lock": "version = 1\n",
+            consumer: "def test_api():\n    assert True\n",
+            "db/schema.sql": "SELECT 1;",
+            "apps/good/package.json": '{"name":"good","devDependencies":{"vitest":"5.0.0"}}',
+            "apps/good/index.ts": "export const value = 1;",
+            "apps/good/value.test.ts": 'import {test} from "vitest"; import "./index"; test("value", () => {});',
+            "apps/bad/package.json": '{"name":"bad","devDependencies":{"vitest":"5.0.0"}}',
+            "apps/bad/index.ts": "import(globalThis.entry);",
+            "apps/bad/value.test.ts": 'import {test} from "vitest"; import "./index"; test("value", () => {});',
+            "meizel.policy.toml": policy.format(source="db/schema.sql"),
+        }
+    )
+    unrelated = output(
+        root, capsys, "tests", "--lang", "all", "--json", "--changed", "apps/good/index.ts"
+    )
+    assert unrelated["decision"] == "SELECTED"
+    assert unrelated["tests"] == ["apps/good/value.test.ts"]
+    assert unrelated["diagnostics"] == []
+    related = output(
+        root, capsys, "tests", "--lang", "all", "--json", "--changed", "apps/bad/index.ts"
+    )
+    assert related["decision"] == "FULL"
+    assert related["full_scopes"] == ["apps/bad"]
+    assert related["tests"] == ["apps/bad/value.test.ts"]
+
+    evidence = plan_evidence(
+        tmp_path,
+        "pytest",
+        "services/client",
+        "services/client/pyproject.toml",
+        [consumer],
+        ["services/client/uv.lock"],
+    )
+    plan = output(root, capsys, "test-cache", "plan", "--package", "services/client", *evidence)
+    assert plan["decision"] == "SELECTED"
+    assert set(plan["keys"]) == {consumer}
+    write(root, {"meizel.policy.toml": policy.format(source="apps/bad/index.ts")})
+    plan = output(root, capsys, "test-cache", "plan", "--package", "services/client", *evidence)
+    assert plan["decision"] == "FULL"
+    assert plan["reasons"] == [
+        {"code": "dynamic-import", "path": "apps/bad/index.ts", "scope": "apps/bad"}
+    ]
+
+
+def test_imported_root_helper_does_not_carry_other_root_import_diagnostics(
+    make_repo: RepoFactory, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    test = "apps/client/check.test.ts"
+    root = make_repo(
+        {
+            "package.json": '{"name":"root","private":true}',
+            "tools/helper.ts": "export const value = 1;",
+            "tools/standalone.ts": 'import "../apps/other/entry";',
+            "apps/other/package.json": '{"name":"other"}',
+            "apps/other/entry.ts": "import(globalThis.entry);",
+            "apps/client/package.json": '{"name":"client","devDependencies":{"vitest":"5.0.0"}}',
+            "apps/client/pnpm-lock.yaml": "lockfileVersion: 9.0",
+            "apps/client/input.ts": "export const input = 1;",
+            test: """
+import { test } from "vitest";
+import "./input";
+import "../../tools/helper";
+test("client", () => {});
+""",
+        }
+    )
+    selected = output(
+        root, capsys, "tests", "--lang", "all", "--json", "--changed", "apps/client/input.ts"
+    )
+    assert selected["decision"] == "SELECTED"
+    assert selected["tests"] == [test]
+    assert selected["diagnostics"] == []
+    plan = output(
+        root,
+        capsys,
+        "test-cache",
+        "plan",
+        "--runner",
+        "vitest",
+        "--package",
+        "apps/client",
+        "--runner-arg=run",
+        *plan_evidence(
+            tmp_path, "vitest", "apps/client", None, [test], ["apps/client/pnpm-lock.yaml"]
+        ),
+    )
+    assert plan["decision"] == "SELECTED", plan["reasons"]
+    assert set(plan["keys"]) == {test}
+    assert plan["reasons"] == []

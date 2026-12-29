@@ -36,8 +36,45 @@ function main() {
   }
   process.stdout.write(JSON.stringify({version: 1, sources}) + '\n');
 }
+function sourceDependencies(tree, context, includeTests, cacheRaw) {
+  const facts = {specifiers: new Set(), assetUrls: new Set(), dynamic: false};
+  let independent = cacheRaw && ts.isExternalModule(tree) && !tree.isDeclarationFile;
+  function checkDeclarations(node) {
+    // Module augmentations can merge a declaration with symbols outside this source.
+    if (ts.isModuleDeclaration(node)) independent = false;
+    else if (independent) ts.forEachChild(node, checkDeclarations);
+  }
+  if (independent) checkDeclarations(tree);
+  const checker = independent ? {
+    getSymbolAtLocation(node) {
+      const symbol = context.checker.getSymbolAtLocation(node);
+      // Even an unresolved name can acquire a global declaration after another file changes.
+      if (!symbol?.declarations?.length ||
+          symbol.declarations.some(declaration => declaration.getSourceFile() !== tree)) independent = false;
+      return symbol;
+    }
+  } : context.checker;
+  imports(ts, {...context, checker}, tree, undefined, facts);
+  for (const ref of tree.referencedFiles) {
+    facts.specifiers.add(ref.fileName.startsWith('.') ? ref.fileName : './' + ref.fileName);
+  }
+  for (const ref of tree.typeReferenceDirectives) {
+    const name = ref.fileName.startsWith('@') ? ref.fileName.slice(1).replace('/', '__') : ref.fileName;
+    facts.specifiers.add('@types/' + name);
+  }
+  const runnerFacts = includeTests ? testFacts(ts, tree, checker) : null;
+  return {
+    independent,
+    facts: {
+      specifiers: [...facts.specifiers], asset_urls: [...facts.assetUrls],
+      dynamic: facts.dynamic, runner_facts: runnerFacts,
+    },
+  };
+}
+
 function produceDependencies(input, context) {
   const sources = {};
+  const independentSources = Object.create(null);
   for (const name of Object.keys(input.sources)) {
     const absolute = context.absolute(name);
     const tree = context.program.getSourceFile(absolute);
@@ -45,25 +82,30 @@ function produceDependencies(input, context) {
       sources[name] = {error: 'invalid-typescript-source'};
       continue;
     }
-    const facts = {specifiers: new Set(), dynamic: false};
-    imports(ts, context, tree, undefined, facts);
-    for (const ref of tree.referencedFiles) {
-      facts.specifiers.add(ref.fileName.startsWith('.') ? ref.fileName : './' + ref.fileName);
+    let facts = input.raw_sources && Object.hasOwn(input.raw_sources, name) ? input.raw_sources[name] : null;
+    if (!facts) {
+      const scanned = sourceDependencies(tree, context, input.include_tests, input.raw_sources !== null);
+      facts = scanned.facts;
+      if (scanned.independent) independentSources[name] = facts;
     }
-    for (const ref of tree.typeReferenceDirectives) {
-      const name = ref.fileName.startsWith('@') ? ref.fileName.slice(1).replace('/', '__') : ref.fileName;
-      facts.specifiers.add('@types/' + name);
+    const specifiers = new Set(facts.specifiers);
+    const directoryUrls = [];
+    for (const spec of facts.asset_urls) {
+      if (!context.urlDirectory(spec, absolute)) specifiers.add(spec);
+      else if (!specifiers.has(spec)) directoryUrls.push([spec, [], false]);
     }
     const config = context.owningConfig(absolute);
     sources[name] = {
-      ...(input.include_tests ? {runner_facts: testFacts(ts, tree, context.checker)} : {}),
-      imports: [...facts.specifiers].map(spec => [spec, context.dependencyTargets(spec, absolute), context.localSpecifier(spec, absolute)]),
+      ...(input.include_tests ? {runner_facts: facts.runner_facts} : {}),
+      imports: [...directoryUrls, ...[...specifiers].map(spec =>
+        [spec, context.dependencyTargets(spec, absolute), context.localSpecifier(spec, absolute)])],
       dynamic: facts.dynamic,
       config: config ? context.relative(config) : null,
     };
   }
   process.stdout.write(JSON.stringify({
     sources, projects: Object.fromEntries(context.projects), invalid_projects: [...context.projectErrors],
+    independent_sources: independentSources,
   }) + '\n');
 }
 try { main(); } catch (error) { console.error(String(error)); process.exitCode = 1; }

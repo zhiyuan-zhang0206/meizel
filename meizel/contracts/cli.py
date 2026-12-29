@@ -383,13 +383,18 @@ class _CacheMode:
     cache_mode: str
 
 
-def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="python -m meizel", description=_DESCRIPTION)
+def _add_root_options(parser: argparse.ArgumentParser, version: str | None) -> None:
+    parser.add_argument("--version", action="version", version=f"meizel {version or 'unknown'}")
     parser.add_argument(
         "--repo", type=Path, help="repository root (default: the cwd's git toplevel)"
     )
     parser.add_argument("--jobs", type=int, help="worker processes for parsing (default: up to 8)")
     parser.add_argument("--no-cache", action="store_true", help="disable the persistent scan cache")
+
+
+def build_parser(version: str | None = None) -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="python -m meizel", description=_DESCRIPTION)
+    _add_root_options(parser, version)
     commands = parser.add_subparsers(dest="command", required=True)
     check = commands.add_parser("check", help="gate: fail on any violation")
     check.add_argument("paths", nargs="*", help="report only diagnostics under these paths")

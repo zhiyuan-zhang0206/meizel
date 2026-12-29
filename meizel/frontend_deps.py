@@ -69,6 +69,22 @@ def classify(observation: FrontendObservation) -> FrontendDeps:
     return FrontendDeps.READY
 
 
+def compiler_identity(tree: SourceTree) -> tuple[str, str | None, str, str] | None:
+    """Identify the tool's compiler bytes and the install that supplies them."""
+    frontend = tree.toolchain()
+    if frontend is None:
+        return None
+    observation = observe(tree, frontend)
+    if classify(observation) is not FrontendDeps.READY:
+        return None
+    compiler = frontend / NODE_MODULES / "typescript"
+    manifest = _digest(tree, compiler / "package.json")
+    implementation = _digest(tree, compiler / "lib/typescript.js")
+    if manifest is None or implementation is None:
+        return None
+    return str(frontend), observation.source_lock, manifest, implementation
+
+
 # A refusal names the state it found and the one command that ends it; a ready tree has no refusal,
 # and asking for one is a programming error rather than a message.
 # See meizel/docs/frontend-deps.md.

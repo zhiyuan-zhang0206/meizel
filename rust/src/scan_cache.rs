@@ -439,7 +439,7 @@ fn atomic_write_json<T: Serialize>(path: &Path, value: &T) {
     atomic_write_bytes(path, &bytes);
 }
 
-fn atomic_write_bin<T: Serialize>(path: &Path, value: &T) {
+pub(crate) fn atomic_write_bin<T: Serialize>(path: &Path, value: &T) {
     let Ok(bytes) = compact_bin::encode(value) else {
         return;
     };

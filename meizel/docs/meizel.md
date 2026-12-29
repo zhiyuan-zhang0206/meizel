@@ -188,6 +188,11 @@ Runtime contract edges connect declared input file contents to consumers.
 Declare each input that a separately launched producer reads. An explicit
 input directory covers the bytes of its files.
 
+An incomplete scan is attributed to the owning package. Impact queries can
+fall back to that scope and its consumers while preserving independent
+packages. A cache plan also checks the actual inputs of its selected runner
+profile, including imported code and declared runtime contracts.
+
 A v2 cache plan describes one pytest or Vitest invocation. A runner's collected
 file inventory is the authority on membership. Run collection with the same
 package, config, profile, arguments and environment as execution. Supply the

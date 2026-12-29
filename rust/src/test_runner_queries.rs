@@ -1,10 +1,12 @@
 // Project the same snapshot consumption graph onto runner inventories and input closures.
 use super::*;
-use rayon::prelude::*;
 use sha2::{Digest, Sha256};
-use std::io::Read;
 
 use crate::cmd_tests::InputClosure;
+use crate::scan_cache::ScanCacheContext;
+
+#[path = "test_snapshot_cache.rs"]
+mod snapshot_cache;
 
 #[derive(Clone)]
 pub(crate) struct RunnerProfile {
@@ -96,25 +98,37 @@ impl Consumption {
         if self.cwd_inputs.is_empty() {
             return;
         }
-        let forward = self.forward();
+        let profiles: Vec<_> = self.profiles[start..]
+            .iter()
+            .filter(|profile| profile.runner != "pytest")
+            .map(|profile| {
+                (
+                    &profile.package,
+                    profile.files.iter().collect::<BTreeSet<_>>(),
+                )
+            })
+            .collect();
         let mut extras = BTreeMap::<String, BTreeSet<String>>::new();
-        for profile in &self.profiles[start..] {
-            if profile.runner == "pytest" {
-                continue;
-            }
-            for test in &profile.files {
-                for source in inputs(&forward, test, None) {
-                    for relative in self.cwd_inputs.get(&source).into_iter().flatten() {
-                        if let Some(target) = local_path(&profile.package, relative)
-                            && self.available.contains(&target)
-                        {
-                            extras.entry(test.clone()).or_default().insert(target);
-                        } else {
-                            self.opaque
-                                .entry(test.clone())
-                                .or_insert_with(|| "unresolved-runner-input".into());
-                        }
+        for (source, relatives) in &self.cwd_inputs {
+            let consumers = self.consumers_of(BTreeSet::from([source.clone()]));
+            let consumers: BTreeSet<_> = consumers.iter().collect();
+            for (package, tests) in &profiles {
+                let targets: Vec<_> = relatives
+                    .iter()
+                    .map(|relative| {
+                        local_path(package, relative).filter(|path| self.available.contains(path))
+                    })
+                    .collect();
+                for &test in consumers.intersection(tests) {
+                    if targets.iter().any(Option::is_none) {
+                        self.opaque
+                            .entry(test.clone())
+                            .or_insert_with(|| "unresolved-runner-input".into());
                     }
+                    extras
+                        .entry(test.clone())
+                        .or_default()
+                        .extend(targets.iter().flatten().cloned());
                 }
             }
         }
@@ -124,7 +138,7 @@ impl Consumption {
     }
 }
 
-fn inputs(
+pub(super) fn inputs(
     dependencies: &BTreeMap<String, BTreeSet<String>>,
     test: &str,
     direct: Option<BTreeSet<String>>,
@@ -177,6 +191,7 @@ pub(crate) fn query_runner_tests(
     language: &str,
     base_ref: Option<&str>,
     listing: bool,
+    cache: &ScanCacheContext,
 ) -> Result<TestQuery, String> {
     if !listing && changed.is_empty() {
         return Ok(TestQuery {
@@ -189,46 +204,70 @@ pub(crate) fn query_runner_tests(
         });
     }
     let universe = universe_at(tracked)?;
-    let mut query = GraphQuery::impact(changed, language, base_ref);
+    let mut query = GraphQuery::impact(changed, language, base_ref, cache);
     query.include_tests = true;
     let (mut graph, head, languages) = dependency_graph(tracked, &universe, &query)?;
     let mut tests = BTreeSet::new();
+    let mut listed = BTreeSet::new();
     for profile in head
         .profiles
         .iter()
         .filter(|p| profile_enabled(p, &languages))
     {
         tests.extend(profile.files.iter().cloned());
+        if listing {
+            listed.insert(profile_node(profile));
+            listed.extend(profile.files.iter().cloned());
+        }
         if let Some((path, code)) = config_issue(profile) {
             graph.problem(path, code, &profile.package);
         }
     }
-    let (affected, scopes, global_change) = affected_paths(&mut graph, changed);
-    let forward = graph.forward();
+    let (affected, scopes, global_change, diagnostics) =
+        affected_paths(&mut graph, changed, listed);
+    let opaque = graph.consumers_of(head.opaque.keys().cloned().collect());
+    let mut sources = BTreeMap::<&str, Vec<&str>>::new();
+    for (source, reasons) in &head.native_source {
+        if let Some(reason) = reasons.first() {
+            sources.entry(reason).or_default().push(source);
+        }
+    }
+    let mut inherited = BTreeMap::<&str, &str>::new();
+    for (reason, mut pending) in sources {
+        while let Some(path) = pending.pop() {
+            if inherited.contains_key(path) {
+                continue;
+            }
+            inherited.insert(path, reason);
+            pending.extend(
+                graph
+                    .reverse
+                    .get(path)
+                    .into_iter()
+                    .flatten()
+                    .map(String::as_str),
+            );
+        }
+    }
     let mut native = BTreeMap::new();
     let mut selected = Vec::new();
     for test in tests {
-        let paths = inputs(&forward, &test, None);
         let reason = head
             .native_reasons
             .get(&test)
+            .and_then(BTreeSet::first)
+            .map(String::as_str)
             .into_iter()
-            .flatten()
-            .chain(
-                paths
-                    .iter()
-                    .filter_map(|path| head.native_source.get(path))
-                    .flatten(),
-            )
+            .chain(inherited.get(test.as_str()).copied())
             .min();
         if let Some(reason) = reason {
-            native.insert(test.clone(), reason.clone());
+            native.insert(test.clone(), reason.to_owned());
         }
         if listing
             || global_change
             || affected.contains(&test)
             || head.pytest_unbounded.contains_key(&test)
-            || paths.iter().any(|path| head.opaque.contains_key(path))
+            || opaque.contains(&test)
         {
             selected.push(test);
         }
@@ -250,9 +289,8 @@ pub(crate) fn query_runner_tests(
         reason,
         tests: selected,
         native,
-        diagnostics: graph
-            .problems
-            .keys()
+        diagnostics: diagnostics
+            .iter()
             .map(|issue| format!("{}: {}", issue.path, issue.code))
             .collect(),
         full_scopes: scopes,
@@ -431,32 +469,13 @@ fn run_closures(
     (tests, closures)
 }
 
-fn digest_path(universe: &Universe, path: &str) -> Result<(String, String), String> {
-    let cannot_read = |_| format!("{path}: cannot read snapshot input");
-    let mut file = std::fs::File::open(universe.root.join(path)).map_err(cannot_read)?;
-    #[cfg(unix)]
-    let mode = {
-        use std::os::unix::fs::PermissionsExt;
-        file.metadata().map_err(cannot_read)?.permissions().mode() & 0o111
-    };
-    #[cfg(not(unix))]
-    let mode = 0;
-    let mut data = Vec::new();
-    file.read_to_end(&mut data).map_err(cannot_read)?;
-    Ok((
-        path.to_owned(),
-        format!("raw:{:x}:{mode:o}", Sha256::digest(data)),
-    ))
-}
-
-fn hash_snapshot(snapshot: &Snapshot<'_>) -> Result<BTreeMap<String, String>, String> {
+pub(super) fn hash_snapshot(
+    snapshot: &Snapshot<'_>,
+    cache: &ScanCacheContext,
+) -> Result<BTreeMap<String, String>, String> {
     let universe = snapshot.universe;
-    let raw: Result<Vec<_>, _> = universe
-        .files_sorted
-        .par_iter()
-        .map(|path| digest_path(universe, path))
-        .collect();
-    let mut digests: BTreeMap<_, _> = raw?.into_iter().collect();
+    let mut digests =
+        snapshot_cache::regular_digests(&universe.root, &universe.files_sorted, cache)?;
     for path in &snapshot.directory_links {
         let target = std::fs::read_link(universe.root.join(path))
             .map_err(|_| format!("{path}: cannot read snapshot input"))?;
@@ -469,9 +488,12 @@ fn hash_snapshot(snapshot: &Snapshot<'_>) -> Result<BTreeMap<String, String>, St
     Ok(digests)
 }
 
-pub(crate) fn snapshot_digests(tracked: &Universe) -> Result<BTreeMap<String, String>, String> {
+pub(crate) fn snapshot_digests(
+    tracked: &Universe,
+    cache: &ScanCacheContext,
+) -> Result<BTreeMap<String, String>, String> {
     let universe = universe_at(tracked)?;
-    hash_snapshot(&Snapshot::new(&universe, tracked, false))
+    hash_snapshot(&Snapshot::new(&universe, tracked, false), cache)
 }
 
 pub(crate) fn prepare_run(
@@ -479,11 +501,12 @@ pub(crate) fn prepare_run(
     runner: &str,
     package: Option<&str>,
     config: Option<&str>,
+    cache: &ScanCacheContext,
 ) -> Result<PreparedRun, String> {
     let package = package.map(|value| if value == "." { "" } else { value });
     let universe = universe_at(tracked)?;
     let snapshot = Snapshot::new(&universe, tracked, false);
-    let digests = hash_snapshot(&snapshot)?;
+    let digests = hash_snapshot(&snapshot, cache)?;
     let query = GraphQuery {
         changed: &[],
         language: if runner == "pytest" {
@@ -495,17 +518,21 @@ pub(crate) fn prepare_run(
         include_tests: true,
         package,
         config,
+        cache,
+        digests: Some(&digests),
     };
     let (graph, _, _) = dependency_graph(tracked, &universe, &query)?;
     let selection = select_profiles(&graph.profiles, runner, package, config);
     let package = selection.package;
+    let requested = selection
+        .profiles
+        .iter()
+        .flat_map(|profile| profile.files.iter().cloned().chain([profile_node(profile)]))
+        .collect();
     let mut issues = BTreeSet::new();
-    for (problem, scopes) in &graph.problems {
-        for scope in scopes
-            .iter()
-            .filter(|scope| within(package, scope) || within(scope, package))
-        {
-            issues.insert(issue(&problem.code, &problem.path, scope));
+    for (problem, scopes) in graph.relevant_problems(requested, true) {
+        for scope in scopes {
+            issues.insert(issue(&problem.code, &problem.path, &scope));
         }
     }
     if let Some(code) = selection.problem {

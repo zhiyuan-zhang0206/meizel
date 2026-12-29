@@ -8,6 +8,9 @@ license = "MIT"
 license-files = ["LICENSE"]
 dependencies = []
 
+[project.scripts]
+meizel = "meizel.entry:main"
+
 [dependency-groups]
 dev = [
     "basedpyright>=1.40.2",

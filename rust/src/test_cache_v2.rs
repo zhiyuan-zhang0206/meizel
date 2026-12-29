@@ -12,6 +12,7 @@ use crate::cmd_tests::{
     JsonFmt, JsonVal, cache_delete_many, cache_get_many, cache_items, cache_put_many, date_to_jdn,
     format_py_json, read_json_at, read_lines, read_text_at, relative_target, sha256_hex,
 };
+use crate::scan_cache::ScanCacheContext;
 use crate::test_dependencies::{PreparedRun, prepare_run, snapshot_digests};
 use crate::test_outcomes::{evaluate_outcomes, parse_reports};
 use crate::universe::Universe;
@@ -70,9 +71,10 @@ pub(crate) fn run(
     base: &Path,
     cmd: &TestCacheCmd,
     today: &str,
+    cache: &ScanCacheContext,
 ) -> CommandResult {
     match cmd {
-        TestCacheCmd::Plan(options) => plan_run(universe, base, options, today),
+        TestCacheCmd::Plan(options) => plan_run(universe, base, options, today, cache),
         TestCacheCmd::Record {
             plan,
             junit,
@@ -82,10 +84,13 @@ pub(crate) fn run(
         } => outcomes_run(
             universe,
             base,
-            plan,
-            junit,
-            vitest_json,
-            receipt.as_deref(),
+            RunReports {
+                plan,
+                junit,
+                vitest_json,
+                receipt: receipt.as_deref(),
+            },
+            cache,
             OutcomeCommand::Record { today, run },
         ),
         TestCacheCmd::Report {
@@ -98,10 +103,13 @@ pub(crate) fn run(
         } => outcomes_run(
             universe,
             base,
-            plan,
-            junit,
-            vitest_json,
-            receipt.as_deref(),
+            RunReports {
+                plan,
+                junit,
+                vitest_json,
+                receipt: receipt.as_deref(),
+            },
+            cache,
             OutcomeCommand::Report {
                 today,
                 durations: durations.as_deref(),
@@ -677,7 +685,13 @@ fn result_key(invocation: &str, test: &str, files: &str) -> String {
     }))
 }
 
-fn plan_run(universe: &Universe, base: &Path, options: &PlanOptions, today: &str) -> CommandResult {
+fn plan_run(
+    universe: &Universe,
+    base: &Path,
+    options: &PlanOptions,
+    today: &str,
+    cache: &ScanCacheContext,
+) -> CommandResult {
     if universe.git_common_dir().is_none() {
         return Err(format!(
             "{}: the test cache needs a git checkout",
@@ -703,6 +717,7 @@ fn plan_run(universe: &Universe, base: &Path, options: &PlanOptions, today: &str
         &options.runner,
         package.as_deref(),
         args.config.as_deref(),
+        cache,
     )?;
     args.bind_config(graph.config.as_deref());
     let collected: Vec<String> = graph.tests.keys().cloned().collect();
@@ -855,7 +870,7 @@ fn plan_run(universe: &Universe, base: &Path, options: &PlanOptions, today: &str
         })
         .collect();
     if scope_proven
-        && snapshot_digests(universe)
+        && snapshot_digests(universe, cache)
             .map(|digests| snapshot(&digests))
             .ok()
             .as_deref()
@@ -898,17 +913,28 @@ enum OutcomeCommand<'a> {
     },
 }
 
+struct RunReports<'a> {
+    plan: &'a str,
+    junit: &'a [String],
+    vitest_json: &'a [String],
+    receipt: Option<&'a str>,
+}
+
 fn outcomes_run(
     universe: &Universe,
     base: &Path,
-    plan: &str,
-    junit: &[String],
-    vitest_json: &[String],
-    receipt: Option<&str>,
+    reports: RunReports<'_>,
+    cache: &ScanCacheContext,
     command: OutcomeCommand<'_>,
 ) -> CommandResult {
-    let today = match command {
-        OutcomeCommand::Record { today, .. } | OutcomeCommand::Report { today, .. } => today,
+    let RunReports {
+        plan,
+        junit,
+        vitest_json,
+        receipt,
+    } = reports;
+    let today = match &command {
+        OutcomeCommand::Record { today, .. } | OutcomeCommand::Report { today, .. } => *today,
     };
     let (plan, document) = read_plan(base, plan)?;
     let (format, paths) = if vitest_json.is_empty() {
@@ -926,7 +952,7 @@ fn outcomes_run(
         .collect();
     let reports = parse_reports(&universe.root, &document, format, &texts);
     let receipt = receipt.map(|path| read_json_at(base, path).unwrap_or_else(|_| json!({})));
-    let current = snapshot_digests(universe)
+    let current = snapshot_digests(universe, cache)
         .ok()
         .map(|digests| snapshot(&digests));
     let assessment = evaluate_outcomes(

@@ -10,9 +10,11 @@ import shutil
 import subprocess
 import sys
 import sysconfig
+import tomllib
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 
 from meizel.budgets import limits
@@ -20,14 +22,15 @@ from meizel.checkout import GitRepo, read_roles, read_text, source_tree, topleve
 from meizel.contracts import cli
 from meizel.frontend_deps import FrontendDepsError
 from meizel.graph.model import MeizelError
+from meizel.source_text import is_mapping, object_mapping
 
 __all__ = ["main", "open_repository", "resolve_rust_binary"]
 
 
 # The repository handle the commands are handed, over `root`. The entry owns this seat: a caller
 # that needs the same handle (a test driving the CLI) opens it here instead of building its own.
-def open_repository(root: Path) -> GitRepo:
-    return GitRepo(root)
+def open_repository(root: Path, *, use_scan_cache: bool = True) -> GitRepo:
+    return GitRepo(root, use_scan_cache=use_scan_cache)
 
 
 # A target as argv typed it, resolved against the directory this entry resolved — the repository
@@ -70,6 +73,7 @@ def host_environment(declared: Sequence[str]) -> dict[str, str]:
 class _EntryOptions:
     jobs: int | None
     repo: Path | None
+    no_cache: bool
 
 
 # The interpreter the standard-library tables were judged on: which modules are the standard
@@ -171,9 +175,22 @@ def _dispatch_rust(argv: Sequence[str]) -> int | None:
     return result.returncode
 
 
+def _version() -> str:
+    try:
+        return version("meizel")
+    except PackageNotFoundError:
+        # Running from a source checkout has no installed distribution metadata.
+        project_file = Path(__file__).resolve().parent.parent / "pyproject.toml"
+        document = object_mapping(tomllib.loads(project_file.read_text(encoding="utf-8")))
+        project = document.get("project")
+        value = project.get("version") if is_mapping(project) else None
+        return value if isinstance(value, str) else "unknown"
+
+
 # Run one checker command from argv and return the process exit status.
-def main(argv: list[str]) -> int:
-    args = cli.build_parser().parse_args(argv)
+def main(argv: list[str] | None = None) -> int:
+    argv = sys.argv[1:] if argv is None else argv
+    args = cli.build_parser(_version() if "--version" in argv else None).parse_args(argv)
     if (refused := unsupported_python(sys.version_info[:2])) is not None:
         print(f"meizel: {refused}", file=sys.stderr)
         return 2
@@ -188,7 +205,10 @@ def main(argv: list[str]) -> int:
         # The one repository seat of the command: this checkout, read through one value that the
         # commands are handed instead of a path they would build their own from. A command that
         # judges reads a snapshot of it (`repo.universe()`).
-        repo = open_repository(options.repo if options.repo is not None else toplevel(base))
+        repo = open_repository(
+            options.repo if options.repo is not None else toplevel(base),
+            use_scan_cache=not options.no_cache,
+        )
         root = repo.root.resolve()
         deps = cli.CommandDeps(
             read_roles=read_roles,

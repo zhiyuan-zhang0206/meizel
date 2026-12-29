@@ -37,7 +37,8 @@ export function project(ts, input) {
       directory = path.dirname(directory);
     }
   }
-  const {workspacePath, virtualDirectory, owns} = workspace(ts, root, input.files, input.config.package_dirs);
+  const {workspacePath, virtualDirectory, owns, externalPath, externalConfig} =
+    workspace(ts, root, input.files, input.config.package_dirs, scanDependencies);
   const optionsCache = new Map();
   const projects = new Map();
   const extendedConfigCache = new Map();
@@ -46,7 +47,7 @@ export function project(ts, input) {
   const aliases = input.config.aliases.map(([pattern, target]) =>
     pattern.endsWith('/') ? [pattern + '*', target + '*'] : [pattern, target]);
   // Restrict repository inputs to the snapshot admitted by the command.
-  const readable = file => !scanDependencies || !inside(file) ||
+  const readable = file => !scanDependencies ||
     tracked.has(relative(file)) || provided.has(file);
   const host = {
     ...ts.sys,
@@ -62,7 +63,7 @@ export function project(ts, input) {
       const physical = workspacePath(path.resolve(file));
       return provided.get(physical) ?? (readable(physical) ? ts.sys.readFile(physical) : undefined);
     },
-    realpath: file => ts.sys.realpath(workspacePath(file)),
+    realpath: file => scanDependencies ? workspacePath(file) : ts.sys.realpath(workspacePath(file)),
     ...(scanDependencies ? {
       readDirectory: (dir, extensions, excludes, includes, depth) => ts.matchFiles(
         dir, extensions, excludes, includes, ts.sys.useCaseSensitiveFileNames, root, depth,
@@ -110,15 +111,31 @@ export function project(ts, input) {
     return undefined;
   }
 
+  function configText(file) {
+    const text = host.readFile(file);
+    if (!scanDependencies || !text?.includes('extends') || path.basename(file) === 'package.json') return text;
+    const parsed = ts.parseConfigFileTextToJson(file, text);
+    const inherited = parsed.config?.extends;
+    if (parsed.error || !inherited) return text;
+    const entries = Array.isArray(inherited) ? inherited : [inherited];
+    // The npm lock is a graph input. Keep this repository's explicit options and its local
+    // extends chain available even when the external configuration is not in the snapshot.
+    const local = entries.filter(entry => typeof entry !== 'string' || !externalConfig(entry, file));
+    if (local.length === entries.length) return text;
+    if (local.length) parsed.config.extends = local;
+    else delete parsed.config.extends;
+    return JSON.stringify(parsed.config);
+  }
+
   function readConfig(config) {
     if (!projects.has(config)) {
-      const read = ts.readConfigFile(config, host.readFile);
+      const read = ts.readConfigFile(config, configText);
       if (read.error) throw new Error(ts.flattenDiagnosticMessageText(read.error.messageText, '\n'));
       const inputs = new Set();
       const configHost = scanDependencies ? {...host, readFile: file => {
         const input = relative(workspacePath(file));
         if (tracked.has(input)) inputs.add(input);
-        return host.readFile(file);
+        return configText(file);
       }} : host;
       const parsed = ts.parseJsonConfigFileContent(read.config, configHost, path.dirname(config), {}, config, undefined, undefined, scanDependencies ? new Map() : extendedConfigCache);
       const errors = parsed.errors.filter(error => scanDependencies
@@ -214,13 +231,25 @@ export function project(ts, input) {
   }
   function localSpecifier(spec, importer) {
     const clean = cleanSpecifier(spec);
-    return clean.startsWith('.') || clean.startsWith('/') || clean.startsWith('#') || owns(clean) ||
-      configuredAlias(clean) !== undefined ||
-      [...dependencyOptions(importer)].some(options =>
-        Object.keys(options.paths ?? {}).some(pattern => aliasMatch(pattern, clean)) ||
-        (scanDependencies && options.baseUrl && clean.includes('/') &&
-          directories.has(path.resolve(options.baseUrl, clean.split('/')[0]))));
+    if (clean.startsWith('.') || clean.startsWith('/')) {
+      return !scanDependencies || !externalPath(path.resolve(path.dirname(importer), clean));
+    }
+    const alias = configuredAlias(clean);
+    return clean.startsWith('#') || owns(clean) ||
+      (alias !== undefined && (!scanDependencies || !externalPath(alias))) ||
+      [...dependencyOptions(importer)].some(options => {
+        const base = options.baseUrl ?? options.pathsBasePath ?? path.dirname(importer);
+        return Object.entries(options.paths ?? {}).some(([pattern, targets]) => {
+          const match = aliasMatch(pattern, clean);
+          return match && (!scanDependencies || targets.some(target =>
+            !externalPath(path.resolve(base, target.replace('*', () => match[1])))));
+        }) || (scanDependencies && options.baseUrl && clean.includes('/') &&
+          directories.has(path.resolve(options.baseUrl, clean.split('/')[0])));
+      });
   }
+  const urlDirectory = (specifier, importer) => directories.has(
+    path.resolve(path.dirname(importer), cleanSpecifier(specifier)),
+  );
   function dependencyTargets(specifier, importer) {
     const clean = cleanSpecifier(specifier);
     const optionsSet = dependencyOptions(importer);
@@ -265,7 +294,7 @@ export function project(ts, input) {
     }
     return [...targets];
   }
-  return {program, checker, tracked, absolute, relative, resolve, localSpecifier, dependencyTargets,
+  return {program, checker, tracked, absolute, relative, resolve, localSpecifier, dependencyTargets, urlDirectory,
     projects: validProjects, projectErrors, owningConfig: importer => optionsFor(importer).configFilePath};
 
 }

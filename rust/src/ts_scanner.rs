@@ -87,7 +87,9 @@ fn ts_call_kind(name: &str) -> Option<&'static str> {
 
 #[path = "ts_dependency_scan.rs"]
 mod dependency_scan;
-pub(crate) use dependency_scan::{discover_typescript_tests, scan_dependencies};
+pub(crate) use dependency_scan::{
+    RawSources, TypeScriptDependencies, discover_typescript_tests, scan_dependencies, scan_source,
+};
 
 #[derive(Clone, Copy, Eq, Hash, PartialEq)]
 enum ModuleConditions {
@@ -284,7 +286,13 @@ impl<'u> TsResolverCtx<'u> {
             })
             .or_else(|| resolver.resolve_file(importer, clean).ok());
         if let Some(resolved) = resolved {
-            return self.relative(&resolved.full_path());
+            let path = resolved.full_path();
+            // The resolver may preserve the logical leaf while following a workspace link.
+            let source = self
+                .snapshot
+                .then(|| self.workspace.snapshot_source(&path))
+                .flatten();
+            return self.relative(source.as_deref().unwrap_or(&path));
         }
         // Non-code assets are graph targets too.
         if clean.starts_with('.') {
@@ -303,17 +311,26 @@ impl<'u> TsResolverCtx<'u> {
 
     fn local_specifier(&self, spec: &str, importer_rel: &str) -> bool {
         let spec = clean_specifier(spec);
-        if spec.starts_with(['.', '#'])
-            || (self.snapshot && spec.starts_with('/'))
-            || self.workspace.owns(spec)
-        {
+        if spec.starts_with('.') || (self.snapshot && spec.starts_with('/')) {
+            let directory = self.root.join(crate::model::parent_of(importer_rel));
+            let target = if spec.starts_with('/') {
+                PathBuf::from(spec)
+            } else {
+                normalize_join(&directory, spec)
+            };
+            return !self.snapshot || !self.workspace.external_path(&target);
+        }
+        if spec.starts_with('#') || self.workspace.owns(spec) {
             return true;
         }
-        if self
-            .config_aliases
-            .iter()
-            .any(|(pattern, _)| alias_match(pattern, spec).is_some())
-        {
+        if self.config_aliases.iter().any(|(pattern, target)| {
+            alias_match(pattern, spec).is_some_and(|(_, matched)| {
+                !self.snapshot
+                    || !self
+                        .workspace
+                        .external_path(&normalize_join(&self.root, &target.replace('*', matched)))
+            })
+        }) {
             return true;
         }
         let importer = self.root.join(importer_rel);
@@ -328,9 +345,15 @@ impl<'u> TsResolverCtx<'u> {
             .is_some_and(|config| {
                 let options = &config.compiler_options;
                 let alias = options.paths.as_ref().is_some_and(|paths| {
-                    paths
-                        .keys()
-                        .any(|pattern| alias_match(pattern, spec).is_some())
+                    paths.iter().any(|(pattern, targets)| {
+                        alias_match(pattern, spec).is_some_and(|(_, matched)| {
+                            !self.snapshot
+                                || targets.iter().any(|target| {
+                                    let path = target.to_string_lossy().replace('*', matched);
+                                    !self.workspace.external_path(&PathBuf::from(path))
+                                })
+                        })
+                    })
                 });
                 let base_url = self.snapshot
                     && spec.split_once('/').is_some_and(|(prefix, _)| {

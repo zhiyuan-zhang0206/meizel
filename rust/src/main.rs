@@ -32,6 +32,7 @@ mod test_cache_v2;
 mod test_dependencies;
 mod test_outcomes;
 mod ts_config;
+mod ts_dependency_cache;
 mod ts_scanner;
 mod ts_workspace;
 mod universe;
@@ -51,7 +52,8 @@ use crate::universe::Universe;
 
 #[derive(Parser)]
 #[command(
-    name = "meizel-rs",
+    name = "meizel",
+    version,
     about = "Fast parallel Rust AST & DAG engine for meizel"
 )]
 struct Cli {
@@ -658,6 +660,7 @@ fn run() -> Result<i32, String> {
                     &targets,
                     language,
                     base_ref.as_deref(),
+                    &cache,
                 )?;
                 if as_json {
                     println!(
@@ -781,6 +784,7 @@ fn run() -> Result<i32, String> {
                 &base,
                 &cmd,
                 &today_utc(),
+                &cache,
             )?))
         }
         Commands::Bootstrap { out } => {
