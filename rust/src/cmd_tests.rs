@@ -20,6 +20,8 @@ use sha2::{Digest, Sha256};
 use crate::roles::check_table as check_roles_table;
 use crate::universe::{Universe, walk_non_git_files};
 
+mod path_origins;
+
 const FACT_DYNAMIC_FIXTURE: i64 = 1;
 const FACT_DYNAMIC_IMPORT: i64 = 2;
 const FACT_IMPORT_ONLY: i64 = 4;
@@ -76,48 +78,6 @@ const DYN_FILE_CALLS: &[&str] = &[
     "spec_from_file_location",
     "importlib.util.spec_from_file_location",
 ];
-const ANCHORED_READ_ATTRS: &[&str] = &[
-    "read_text",
-    "read_bytes",
-    "open",
-    "rglob",
-    "glob",
-    "iterdir",
-];
-const UNANCHORED_READ_ATTRS: &[&str] = &[
-    "read_text",
-    "read_bytes",
-    "open",
-    "rglob",
-    "glob",
-    "iterdir",
-    "listdir",
-    "scandir",
-    "walk",
-    "iterglob",
-];
-const UNANCHORED_READ_FUNCTIONS: &[&str] = &[
-    "open",
-    "io.open",
-    "os.listdir",
-    "os.scandir",
-    "os.walk",
-    "glob.glob",
-    "glob.iglob",
-    "shutil.copy",
-    "shutil.copy2",
-    "shutil.copyfile",
-    "shutil.copytree",
-];
-const CWD_READS: &[&str] = &["os.getcwd", "Path.cwd", "pathlib.Path.cwd"];
-const TMP_ROOTS: &[&str] = &[
-    "tmp_path",
-    "tmp_path_factory",
-    "tmpdir",
-    "tmpdir_factory",
-    "tmp",
-];
-
 const NOISE_WITH_VALUE: &[&str] = &[
     "-n",
     "--numprocesses",
@@ -1541,6 +1501,8 @@ struct RawFileTestFacts {
     plugins: Vec<String>,
     unknown_sites: Vec<(usize, String, String)>,
     flags: i64,
+    unanchored_sites: Vec<(usize, String)>,
+    imported_members: Vec<String>,
 }
 
 #[derive(Clone)]
@@ -1554,6 +1516,8 @@ struct FileTestFacts {
     plugins: Vec<String>,
     unknown_sites: Vec<(usize, String, String)>,
     flags: i64,
+    unanchored_sites: Vec<(usize, String)>,
+    unsafe_external_packages: Vec<String>,
 }
 
 #[derive(Default, Clone)]
@@ -1779,7 +1743,16 @@ fn encode_raw_facts(f: &RawFileTestFacts) -> String {
         }
         let _ = write!(out, "[{ln},{},{}]", py_json_str(rsn), py_json_str(expr));
     }
-    let _ = write!(out, "],\"fl\":{}}}", f.flags);
+    let _ = write!(out, "],\"fl\":{},\"ur\":[", f.flags);
+    for (index, (line, reason)) in f.unanchored_sites.iter().enumerate() {
+        if index > 0 {
+            out.push(',');
+        }
+        let _ = write!(out, "[{line},{}]", py_json_str(reason));
+    }
+    out.push(']');
+    push_str_arr(&mut out, ",\"im\":", &f.imported_members);
+    out.push('}');
     out
 }
 
@@ -1839,6 +1812,21 @@ fn decode_raw_facts(payload: &str) -> Option<RawFileTestFacts> {
         }
     }
     let flags = json_exact_i64(obj.get("fl")?)?;
+    let unanchored_sites = obj
+        .get("ur")?
+        .as_array()?
+        .iter()
+        .filter_map(|item| {
+            let [line, reason] = item.as_array()?.as_slice() else {
+                return None;
+            };
+            Some((
+                usize::try_from(json_exact_i64(line)?).ok()?,
+                reason.as_str()?.to_string(),
+            ))
+        })
+        .collect();
+    let imported_members = json_str_list(obj.get("im")?)?;
     Some(RawFileTestFacts {
         path,
         direct_imports,
@@ -1851,6 +1839,8 @@ fn decode_raw_facts(payload: &str) -> Option<RawFileTestFacts> {
         plugins,
         unknown_sites,
         flags,
+        unanchored_sites,
+        imported_members,
     })
 }
 
@@ -1859,18 +1849,14 @@ fn decode_raw_facts(payload: &str) -> Option<RawFileTestFacts> {
 // ---------------------------------------------------------------------------
 
 struct FactsCollector {
-    path: String,
     direct_imports: BTreeSet<String>,
     from_imports: Vec<FromImport>,
     dynamic_modules: BTreeSet<String>,
-    anchored_resources: BTreeSet<String>,
     fixtures: BTreeMap<String, (bool, Vec<String>)>,
     test_requests: BTreeSet<String>,
     markers: BTreeSet<String>,
     plugins: Vec<String>,
     unknown_sites: Vec<(usize, String, String)>,
-    root_vars: FxHashMap<String, String>,
-    tmp_names: FxHashSet<String>,
 }
 
 fn call_name(func: &ast::Expr) -> String {
@@ -2325,75 +2311,6 @@ fn parse_inline_imports(code: &str) -> Vec<String> {
     finder.found
 }
 
-fn is_dunder_file_path(expr: &ast::Expr) -> bool {
-    let curr = match expr {
-        ast::Expr::Call(c) if matches!(&*c.func, ast::Expr::Attribute(a) if a.attr.as_str() == "resolve") =>
-        {
-            let ast::Expr::Attribute(a) = &*c.func else {
-                return false;
-            };
-            &*a.value
-        }
-        other => other,
-    };
-    let ast::Expr::Call(c) = curr else {
-        return false;
-    };
-    let cname = call_name(&c.func);
-    (cname == "Path" || cname == "pathlib.Path")
-        && c.arguments.args.len() == 1
-        && matches!(&c.arguments.args[0], ast::Expr::Name(n) if n.id.as_str() == "__file__")
-}
-
-fn resolve_file_parents_anchor(path: &str, expr: &ast::Expr) -> Option<String> {
-    let mut parts: Vec<&str> = path.split('/').collect();
-    if !parts.is_empty() {
-        parts.pop();
-    }
-    let ast::Expr::Subscript(s) = expr else {
-        return None;
-    };
-    let ast::Expr::Attribute(a) = &*s.value else {
-        return None;
-    };
-    if a.attr.as_str() != "parents" {
-        return None;
-    }
-    let ast::Expr::NumberLiteral(nl) = &*s.slice else {
-        return None;
-    };
-    let ast::Number::Int(int) = &nl.value else {
-        return None;
-    };
-    let idx = int.as_usize()?;
-    if is_dunder_file_path(&a.value) && idx <= parts.len() {
-        Some(parts[..parts.len() - idx].join("/"))
-    } else {
-        None
-    }
-}
-
-fn resolve_anchored_path(expr: &ast::Expr, roots: &FxHashMap<String, String>) -> Option<String> {
-    match expr {
-        ast::Expr::Name(n) => roots.get(n.id.as_str()).cloned(),
-        ast::Expr::BinOp(b) if matches!(b.op, ast::Operator::Div) => {
-            let ast::Expr::StringLiteral(s) = &*b.right else {
-                return None;
-            };
-            let left = resolve_anchored_path(&b.left, roots)?;
-            let seg = s.value.to_str().trim_matches('/');
-            if seg.is_empty() {
-                Some(left)
-            } else if left.is_empty() {
-                Some(seg.to_string())
-            } else {
-                Some(format!("{left}/{seg}"))
-            }
-        }
-        _ => None,
-    }
-}
-
 fn record_plugins(expr: &ast::Expr, lineno: usize, collector: &mut FactsCollector) -> i64 {
     match expr {
         ast::Expr::StringLiteral(s) => {
@@ -2484,9 +2401,6 @@ fn scan_module_globals(
             let ast::Expr::Name(n) = target else {
                 continue;
             };
-            if let Some(anchor) = resolve_file_parents_anchor(&collector.path, val) {
-                collector.root_vars.insert(n.id.to_string(), anchor);
-            }
             if n.id.as_str() == "pytestmark" {
                 extract_mark(val, &mut collector.markers, &mut mod_usefx);
             } else if n.id.as_str() == "pytest_plugins" {
@@ -2664,89 +2578,6 @@ fn walk_definitions(
     flags
 }
 
-struct NameCollector {
-    names: FxHashSet<String>,
-}
-
-impl<'a> Visitor<'a> for NameCollector {
-    fn visit_expr(&mut self, expr: &'a ast::Expr) {
-        if let ast::Expr::Name(n) = expr {
-            self.names.insert(n.id.to_string());
-        }
-        walk_expr(self, expr);
-    }
-}
-
-fn names_in_expr(expr: &ast::Expr) -> FxHashSet<String> {
-    let mut c = NameCollector {
-        names: FxHashSet::default(),
-    };
-    c.visit_expr(expr);
-    c.names
-}
-
-struct AssignPairCollector {
-    pairs: Vec<(String, FxHashSet<String>)>,
-}
-
-impl<'a> Visitor<'a> for AssignPairCollector {
-    fn visit_stmt(&mut self, stmt: &'a ast::Stmt) {
-        if let ast::Stmt::Assign(a) = stmt {
-            let rhs_names = names_in_expr(&a.value);
-            for target in &a.targets {
-                if let ast::Expr::Name(n) = target {
-                    self.pairs.push((n.id.to_string(), rhs_names.clone()));
-                }
-            }
-        }
-        walk_stmt(self, stmt);
-    }
-}
-
-fn collect_tmp_names(suite: &[ast::Stmt]) -> FxHashSet<String> {
-    let mut names: FxHashSet<String> = TMP_ROOTS.iter().map(|s| (*s).to_string()).collect();
-    let mut collector = AssignPairCollector { pairs: Vec::new() };
-    for stmt in suite {
-        collector.visit_stmt(stmt);
-    }
-    let mut grew = true;
-    while grew {
-        grew = false;
-        for (target, rhs) in &collector.pairs {
-            if !names.contains(target) && rhs.iter().any(|r| names.contains(r)) {
-                names.insert(target.clone());
-                grew = true;
-            }
-        }
-    }
-    names
-}
-
-fn reads_unanchored_path(call: &ast::ExprCall, collector: &FactsCollector) -> bool {
-    let cname = call_name(&call.func);
-    if CWD_READS.contains(&cname.as_str()) {
-        return true;
-    }
-    let subject = match &*call.func {
-        ast::Expr::Attribute(a) if UNANCHORED_READ_ATTRS.contains(&a.attr.as_str()) => {
-            Some(&*a.value)
-        }
-        _ if UNANCHORED_READ_FUNCTIONS.contains(&cname.as_str()) => call.arguments.args.first(),
-        _ => return false,
-    };
-    let Some(subj) = subject else {
-        return true;
-    };
-    if names_in_expr(subj)
-        .iter()
-        .any(|n| collector.tmp_names.contains(n))
-    {
-        return false;
-    }
-    resolve_anchored_path(subj, &collector.root_vars).is_none()
-        && resolve_file_parents_anchor(&collector.path, subj).is_none()
-}
-
 fn resolve_dynamic_mod_targets(
     call: &ast::ExprCall,
     env: Option<&FxHashMap<String, Vec<String>>>,
@@ -2836,18 +2667,7 @@ impl<'a> SafeExprWalker<'a> {
             ));
             return FACT_DYNAMIC_IMPORT;
         }
-        if let ast::Expr::Attribute(a) = &*call.func
-            && !self.collector.root_vars.is_empty()
-            && let Some(anchored) = resolve_anchored_path(&a.value, &self.collector.root_vars)
-            && ANCHORED_READ_ATTRS.contains(&a.attr.as_str())
-        {
-            self.collector.anchored_resources.insert(anchored);
-        }
-        if reads_unanchored_path(call, self.collector) {
-            FACT_UNANCHORED_READ
-        } else {
-            0
-        }
+        0
     }
 }
 
@@ -2932,23 +2752,22 @@ fn scan_raw_test_facts(
             plugins: Vec::new(),
             unknown_sites: vec![(1, "syntax error".to_string(), path.to_string())],
             flags: FACT_SYNTAX_ERROR,
+            unanchored_sites: Vec::new(),
+            imported_members: Vec::new(),
         };
     };
     let suite = parsed.suite();
     let line_index = LineIndex::from_source_text(source);
+    let paths = path_origins::scan(path, &line_index, suite);
     let mut collector = FactsCollector {
-        path: path.to_string(),
         direct_imports: BTreeSet::new(),
         from_imports: Vec::new(),
         dynamic_modules: BTreeSet::new(),
-        anchored_resources: BTreeSet::new(),
         fixtures: BTreeMap::new(),
         test_requests: BTreeSet::new(),
         markers: BTreeSet::new(),
         plugins: Vec::new(),
         unknown_sites: Vec::new(),
-        root_vars: FxHashMap::default(),
-        tmp_names: collect_tmp_names(suite),
     };
     let mut flags = if is_import_only_module(suite) {
         FACT_IMPORT_ONLY
@@ -2970,6 +2789,9 @@ fn scan_raw_test_facts(
         walker.visit_stmt(stmt);
     }
     flags |= walker.flags;
+    if !paths.sites.is_empty() {
+        flags |= FACT_UNANCHORED_READ;
+    }
 
     let has_pytester = collector.test_requests.contains("pytester")
         || collector
@@ -2996,7 +2818,7 @@ fn scan_raw_test_facts(
         direct_imports: collector.direct_imports.into_iter().collect(),
         from_imports: collector.from_imports,
         dynamic_modules: collector.dynamic_modules.into_iter().collect(),
-        anchored_resources: collector.anchored_resources.into_iter().collect(),
+        anchored_resources: paths.resources.into_iter().collect(),
         fixtures: collector
             .fixtures
             .into_iter()
@@ -3007,6 +2829,8 @@ fn scan_raw_test_facts(
         plugins,
         unknown_sites: collector.unknown_sites,
         flags,
+        unanchored_sites: paths.sites.into_iter().collect(),
+        imported_members: paths.imported_members.into_iter().collect(),
     }
 }
 
@@ -3036,10 +2860,50 @@ fn resolve_relative_module(file_path: &str, level: u32, mod_name: &str) -> Optio
     }
 }
 
+fn unsafe_external_packages(
+    raw: &RawFileTestFacts,
+    roots: &BTreeSet<String>,
+    policy: &CachePolicy,
+) -> Vec<String> {
+    if policy.external_effects.is_empty() && !policy.unknown_external_unsafe {
+        return Vec::new();
+    }
+    let from = raw
+        .from_imports
+        .iter()
+        .filter(|(level, module, _)| *level == 0 && !module.is_empty())
+        .flat_map(|(_, module, pairs)| {
+            pairs
+                .iter()
+                .map(move |(name, _)| format!("{module}.{name}"))
+        });
+    let names = raw
+        .direct_imports
+        .iter()
+        .chain(&raw.dynamic_modules)
+        .chain(&raw.plugins)
+        .chain(&raw.imported_members)
+        .map(String::as_str);
+    names
+        .chain(from.collect::<Vec<_>>().iter().map(String::as_str))
+        .filter_map(|name| {
+            let package = name.split('.').next().unwrap_or("");
+            (!package.is_empty()
+                && !roots.contains(package)
+                && !crate::tables_gen::STDLIB_MODULE_NAMES.contains(&package)
+                && policy.external_is_unsafe(name))
+            .then(|| package.to_string())
+        })
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
 fn resolve_test_facts(
     checkout: &TestCheckout,
     raw_by_file: &BTreeMap<String, RawFileTestFacts>,
     table: &ModuleTable,
+    policy: &CachePolicy,
 ) -> BTreeMap<String, FileTestFacts> {
     let loads_map: FxHashMap<&str, &[String]> = checkout
         .policy_loads
@@ -3154,6 +3018,8 @@ fn resolve_test_facts(
                 plugins: raw.plugins.clone(),
                 unknown_sites: unknowns,
                 flags,
+                unanchored_sites: raw.unanchored_sites.clone(),
+                unsafe_external_packages: unsafe_external_packages(raw, tops, policy),
             },
         );
     }
@@ -3604,7 +3470,8 @@ fn resolve_test_checkout(
         native_spawners,
         graph,
     };
-    let facts = resolve_test_facts(&checkout, raw_by_file, &table);
+    let policy = CachePolicy::from_policy_text(config_texts.get(POLICY_FILE).map(String::as_str));
+    let facts = resolve_test_facts(&checkout, raw_by_file, &table, &policy);
     Ok((checkout, facts))
 }
 
@@ -3662,7 +3529,7 @@ fn load_test_graph_state(
     let keys: Vec<(String, String)> = py_files
         .iter()
         .map(|rel| {
-            let ckey = format!("pytest-facts:v1:{scanner_digest}:{rel}:{}", digests[*rel]);
+            let ckey = format!("pytest-facts:v2:{scanner_digest}:{rel}:{}", digests[*rel]);
             ((*rel).clone(), ckey)
         })
         .collect();
@@ -4509,6 +4376,24 @@ struct InputClosure {
     unbounded: Option<String>,
 }
 
+fn global_imports<'a>(
+    checkout: &'a TestCheckout,
+    facts_by_file: &'a BTreeMap<String, FileTestFacts>,
+) -> BTreeSet<&'a str> {
+    let mut seen: BTreeSet<_> = checkout.global_files.iter().map(String::as_str).collect();
+    let mut pending: Vec<_> = seen.iter().copied().collect();
+    while let Some(path) = pending.pop() {
+        if let Some(facts) = facts_by_file.get(path) {
+            for dep in &facts.imports {
+                if seen.insert(dep) {
+                    pending.push(dep);
+                }
+            }
+        }
+    }
+    seen
+}
+
 fn input_closures(
     checkout: &TestCheckout,
     facts_by_file: &BTreeMap<String, FileTestFacts>,
@@ -4556,6 +4441,35 @@ fn input_closures(
                 unbounded
                     .entry(test.clone())
                     .or_insert_with(|| format!("unanchored-read:{dep_path}"));
+            }
+        }
+    }
+
+    if facts_by_file
+        .values()
+        .any(|facts| !facts.unsafe_external_packages.is_empty())
+    {
+        let global = global_imports(checkout, facts_by_file);
+        let deps: BTreeSet<_> = reverse
+            .keys()
+            .map(String::as_str)
+            .chain(global.iter().copied())
+            .collect();
+        for dep_path in deps {
+            if let Some(package) = facts_by_file
+                .get(dep_path)
+                .and_then(|facts| facts.unsafe_external_packages.first())
+            {
+                let consumers = if global.contains(dep_path) {
+                    &checkout.collectable
+                } else {
+                    &reverse[dep_path]
+                };
+                for test in consumers {
+                    unbounded
+                        .entry(test.clone())
+                        .or_insert_with(|| format!("external-unsafe:{dep_path}:{package}"));
+                }
             }
         }
     }
@@ -4621,6 +4535,8 @@ fn input_closures(
 struct CachePolicy {
     env: Vec<String>,
     uncacheable_markers: BTreeSet<String>,
+    unknown_external_unsafe: bool,
+    external_effects: BTreeMap<String, bool>,
 }
 
 impl CachePolicy {
@@ -4631,12 +4547,16 @@ impl CachePolicy {
             return Self {
                 env: Vec::new(),
                 uncacheable_markers,
+                unknown_external_unsafe: false,
+                external_effects: BTreeMap::new(),
             };
         };
         let Some(table) = doc.get("test-cache").and_then(toml::Value::as_table) else {
             return Self {
                 env: Vec::new(),
                 uncacheable_markers,
+                unknown_external_unsafe: false,
+                external_effects: BTreeMap::new(),
             };
         };
         let mut env: Vec<String> = table
@@ -4660,10 +4580,46 @@ impl CachePolicy {
                 }
             }
         }
+        let unknown_external_unsafe = table
+            .get("unknown-external")
+            .is_some_and(|value| value.as_str() != Some("assume-clean"));
+        let external_effects = table
+            .get("external-effects")
+            .and_then(toml::Value::as_table)
+            .map(|entries| {
+                entries
+                    .iter()
+                    .map(|(name, effect)| (name.clone(), effect.as_str() != Some("clean")))
+                    .collect()
+            })
+            .unwrap_or_default();
         Self {
             env,
             uncacheable_markers,
+            unknown_external_unsafe,
+            external_effects,
         }
+    }
+
+    fn external_is_unsafe(&self, mut name: &str) -> bool {
+        if let Some(module) = name.strip_suffix(".*") {
+            name = module;
+            let prefix = format!("{module}.");
+            if self
+                .external_effects
+                .iter()
+                .any(|(key, &unsafe_effect)| unsafe_effect && key.starts_with(&prefix))
+            {
+                return true;
+            }
+        }
+        while !name.is_empty() {
+            if let Some(effect) = self.external_effects.get(name) {
+                return *effect;
+            }
+            name = name.rsplit_once('.').map_or("", |(parent, _)| parent);
+        }
+        self.unknown_external_unsafe
     }
 }
 
@@ -4806,6 +4762,7 @@ struct TestPlan {
     run: Vec<String>,
     uncacheable: BTreeMap<String, String>,
     unbounded: BTreeMap<String, String>,
+    unanchored_sites: BTreeMap<String, Vec<(usize, String)>>,
 }
 
 impl TestPlan {
@@ -4844,6 +4801,30 @@ impl TestPlan {
                 self.uncacheable
                     .iter()
                     .map(|(k, v)| (k.clone(), JsonVal::Str(v.clone())))
+                    .collect(),
+            ),
+        );
+        obj.insert(
+            "unanchored_sites".to_string(),
+            JsonVal::Obj(
+                self.unanchored_sites
+                    .iter()
+                    .map(|(path, sites)| {
+                        (
+                            path.clone(),
+                            JsonVal::Arr(
+                                sites
+                                    .iter()
+                                    .map(|(line, reason)| {
+                                        JsonVal::Arr(vec![
+                                            JsonVal::Int(i64::try_from(*line).unwrap_or(i64::MAX)),
+                                            JsonVal::Str(reason.clone()),
+                                        ])
+                                    })
+                                    .collect(),
+                            ),
+                        )
+                    })
                     .collect(),
             ),
         );
@@ -5047,12 +5028,21 @@ fn run_cache_plan(
         .filter(|t| !skipped_set.contains(t.as_str()))
         .cloned()
         .collect();
+    let unanchored_sites = unbounded
+        .values()
+        .filter_map(|reason| {
+            let path = reason.strip_prefix("unanchored-read:")?;
+            let sites = &state.facts.get(path)?.unanchored_sites;
+            (!sites.is_empty()).then(|| (path.to_string(), sites.clone()))
+        })
+        .collect();
     let plan = TestPlan {
         keys,
         skippable,
         run,
         uncacheable,
         unbounded,
+        unanchored_sites,
     };
     Ok((0, vec![plan.as_json()], Vec::new()))
 }
@@ -5102,6 +5092,7 @@ fn read_plan(base: &Path, rel: &str) -> Result<TestPlan, String> {
         run,
         uncacheable,
         unbounded,
+        unanchored_sites: BTreeMap::new(),
     })
 }
 

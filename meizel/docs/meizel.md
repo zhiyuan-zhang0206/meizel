@@ -187,9 +187,21 @@ would have fared.
   alone selects the test, so the cache never reuses a result where selection would run the test. A
   host whose selection knows more passes its own closures (`plan --closures-file`, a JSON object of
   `{test: {"files": [...]}}`, or `{test: {"unbounded": reason}}` for a test keyed by the whole tree).
-- **Inputs the graph cannot bound** (an unknown dependency, a test that reads the whole tree, a read of
-  a path the file does not anchor to `__file__` or a temporary directory) make the closure the whole
-  tree: such a result is reused only for a tree that differs in no file.
+- **Inputs the graph cannot bound** make the closure the whole tree. The path scan records visible
+  origins such as the working directory, relative paths used by file operations, unresolved
+  `__file__` paths and SQLite extension loading or `ATTACH`. A helper that consumes a path parameter
+  takes its input from the caller. Projects must model path-producing callers and opaque operations
+  for the dependency graph to give a sound closure. A statically resolved `__file__` operand adds a
+  resource edge wherever the operand is used, including inline reads and filesystem probes.
+- **External effects** live in `[test-cache.external-effects]`. A named module or its most specific
+  dotted member can be `"clean"` or `"unsafe"`. An unsafe import downgrades its consumers to whole-tree
+  keys, including consumers of project modules or pytest setup that import it.
+  `unknown-external = "unsafe"` applies this treatment to undeclared third-party imports as well.
+  The startup default, `"assume-clean"`, leaves undeclared third-party inputs to the project.
+  A module import includes initialization and is judged at the module name. A named `from` import is
+  judged at the imported name, and qualified uses can add member effects.
+- **Diagnostics** appear in the plan. `unbounded` keeps the reason per test, and
+  `unanchored_sites` lists the source lines and reasons for the path-origin files it cites.
 - **Never cached**: a test in the native lane, a test with a marker named by `[test-cache]
   uncacheable-markers` (`flaky` always), and any result that was not a pass. A recorded pass expires
   after `--ttl-days` (14), so every file runs again at least that often.
@@ -203,6 +215,11 @@ would have fared.
 [test-cache]
 env = ["TZ"]
 uncacheable-markers = ["network"]
+unknown-external = "unsafe"
+
+[test-cache.external-effects]
+"vendor_parser" = "clean"
+"vendor_parser.load_from_environment" = "unsafe"
 ```
 
 ## Type-only guards

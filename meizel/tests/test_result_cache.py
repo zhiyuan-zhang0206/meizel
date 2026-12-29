@@ -277,3 +277,174 @@ def test_host_environment_uses_os_name_without_kernel_release() -> None:
         assert release not in env["platform"]
     if platform.platform() != platform.system():
         assert env["platform"] != platform.platform()
+
+
+@pytest.mark.parametrize(
+    ("source", "reason"),
+    [
+        ("import os\nos.getcwdb()\n", "current-working-directory"),
+        ("from pathlib import WindowsPath as P\nP.cwd()\n", "current-working-directory"),
+        ("from os import path as p\np.abspath('cfg')\n", "current-working-directory"),
+        ("import os\nos.listdir()\n", "current-working-directory"),
+        ("import os\nos.scandir(path=None)\n", "current-working-directory"),
+        ("from io import open as read\nread(file='cfg')\n", "relative-path"),
+        ("import os\nos.stat(path='cfg')\n", "relative-path"),
+        ("import os\nos.open('cfg', 0, dir_fd=None)\n", "relative-path"),
+        ("import os\nos.open('cfg', 0, dir_fd=directory)\n", None),
+        ("import os\nos.path.realpath('cfg')\n", "relative-path"),
+        ("import glob\nglob.iglob('cfg/*')\n", "relative-path"),
+        ("import glob\nglob.glob('*.cfg', root_dir=directory)\n", None),
+        ("import shutil\nshutil.copy(src='/tmp/a', dst='cfg')\n", "relative-path"),
+        ("import shutil\nshutil.copy(dst='/tmp/a', src='cfg')\n", "relative-path"),
+        ("from sqlite3 import connect as db\ndb(database='cfg.sqlite')\n", "relative-path"),
+        ("import sqlite3\nsqlite3.connect(':memory:')\n", None),
+        ("import sqlite3\nsqlite3.connect('file::memory:?cache=shared', uri=True)\n", None),
+        ("import sqlite3\nsqlite3.connect('file:/tmp/test.sqlite', uri=True)\n", None),
+        ("conn.enable_load_extension(True)\n", "sqlite-load-extension"),
+        ("conn.executescript('SELECT 1; AtTaCh DATABASE \"extra\" AS db')\n", "sqlite-attach"),
+        ("conn.execute('SELECT attached, attachment FROM db')\n", None),
+        ("from pathlib import PosixPath as P\nP(f'cfg/{name}').exists()\n", "relative-path"),
+        ("from pathlib import Path\ndef probe():\n    file = Path('cfg')\n    file.exists()\n", "relative-path"),
+        ("from pathlib import Path\nPath('cfg').name\n", None),
+        ("from pathlib import Path\n(base / Path('cfg')).read_text()\n", None),
+        ("from pathlib import Path\npath.symlink_to(Path('cfg'))\n", None),
+        ("from pathlib import Path\nPath(f'/proc/{pid}/stat').read_text()\n", None),
+        ("from pathlib import Path\nPath('/proc/self/cwd/cfg').read_text()\n", "proc-working-directory"),
+        ("open('/proc/thread-self/cwd/cfg')\n", "proc-working-directory"),
+        ("from pathlib import Path\n(Path(__file__).parent / name).is_file()\n", "unresolved-file-anchor"),
+        ("from pathlib import Path\n(Path(__file__).parent / '../cfg').read_bytes()\n", "unresolved-file-anchor"),
+        ("import os\ndef load(path):\n    path.read_text()\n    os.open(path, 0)\n", None),
+    ],
+)  # fmt: skip
+def test_path_origin_reasons_are_visible_in_the_plan(
+    make_repo: RepoFactory, capsys: pytest.CaptureFixture[str], source: str, reason: str | None
+) -> None:
+    test = "tests/test_origin.py"
+    root = make_repo({**SOURCES, test: source})
+    plan = cached(root, capsys, "plan", "--lane", "static")
+    reasons = plan["unbounded"]
+    sites = plan["unanchored_sites"]
+    assert isinstance(reasons, dict) and isinstance(sites, dict)
+    if reason is None:
+        assert test not in reasons
+        assert test not in sites
+    else:
+        assert reasons[test] == f"unanchored-read:{test}"
+        assert sites[test] == [[len(source.splitlines()), reason]]
+
+
+def test_inline_file_anchors_hash_their_target_and_track_a_previously_absent_file(
+    make_repo: RepoFactory, capsys: pytest.CaptureFixture[str]
+) -> None:
+    source = (
+        "from pathlib import Path\n"
+        "import glob\n"
+        "def test_probe():\n"
+        "    assert Path(__file__).read_bytes()\n"
+        "    assert (Path(__file__).resolve().parent.parent.parent / 'fixtures/a.csv').stat()\n"
+        "    assert (Path(__file__).parents[2] / 'fixtures/absent.cfg').exists()\n"
+        "    assert (Path(__file__).parents[2] / 'fixtures/nested').glob('*.txt')\n"
+        "    assert glob.glob(str(Path(__file__).parents[2] / 'fixtures/stdlib/*.txt'))\n"
+    )
+    test = "pkg/tests/test_inline.py"
+    root = make_repo(
+        {
+            **SOURCES,
+            test: source,
+            "fixtures/a.csv": "original\n",
+            "fixtures/nested/input.txt": "original\n",
+            "fixtures/stdlib/input.txt": "original\n",
+            "fixtures/unrelated.txt": "original\n",
+        }
+    )
+    first = cached(root, capsys, "plan")
+    reasons = first["unbounded"]
+    assert isinstance(reasons, dict) and test not in reasons
+    (root / "fixtures/unrelated.txt").write_text("changed\n", encoding="utf-8")
+    unaffected = cached(root, capsys, "plan")["keys"]
+    first_keys = first["keys"]
+    assert isinstance(unaffected, dict) and isinstance(first_keys, dict)
+    assert unaffected[test] == first_keys[test]
+    (root / "fixtures/a.csv").write_text("changed\n", encoding="utf-8")
+    changed = cached(root, capsys, "plan")
+    changed_keys = changed["keys"]
+    assert isinstance(changed_keys, dict)
+    assert changed_keys[test] != first_keys[test]
+    (root / "fixtures/absent.cfg").write_text("new\n", encoding="utf-8")
+    git(root, "add", "fixtures/absent.cfg")
+    added = cached(root, capsys, "plan")
+    keys = added["keys"]
+    assert isinstance(keys, dict)
+    assert keys[test] != changed_keys[test]
+    (root / "fixtures/nested/input.txt").write_text("changed\n", encoding="utf-8")
+    listed = cached(root, capsys, "plan")["keys"]
+    assert isinstance(listed, dict) and listed[test] != keys[test]
+    (root / "fixtures/stdlib/input.txt").write_text("changed\n", encoding="utf-8")
+    globbed = cached(root, capsys, "plan")["keys"]
+    assert isinstance(globbed, dict) and globbed[test] != listed[test]
+
+
+@pytest.mark.parametrize("mode", ["assume-clean", "unsafe"])
+def test_external_effect_stubs_apply_to_direct_and_transitive_imports(
+    make_repo: RepoFactory, capsys: pytest.CaptureFixture[str], mode: str
+) -> None:
+    root = make_repo(
+        {
+            **SOURCES,
+            "meizel.policy.toml": (
+                POLICY + f'unknown-external = "{mode}"\n'
+                "[test-cache.external-effects]\n"
+                'vendor = "clean"\n'
+                '"vendor.unsafe_member" = "unsafe"\n'
+                '"second_vendor.clean_member" = "clean"\n'
+                'other_vendor = "unsafe"\n'
+            ),
+            "pkg/middle.py": "from vendor import unsafe_member\n",
+            "tests/test_transitive.py": "from pkg import middle\n",
+            "tests/test_module.py": "import vendor\n",
+            "tests/test_qualified.py": "import vendor as v\nv.unsafe_member()\n",
+            "tests/test_symbol.py": "from second_vendor import clean_member\n",
+            "tests/test_wildcard.py": "from vendor import *\n",
+            "tests/test_explicit.py": "import other_vendor\n",
+            "tests/test_unknown.py": "import unknown_vendor\n",
+            "tests/test_stdlib.py": "import json\nfrom pathlib import Path\n",
+        }
+    )
+    plan = cached(root, capsys, "plan", "--lane", "static")
+    reasons = plan["unbounded"]
+    assert isinstance(reasons, dict)
+    assert reasons["tests/test_transitive.py"] == "external-unsafe:pkg/middle.py:vendor"
+    assert reasons["tests/test_qualified.py"] == "external-unsafe:tests/test_qualified.py:vendor"
+    assert reasons["tests/test_wildcard.py"] == "external-unsafe:tests/test_wildcard.py:vendor"
+    assert (
+        reasons["tests/test_explicit.py"] == "external-unsafe:tests/test_explicit.py:other_vendor"
+    )
+    if mode == "unsafe":
+        assert (
+            reasons["tests/test_unknown.py"]
+            == "external-unsafe:tests/test_unknown.py:unknown_vendor"
+        )
+    else:
+        assert "tests/test_unknown.py" not in reasons
+    assert not reasons.keys() & {
+        "tests/test_module.py",
+        "tests/test_symbol.py",
+        "tests/test_stdlib.py",
+    }
+
+
+def test_external_effects_of_a_root_conftest_reach_every_test(
+    make_repo: RepoFactory, capsys: pytest.CaptureFixture[str]
+) -> None:
+    root = make_repo(
+        {
+            **SOURCES,
+            "meizel.policy.toml": POLICY + 'unknown-external = "unsafe"\n',
+            "conftest.py": "from pkg import plugin\n",
+            "pkg/plugin.py": "import third_party_plugin\n",
+        }
+    )
+    reasons = cached(root, capsys, "plan", "--lane", "static")["unbounded"]
+    assert isinstance(reasons, dict)
+    assert reasons["pkg/tests/test_calc.py"] == "external-unsafe:pkg/plugin.py:third_party_plugin"
+    assert reasons["tests/test_scratch.py"] == "external-unsafe:pkg/plugin.py:third_party_plugin"

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Collection, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from meizel.test_graph.cache_key import SCHEMA, CachePolicy, closure_digest, result_key
 from meizel.test_graph.closure import InputClosure
@@ -29,6 +29,9 @@ class TestPlan:
     run: tuple[str, ...]
     uncacheable: dict[str, str]
     unbounded: dict[str, str]
+    unanchored_sites: dict[str, tuple[tuple[int, str], ...]] = field(
+        default_factory=dict[str, tuple[tuple[int, str], ...]]
+    )
 
     def as_json(self) -> str:
         return json.dumps(
@@ -39,6 +42,7 @@ class TestPlan:
                 "run": list(self.run),
                 "uncacheable": self.uncacheable,
                 "unbounded": self.unbounded,
+                "unanchored_sites": self.unanchored_sites,
             },
             indent=2,
             sort_keys=True,
@@ -93,6 +97,14 @@ def plan_tests(
         )
         if keys[test] in passes:
             skippable.append(test)
+    sites: dict[str, tuple[tuple[int, str], ...]] = {}
+    for reason in set(unbounded.values()):
+        prefix = "unanchored-read:"
+        if reason.startswith(prefix):
+            dep_path = reason.removeprefix(prefix)
+            facts = state.facts.get(dep_path)
+            if facts is not None and facts.unanchored_sites:
+                sites[dep_path] = facts.unanchored_sites
     skipped = set(skippable)
     return TestPlan(
         keys=keys,
@@ -100,4 +112,5 @@ def plan_tests(
         run=tuple(test for test in sorted(tests) if test not in skipped),
         uncacheable=uncacheable,
         unbounded=unbounded,
+        unanchored_sites=sites,
     )

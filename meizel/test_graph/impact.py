@@ -337,6 +337,20 @@ class PathImpacts:
     unbounded: dict[str, str]
 
 
+def _global_imports(checkout: TestCheckout, facts_by_file: Mapping[str, FileTestFacts]) -> set[str]:
+    # Root conftest and its plugins are global inputs rather than per-test graph edges.
+    # The external-effect policy also applies to imports executed by this setup.
+    seen = set(checkout.global_files)
+    pending = list(seen)
+    while pending:
+        path = pending.pop()
+        if (facts := facts_by_file.get(path)) is not None:
+            new = set(facts.imports) - seen
+            seen.update(new)
+            pending.extend(new)
+    return seen
+
+
 def _unbounded_tests(
     checkout: TestCheckout,
     facts_by_file: Mapping[str, FileTestFacts],
@@ -353,6 +367,17 @@ def _unbounded_tests(
         if facts is not None and facts.flags & FACT_UNANCHORED_READ:
             for test in sorted(reverse[dep_path]):
                 reasons.setdefault(test, f"unanchored-read:{dep_path}")
+    if any(facts.unsafe_external_packages for facts in facts_by_file.values()):
+        global_imports = _global_imports(checkout, facts_by_file)
+        for dep_path in sorted(set(reverse) | global_imports):
+            facts = facts_by_file.get(dep_path)
+            if facts is not None and facts.unsafe_external_packages:
+                package = facts.unsafe_external_packages[0]
+                consumers = (
+                    checkout.collectable if dep_path in global_imports else reverse[dep_path]
+                )
+                for test in sorted(consumers):
+                    reasons.setdefault(test, f"external-unsafe:{dep_path}:{package}")
     return reasons
 
 
