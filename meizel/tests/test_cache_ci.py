@@ -265,7 +265,7 @@ def test_observe_preserves_exit_code_and_distinguishes_dirty_or_stale_reports(
             "-c",
         ]
         result = subprocess.run(  # noqa: S603 - commands and child scripts belong to the fixture
-            [*argv, script, str(junit)], capture_output=True, check=False
+            [*argv, script, str(junit)], env=env, capture_output=True, check=False
         )
         assert result.returncode == 27, result.stderr
         document = json.loads(evidence.read_bytes())
