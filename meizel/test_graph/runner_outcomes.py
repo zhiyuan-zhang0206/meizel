@@ -1,4 +1,4 @@
-"""Read runner evidence and authorize an all-or-nothing v2 pass batch."""
+"""Validate runner evidence and determine which files earned reusable passes."""
 
 from __future__ import annotations
 
@@ -52,7 +52,8 @@ class _ReportReader:
 
     def put(self, path: str, outcome: str) -> None:
         if path in self.outcomes:
-            self.diagnostics.add("duplicate-report-file")
+            if self.pytest_modules is None:
+                self.diagnostics.add("duplicate-report-file")
             outcome = _outcome({outcome, self.outcomes[path]})
         self.outcomes[path] = outcome
 
@@ -63,7 +64,7 @@ class _ReportReader:
         path = PurePath(raw)
         # Evidence must name the tracked path directly. In particular, a symlink
         # followed by '..' cannot be safely simplified to a tracked path.
-        if "\0" in raw or ".." in path.parts:
+        if "\0" in raw or "\\" in raw or raw.startswith("//") or ".." in path.parts:
             self.diagnostics.add("outside-report-file")
             return None
         candidates: set[str] = set()
@@ -148,24 +149,19 @@ def _vitest_json(reader: _ReportReader, text: str) -> None:
         if (
             not isinstance(name, str)
             or not isinstance(status, str)
-            or status not in {"passed", "failed"}
+            or status not in _STATUS
             or not isinstance(assertions, list)
         ):
             raise ValueError("Invalid Vitest suite")
-        verdicts = {status} if status == "failed" else set()
-        if suite.get("message"):
-            verdicts.add("failed")
-        names: set[str] = set()
+        verdicts = {"skipped"} if status in _INCOMPLETE else set()
         for assertion in assertions:
             verdict = assertion.get("status") if isinstance(assertion, dict) else None
             if not isinstance(verdict, str) or verdict not in _STATUS:
                 raise ValueError("Invalid Vitest assertion")
-            if (case_name := assertion.get("fullName")) is not None:
-                if not isinstance(case_name, str):
-                    raise ValueError("Invalid Vitest assertion name")
-                if case_name in names:
-                    reader.diagnostics.add("duplicate-report-case")
-                names.add(case_name)
+            if (case_name := assertion.get("fullName")) is not None and not isinstance(
+                case_name, str
+            ):
+                raise ValueError("Invalid Vitest assertion name")
             counted["numTotalTests"] += 1
             if verdict == "passed":
                 counted["numPassedTests"] += 1
@@ -174,6 +170,12 @@ def _vitest_json(reader: _ReportReader, text: str) -> None:
             if assertion.get("failureMessages"):
                 verdict = "failed"
             verdicts.add("skipped" if verdict in _INCOMPLETE else verdict)
+        # Vitest reports file-level setup and teardown exceptions separately
+        # from failures attached to individual assertions.
+        if suite.get("message") or (status == "failed" and "failed" not in verdicts):
+            reader.diagnostics.add("runner-global-error")
+        if status == "failed" or suite.get("message"):
+            verdicts.add("failed")
         if (path := reader.report_path(name)) is not None:
             reader.put(path, _outcome(verdicts))
     if any(
@@ -247,24 +249,28 @@ def _junit(reader: _ReportReader, text: str) -> None:
         if unhandled:
             reader.diagnostics.add("runner-global-error")
         cases = _junit_contents(reader, suite, "testcase")
-        if vitest and not cases:
-            reader.diagnostics.add("empty-report-suite")
+        if vitest and not cases and not unhandled:
+            if (
+                empty_path := reader.report_path(suite.get("file") or suite.get("name"))
+            ) is not None:
+                reader.put(empty_path, "skipped")
+            else:
+                reader.diagnostics.add("empty-report-suite")
         all_cases.extend(cases)
         verdicts: dict[str, set[str]] = {}
-        identities: set[tuple[str, str, str]] = set()
         for case in cases:
             verdict = _junit_case_verdict(case, vitest=vitest)
+            error = case.find("error")
+            if error is not None and (error.get("message") or "").startswith(
+                ("failed on setup", "failed on teardown", "collection failure")
+            ):
+                reader.diagnostics.add("runner-global-error")
             if (path := reader.case_path(case)) is None:
                 if verdict == "failed":
                     reader.diagnostics.add("runner-global-error")
                 continue
-            name = case.get("name")
-            if name is None:
+            if case.get("name") is None:
                 raise ValueError("Invalid JUnit testcase name")
-            identity = (path, case.get("classname") or "", name)
-            if identity in identities:
-                reader.diagnostics.add("duplicate-report-case")
-            identities.add(identity)
             verdicts.setdefault(path, set()).add(verdict)
         if unhandled:
             global_failures.update(verdicts)
@@ -286,17 +292,30 @@ def _planned_paths(plan: Mapping[str, object], field: str) -> set[str]:
     return {path for path in paths if isinstance(path, str)}
 
 
+def _report_root(value: object) -> PurePath | None:
+    if not isinstance(value, str) or "\0" in value or "\\" in value or value.startswith("//"):
+        return None
+    path = PurePath(value)
+    return path if path.is_absolute() and ".." not in path.parts else None
+
+
 def parse_reports(
     root: PurePath,
     plan: Mapping[str, object],
     report_format: str,
     texts: Sequence[str],
+    receipt: object = None,
 ) -> ParsedReports:
     """Interpret the reported files of one validated v2 plan."""
     package_name = plan["package"]
     if not isinstance(package_name, str):
         raise TypeError("Invalid v2 plan package")
     package = PurePath(package_name)
+    if report_format == "vitest-json" and isinstance(receipt, dict) and "report_root" in receipt:
+        if (source_root := _report_root(receipt["report_root"])) is not None:
+            root = source_root
+        else:
+            return ParsedReports({}, ("invalid-report-root",))
     known = _planned_paths(plan, "collected")
     is_pytest = plan["runner"] == "pytest"
     reader = _ReportReader(
@@ -325,6 +344,21 @@ class _ReceiptFields:
     completed_day: date
 
 
+def _attested_snapshot(receipt: Mapping[str, object]) -> bool:
+    read_only = receipt.get("read_only")
+    if read_only is not True and read_only is not False:
+        return False
+    snapshot = receipt.get("snapshot")
+    return (
+        all(
+            receipt.get(field, snapshot if read_only else None) == snapshot
+            for field in ("snapshot_before", "snapshot_after")
+        )
+        and receipt.get("dirty_before", False) is False
+        and receipt.get("dirty_after", not read_only) is False
+    )
+
+
 def _receipt_fields(receipt: object) -> _ReceiptFields | None:
     if not isinstance(receipt, dict):
         return None
@@ -340,7 +374,8 @@ def _receipt_fields(receipt: object) -> _ReceiptFields | None:
         receipt.get("schema") != "v2"
         or not isinstance(nonce, str)
         or not nonce.strip()
-        or receipt.get("read_only") is not True
+        or not _attested_snapshot(receipt)
+        or ("report_root" in receipt and _report_root(receipt["report_root"]) is None)
         or completed_day is None
         or mode not in ("selected", "shadow")
         or not all(
@@ -392,7 +427,9 @@ def evaluate_outcomes(
                 diagnostics.add(diagnostic)
         expected = _planned_paths(
             plan,
-            "collected" if fields.mode == "shadow" or plan["decision"] == "FULL" else "run",
+            ("inventory" if "inventory" in plan else "collected")
+            if fields.mode == "shadow" or plan["decision"] == "FULL"
+            else "run",
         )
         if fields.attempted != expected:
             diagnostics.add("receipt-attempted-mismatch")
@@ -405,9 +442,14 @@ def evaluate_outcomes(
         if parsed.outcomes.keys() - expected:
             diagnostics.add("reported-unexpected-files")
 
-    if "failed" in parsed.outcomes.values():
+    failed = "failed" in parsed.outcomes.values()
+    if failed:
         diagnostics.add("test-failed")
-    # Strict mode audits planned skips. Recording requires every reported file to pass.
+    # A failed case can coexist with an otherwise valid batch (for example, a
+    # runner configured to return zero). Only that file loses its pass.
+    informational = {"test-failed", "runner-report-unsuccessful"} if failed else set()
+    can_record = not (diagnostics - informational)
+    # Strict mode also audits the whole run and every proposed skip.
     strict_ok = not diagnostics and all(
         parsed.outcomes.get(path) == "passed" for path in _planned_paths(plan, "skippable")
     )
@@ -424,12 +466,12 @@ def evaluate_outcomes(
                 if status == "passed" and path in keys
             )
         )
-        if not diagnostics
+        if can_record
         else ()
     )
     return RunAssessment(
         tuple(sorted(diagnostics)),
         recordable,
         strict_ok,
-        completed_day if not diagnostics else None,
+        completed_day if can_record else None,
     )
