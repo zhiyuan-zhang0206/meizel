@@ -27,7 +27,7 @@ def test_runner_evidence(name: str) -> None:
     if receipt is not None and receipt["reports"] == "reversed":
         receipt["reports"] = list(reversed(digests))
 
-    parsed = parse_reports(PurePath("/checkout"), plan, case["format"], texts)
+    parsed = parse_reports(PurePath("/checkout"), plan, case["format"], texts, receipt)
     assessment = evaluate_outcomes(
         plan, parsed, receipt, case.get("current_snapshot", "tree"), digests, _FIXTURE["today"]
     )
@@ -36,6 +36,8 @@ def test_runner_evidence(name: str) -> None:
     assert assessment.recordable == tuple(case["recordable"])
     assert assessment.strict_ok == case["strict_ok"]
     completed_day = (
-        receipt["completed_day"] if receipt is not None and not case["diagnostics"] else None
+        receipt["completed_day"]
+        if receipt is not None and case.get("valid_batch", not case["diagnostics"])
+        else None
     )
     assert assessment.completed_day == completed_day

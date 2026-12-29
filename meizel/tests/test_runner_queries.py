@@ -132,8 +132,9 @@ def test_comparison_uses_old_inputs_for_renamed_sources(
     assert old["decision"] == "SELECTED"
 
 
+@pytest.mark.parametrize("version", ("4.1.12", "5.0.0"))
 def test_vitest_plan_records_only_proven_complete_passes(
-    make_repo: RepoFactory, capsys: pytest.CaptureFixture[str], tmp_path: Path
+    make_repo: RepoFactory, capsys: pytest.CaptureFixture[str], tmp_path: Path, version: str
 ) -> None:
     root = make_repo(FILES)
     test = "apps/b/value.test.ts"
@@ -147,7 +148,26 @@ def test_vitest_plan_records_only_proven_complete_passes(
         "--runner-arg=run",
     ]
     evidence = plan_evidence(tmp_path, "vitest", "apps/b", None, [test], ["apps/b/pnpm-lock.yaml"])
+    execution = Path(evidence[-1])
+    fields = json.loads(execution.read_text(encoding="utf-8"))
+    fields["runtime"]["vitest"] = version
+    execution.write_text(json.dumps(fields), encoding="utf-8")
     initial = output(root, capsys, *plan_args, *evidence)
+    assert initial == output(
+        root,
+        capsys,
+        *plan_args,
+        "--runner-arg=--reporter",
+        "--runner-arg=json",
+        "--runner-arg=--reporter=junit",
+        "--runner-arg=--outputFile",
+        "--runner-arg=out.json",
+        "--runner-arg=--outputFile.json=out.json",
+        "--runner-arg=--outputFile.junit=out.xml",
+        *evidence,
+    )
+    assert output(root, capsys, *plan_args, "--runner-arg=--shard=1/2", *evidence)["keys"] == {}
+
     assert initial["decision"] == "SELECTED"
     assert initial["run"] == [test]
     assert initial["skippable"] == []
@@ -193,6 +213,28 @@ def test_vitest_plan_records_only_proven_complete_passes(
         assert output(root, capsys, *plan_args, *evidence)["skippable"] == []
     assert record(
         [{"status": "passed", "fullName": "other", "title": "other", "ancestorTitles": []}], 0
+    )["tests"] == [test]
+
+    junit = tmp_path / "junit.xml"
+    junit.write_text(
+        '<testsuites tests="2"><testsuite tests="2">'
+        '<testcase file="value.test.ts" name="same" time="0.001"/>'
+        '<testcase file="value.test.ts" name="same" time="0.002"/>'
+        "</testsuite></testsuites>",
+        encoding="utf-8",
+    )
+    write_receipt(receipt, initial, [junit])
+    assert output(
+        root,
+        capsys,
+        "test-cache",
+        "record",
+        "--plan",
+        str(plan_file),
+        "--junit",
+        str(junit),
+        "--receipt",
+        str(receipt),
     )["tests"] == [test]
 
     write(root, {"apps/a/pnpm-lock.yaml": 'lockfileVersion: "9.0"\n# changed'})

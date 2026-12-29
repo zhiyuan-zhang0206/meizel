@@ -191,9 +191,10 @@ input directory covers the bytes of its files.
 A v2 cache plan describes one pytest or Vitest invocation. A runner's collected
 file inventory is the authority on membership. Run collection with the same
 package, config, profile, arguments and environment as execution. Supply the
-normalized repository-relative file list in sorted order. Keep plans, reports
-and receipts outside the input snapshot. Run the planner and the runner on the
-same read-only snapshot so the receipt can bind the result to the inputs.
+repository-relative file list in sorted order. With `--lane static` or
+`--lane native`, the inventory may contain the entire collection or exactly
+the files in that lane. Keep plans, reports and receipts outside the input
+snapshot. Plan and run against the same snapshot.
 
 The two host inputs to `test-cache plan` are JSON objects. Both use
 `schema = "v2"` and identify the `runner`, `package` (use `"."` for the repository
@@ -204,6 +205,11 @@ root), `config` (a repository-relative path or null) and `profile`. Inventory ad
 Proof of file isolation and deterministic execution is supplied by
 `isolated` and `deterministic`. Provide the declared `environment` values as
 strings or null for unset. Environment values participate in the hash.
+Vitest versions 4 and 5 are supported. Pytest scheduling and reporting
+arguments are ignored when forming keys. Behavioral arguments, including
+plugin arguments, participate in the key in their original order. The planner
+rejects partial-run options such as `-k`, `--last-failed` and individual case IDs.
+Vitest reporter and output-file arguments are also ignored when forming keys.
 
 Plans without complete evidence still list known candidates and give reasons.
 `FULL` calls for the original runner invocation. `SELECTED` lists
@@ -214,17 +220,30 @@ add inputs with `--closures-file`; graph inputs remain part of the result.
 
 For shadow validation, run the complete inventory and use `test-cache report
 --strict`. For recording, supply the original plan and the run's JUnit or
-Vitest v5 JSON report. A v2 receipt carries `plan_id`, `snapshot`,
+Vitest JSON report. A v2 receipt carries `plan_id`, `snapshot`,
 `invocation`, a non-empty `nonce`, `read_only`, `mode` (`selected` or
 `shadow`), the repository-relative `attempted` file list, the actual runner
 `exit_code`, and `reports` containing the SHA-256 digests of the raw report
 files in argument order. Set `completed_day` to the UTC calendar date
 (`YYYY-MM-DD`) when the runner completed. A missing, invalid, or future
 completion date invalidates the receipt. Use `run` from the plan as the
-expected selected inventory and `collected` for shadow. Enable `addFileAttribute` for Vitest
-JUnit. An incomplete report or unsuccessful execution makes the batch
-ineligible for recording. A reusable Vitest file has at least one passing
-assertion and all of its reported cases pass.
+expected selected inventory. For shadow or `FULL`, expect the plan's
+`inventory` when present and `collected` otherwise.
+
+Use `read_only: true` for a read-only checkout. For a writable checkout, set
+`read_only: false`, provide matching `snapshot_before` and `snapshot_after`
+captured at the runner boundaries, and attest `dirty_after: false`. Both
+snapshots must match the plan snapshot. The host is responsible for the
+accuracy of the receipt and for keeping test inputs stable during execution.
+
+Enable `addFileAttribute` for Vitest JUnit. For Vitest JSON with paths from
+another checkout, pass that runner's absolute repository root as
+`report_root` in the receipt. For pytest-split, supply every shard's JUnit
+report and a receipt covering the combined run and its actual exit status.
+An incomplete report, a global runner error or a nonzero exit invalidates the
+batch. Each reusable file has at least one passing case and all its reported
+cases pass. A test file with a skip, pending task or no passing case earns
+no pass. Other fully passing files in a valid batch can still be recorded.
 
 Native tests and tests with a configured uncacheable marker keep running.
 Opaque inputs appear in `unbounded`; `unanchored_sites` identifies the Python
