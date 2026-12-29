@@ -46,6 +46,7 @@ ANY_SECTION = "*"
 REASONS = "reasons"
 READERS = "readers"
 NAMES = "names"
+CONTRACT_EDGES = "contract-edges"
 
 # The checker's own rules: rule -> section -> shape. A host's rules declare theirs in the policy's
 # `[sections]` table (`Policy.sections`), so the checker reads and reviews their tables without
@@ -73,7 +74,8 @@ RULES: dict[str, dict[str, str]] = {
     "public-surface": {"names": NAMES},
     "lint": {"tooling": NAMES},
     "languages": {"enabled": NAMES},
-    "test-graph": dict.fromkeys(
+    "test-graph": {CONTRACT_EDGES: CONTRACT_EDGES}
+    | dict.fromkeys(
         (
             "native-fixtures",
             "native-markers",
@@ -135,6 +137,12 @@ def _shape_in(sections: Mapping[str, str], section: str) -> str | None:
 
 
 @dataclass(frozen=True, slots=True)
+class ContractEdge:
+    consumers: tuple[str, ...]
+    inputs: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
 class Policy:
     external: dict[str, str] = field(default_factory=dict[str, str])
     dynamic_attrs: dict[str, str] = field(default_factory=dict[str, str])
@@ -159,6 +167,7 @@ class Policy:
     # The host's rules as `[sections]` declares them: rule -> section -> shape, `"*"` for a table per
     # governed name.
     sections: dict[str, dict[str, str]] = field(default_factory=dict[str, dict[str, str]])
+    contract_edges: tuple[ContractEdge, ...] = ()
 
     # The shape `[rule] section` is written in, or None when neither the checker nor the host's
     # declaration knows it.
@@ -312,6 +321,7 @@ class _Sections:
         default_factory=dict[tuple[str, str], dict[str, str]]
     )
     problems: list[str] = field(default_factory=list[str])
+    contract_edges: list[ContractEdge] = field(default_factory=list[ContractEdge])
 
 
 # The kinds of state a document declares: the keys of its `[ambient]` table. A key that spells a
@@ -375,6 +385,32 @@ def _names_section(rule: str, section: str, value: object, where: str, into: _Se
         into.named[(rule, section)] = _names(value, where, into.problems)
 
 
+def contract_path(path: str) -> bool:
+    return (
+        not any(char in path for char in "\\:*?[]")
+        and not any(ord(char) < 32 or ord(char) == 127 for char in path)
+        and all(part not in ("", ".", "..", ".git") for part in path.removesuffix("/").split("/"))
+    )
+
+
+def _contract_edges(value: object, where: str, into: _Sections) -> None:
+    if not _is_object_list(value):
+        into.problems.append(f"{where} must be an array of tables")
+        return
+    for row in value:
+        if not _is_table(row) or row.keys() != {"inputs", "consumers"}:
+            into.problems.append(f"{where} entries must contain consumers and inputs")
+            continue
+        consumers, inputs = row["consumers"], row["inputs"]
+        if not all(
+            _is_str_list(paths) and paths and all(map(contract_path, paths))
+            for paths in (consumers, inputs)
+        ) or not (_is_str_list(consumers) and _is_str_list(inputs)):
+            into.problems.append(f"{where} requires non-empty lists of repository-relative paths")
+            continue
+        into.contract_edges.append(ContractEdge(tuple(consumers), tuple(inputs)))
+
+
 def _rule(
     rule: str,
     table: object,
@@ -397,6 +433,8 @@ def _rule(
             into.listed[(rule, section)], found = _reader_entries(value, where, into.problems)
             if found:
                 into.unless[(rule, section)] = found
+        elif shape == CONTRACT_EDGES:
+            _contract_edges(value, where, into)
         elif shape == NAMES:
             _names_section(rule, section, value, where, into)
         else:
@@ -502,6 +540,7 @@ def _parse(text: str, *, infer: bool) -> tuple[Policy, list[str]]:
             dynamic_attrs=dynamic_attrs,
             loads=loads,
             default_arguments=default_arguments,
+            contract_edges=tuple(found.contract_edges),
             listed=found.listed,
             named=found.named,
             unless=found.unless,

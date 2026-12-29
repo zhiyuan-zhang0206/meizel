@@ -215,3 +215,11 @@ pub fn typescript_files(universe: &Universe, config: &TsConfig) -> Vec<String> {
         .cloned()
         .collect()
 }
+
+pub(crate) fn is_project(path: &str) -> bool {
+    path.rsplit('/')
+        .next()
+        .unwrap_or(path)
+        .starts_with("tsconfig")
+        && path.ends_with(".json")
+}

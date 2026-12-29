@@ -28,6 +28,7 @@ mod tables;
 #[allow(dead_code)]
 #[rustfmt::skip]
 mod tables_gen;
+mod test_dependencies;
 mod ts_config;
 mod ts_scanner;
 mod ts_workspace;
@@ -97,11 +98,19 @@ enum Commands {
     },
     /// Show a node's view of the graph
     Explain { path: String },
-    /// Print tracked Python files in the reverse-import closure of changed files
+    /// Query files and TypeScript projects affected by changed paths
     Impacted {
         /// Select Python reverse-import closure (default)
-        #[arg(long)]
+        #[arg(long, conflicts_with = "lang")]
         python: bool,
+        #[arg(long, value_parser = ["python", "typescript", "all"])]
+        lang: Option<String>,
+        /// Include dependencies from this Git revision
+        #[arg(long)]
+        base_ref: Option<String>,
+        /// Emit the impact decision as JSON
+        #[arg(long = "json")]
+        as_json: bool,
         /// Changed repository paths
         paths: Vec<String>,
     },
@@ -365,6 +374,24 @@ fn relative_target(root: &Path, base: &Path, raw: &str) -> Result<String, String
     Ok(if s == "." { String::new() } else { s })
 }
 
+fn lexical_changed_target(root: &Path, base: &Path, raw: &str) -> Result<String, String> {
+    let base = std::fs::canonicalize(base).unwrap_or_else(|_| base.to_path_buf());
+    let absolute = std::path::absolute(base.join(raw)).map_err(|error| error.to_string())?;
+    let mut path = PathBuf::new();
+    for component in absolute.components() {
+        if component == std::path::Component::ParentDir {
+            path.pop();
+        } else {
+            path.push(component.as_os_str());
+        }
+    }
+    let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let relative = path
+        .strip_prefix(&root)
+        .map_err(|_| format!("{raw}: outside the repository {}", root.display()))?;
+    Ok(relative.to_string_lossy().replace('\\', "/"))
+}
+
 fn today_utc() -> String {
     if let Ok(override_day) = std::env::var("MEIZEL_TODAY")
         && !override_day.trim().is_empty()
@@ -599,11 +626,54 @@ fn run() -> Result<i32, String> {
             println!("{}", cmd_query::run_explain(&universe, &rel)?);
             Ok(0)
         }
-        Commands::Impacted { python: _, paths } => {
-            let targets: Vec<String> = paths
+        Commands::Impacted {
+            python: _,
+            lang,
+            base_ref,
+            as_json,
+            paths,
+        } => {
+            let language = lang.as_deref().unwrap_or("python");
+            let text = universe.load_text("meizel.policy.toml").unwrap_or_default();
+            let has_contracts = if text.contains("contract-edges") {
+                let (parsed, problems) = policy::parse_policy_text(&text);
+                !parsed.contract_edges.is_empty() || !problems.is_empty()
+            } else {
+                false
+            };
+            let snapshot_query =
+                as_json || base_ref.is_some() || language != "python" || has_contracts;
+            let target = if snapshot_query {
+                lexical_changed_target
+            } else {
+                relative_target
+            };
+            let targets = paths
                 .iter()
-                .map(|raw| relative_target(&root, &base, raw))
-                .collect::<Result<_, _>>()?;
+                .map(|raw| target(&root, &base, raw))
+                .collect::<Result<Vec<_>, _>>()?;
+            if snapshot_query {
+                let result = test_dependencies::impacted_files(
+                    &universe,
+                    &targets,
+                    language,
+                    base_ref.as_deref(),
+                )?;
+                if as_json {
+                    println!(
+                        "{}",
+                        serde_json::to_string(&result).map_err(|e| e.to_string())?
+                    );
+                    return Ok(0);
+                }
+                if result.decision == "FULL" {
+                    return Err(format!("cannot compute impacted files: {}", result.reason));
+                }
+                for path in result.files {
+                    println!("{path}");
+                }
+                return Ok(0);
+            }
             for item in cmd_query::run_impacted(&universe, &targets)? {
                 println!("{item}");
             }

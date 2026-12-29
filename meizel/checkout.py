@@ -17,7 +17,7 @@ import stat
 import subprocess
 import sys
 from collections.abc import Callable, Collection, Generator, Mapping, Sequence
-from contextlib import closing, contextmanager, suppress
+from contextlib import ExitStack, closing, contextmanager, suppress
 from dataclasses import dataclass, field
 from functools import cache, partial
 from pathlib import Path
@@ -42,6 +42,13 @@ from meizel.test_graph import (
     resolve_cached_raw_facts,
     resolve_test_checkout,
     scan_raw_test_facts,
+)
+from meizel.test_graph.dependencies import (
+    DependencyReaders,
+    DependencySnapshot,
+    ImpactedFiles,
+    ImpactQuery,
+    impacted_files,
 )
 from meizel.test_graph.impact import select_impacted_tests
 from meizel.test_graph.lanes import derive_test_lanes
@@ -399,6 +406,72 @@ class GitRepo:
     # would rebuild the index from.
     def universe(self, *, include_untracked: bool = False) -> Universe:
         return load_universe(self.root, include_untracked=include_untracked, repo=self)
+
+    def dependency_snapshot(self, *, base: bool = False) -> DependencySnapshot:
+        universe = self.universe(include_untracked=not base)
+        tracked = frozenset(self.tree.tracked())
+        names = tracked if base else frozenset(self.tree.tracked(include_untracked=True))
+        absent = names - universe.files
+        directory_links = self._admitted_directory_links(universe, absent & tracked)
+        unavailable = frozenset(
+            path
+            for path in absent - directory_links
+            if base or self.tree.lexists(self.root / path) or self._redirected_parent(path)
+        )
+        return DependencySnapshot(
+            universe, tracked & universe.files, unavailable, directory_links, base
+        )
+
+    def _redirected_parent(self, path: str) -> bool:
+        directory = (self.root / path).parent
+        while directory != self.root:
+            if directory.is_symlink():
+                return True
+            directory = directory.parent
+        return False
+
+    def _admitted_directory_links(
+        self, universe: Universe, candidates: frozenset[str]
+    ) -> frozenset[str]:
+        if not candidates:
+            return frozenset()
+        root = self.root.resolve()
+        known: set[str] = set()
+        for entry in self.run_bytes("ls-files", "--stage", "-z").split(b"\0"):
+            meta, _, raw = entry.partition(b"\t")
+            if not meta.startswith(b"120000 ") or not meta.endswith(b" 0"):
+                continue
+            path = raw.decode()
+            link = self.root / path
+            if path not in candidates or not link.is_symlink():
+                continue
+            try:
+                target = link.resolve(strict=True).relative_to(root).as_posix()
+            except (OSError, RuntimeError, ValueError):
+                continue
+            if ("" if target == "." else target) in universe.dirs:
+                known.add(path)
+        return frozenset(known)
+
+    def impacted_files(
+        self,
+        changed: Sequence[str],
+        language: str,
+        base_ref: str | None,
+        jobs: int | None,
+        readers: DependencyReaders,
+    ) -> ImpactedFiles:
+        head = self.dependency_snapshot()
+        old = None
+        with ExitStack() as stack:
+            if base_ref is not None and changed:
+                with suppress(OSError, UnicodeError, MeizelError):
+                    old = stack.enter_context(self.checkout(base_ref)).dependency_snapshot(
+                        base=True
+                    )
+            return impacted_files(
+                head, old, ImpactQuery(changed, language, jobs, base_ref is not None), readers
+            )
 
     def test_lanes(self) -> TestLanes:
         return lanes_at(self.root, repo=self)

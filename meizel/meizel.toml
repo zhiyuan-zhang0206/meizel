@@ -11,11 +11,11 @@ exports = ["api.py", "__main__.py", "allowances.py", "budgets", "checkout.py", "
 "frontend_deps.py" = ["graph"]
 "frontend_install.py" = ["checkout.py", "frontend_deps.py", "installation.py"]
 "contracts" = ["budgets", "allowances.py", "graph", "language", "lint_common.py", "roles.py", "source_text.py", "test_graph"]
-"language" = ["allowances.py", "checkout.py", "graph", "lint_common.py", "roles.py", "source_text.py"]
+"language" = ["allowances.py", "checkout.py", "graph", "lint_common.py", "roles.py", "source_text.py", "test_graph"]
 "lint_common.py" = ["__init__.py", "allowances.py", "frontend_deps.py", "graph", "roles.py", "source_text.py"]
 "roles.py" = ["graph", "source_text.py"]
 "source_text.py" = []
-"test_graph" = ["roles.py", "source_text.py"]
+"test_graph" = ["allowances.py", "graph", "roles.py", "source_text.py"]
 "tests" = ["allowances.py", "contracts", "entry.py", "frontend_deps.py", "graph", "language", "lint_common.py", "roles.py"]
 
 [roots]

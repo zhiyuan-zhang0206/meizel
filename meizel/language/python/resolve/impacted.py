@@ -17,7 +17,7 @@ from meizel.language.python.resolve.modules import PythonModules, python_modules
 from meizel.language.python.resolve.scopes import absolute_base, dotted_chain
 from meizel.source_text import object_of
 
-__all__ = ["python_reverse_closure"]
+__all__ = ["python_reverse_closure", "python_reverse_edges"]
 
 _PARALLEL_FROM = 200
 _WORKER: dict[str, PythonModules] = {}
@@ -301,8 +301,17 @@ def python_reverse_closure(
     if not py_changed:
         return frozenset()
     universe = target if isinstance(target, Universe) else target.universe()
+    reverse = python_reverse_edges(universe, py_changed, jobs=jobs)
+    if reverse is None:
+        return None
+    return _bfs_closure(reverse, py_changed, set(python_modules(universe).python_files))
+
+
+def python_reverse_edges(
+    universe: Universe, changed: Sequence[str], jobs: int | None = None
+) -> dict[str, set[str]] | None:
     modules = python_modules(universe)
-    deleted = sorted(set(py_changed) - universe.files)
+    deleted = sorted(set(_normalize_py_paths(changed)) - universe.files)
     lookup = (
         modules
         if not deleted
@@ -314,6 +323,4 @@ def python_reverse_closure(
     edges = _load_all_deps(modules, lookup, jobs)
     if edges is None:
         return None
-    existing = set(modules.python_files)
-    reverse = _build_reverse_graph(edges, existing)
-    return _bfs_closure(reverse, py_changed, existing)
+    return _build_reverse_graph(edges, set(modules.python_files))

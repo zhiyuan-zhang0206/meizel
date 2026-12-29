@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use oxc_resolver::{FileMetadata, FileSystem, FileSystemOs, ResolveError};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use serde_json::Value;
 
 use crate::universe::Universe;
@@ -14,6 +14,7 @@ use crate::universe::Universe;
 pub struct Workspace {
     root: PathBuf,
     packages: Arc<FxHashMap<String, Option<PathBuf>>>,
+    snapshot_paths: Option<Arc<FxHashSet<String>>>,
 }
 
 pub fn package_name(specifier: &str) -> Option<&str> {
@@ -66,7 +67,30 @@ impl Workspace {
         Self {
             root: universe.root.clone(),
             packages: Arc::new(packages),
+            snapshot_paths: None,
         }
+    }
+
+    pub fn within_snapshot(mut self, universe: &Universe) -> Self {
+        self.snapshot_paths = Some(Arc::new(
+            universe
+                .files
+                .iter()
+                .chain(&universe.dirs)
+                .cloned()
+                .collect(),
+        ));
+        self
+    }
+
+    fn admitted(&self, path: &Path) -> io::Result<()> {
+        if let Some(paths) = &self.snapshot_paths {
+            let rel = path.strip_prefix(&self.root).ok().and_then(Path::to_str);
+            if !rel.is_some_and(|rel| paths.contains(rel)) {
+                return Err(io::Error::from(io::ErrorKind::NotFound));
+            }
+        }
+        Ok(())
     }
 
     pub fn owns(&self, specifier: &str) -> bool {
@@ -109,12 +133,15 @@ impl FileSystem for Workspace {
         Self {
             root: PathBuf::new(),
             packages: Arc::default(),
+            snapshot_paths: None,
         }
     }
 
     fn read(&self, path: &Path) -> io::Result<Vec<u8>> {
-        self.link(path)
-            .map_or_else(|| std::fs::read(path), |(target, _)| std::fs::read(target))
+        let link = self.link(path);
+        let target = link.as_ref().map_or(path, |(target, _)| target);
+        self.admitted(target)?;
+        std::fs::read(target)
     }
 
     fn read_to_string(&self, path: &Path) -> io::Result<String> {
@@ -123,16 +150,19 @@ impl FileSystem for Workspace {
 
     fn metadata(&self, path: &Path) -> io::Result<FileMetadata> {
         if let Some((target, _)) = self.link(path) {
+            self.admitted(&target)?;
             return FileSystemOs::metadata(&target);
         }
         if self.virtual_directory(path) {
             return Ok(FileMetadata::new(false, true, false));
         }
+        self.admitted(path)?;
         FileSystemOs::metadata(path)
     }
 
     fn symlink_metadata(&self, path: &Path) -> io::Result<FileMetadata> {
         if let Some((target, is_link)) = self.link(path) {
+            self.admitted(&target)?;
             return if is_link {
                 Ok(FileMetadata::new(false, false, true))
             } else {
@@ -142,6 +172,7 @@ impl FileSystem for Workspace {
         if self.virtual_directory(path) {
             return Ok(FileMetadata::new(false, true, false));
         }
+        self.admitted(path)?;
         FileSystemOs::symlink_metadata(path)
     }
 
@@ -158,11 +189,13 @@ impl FileSystem for Workspace {
 
     fn canonicalize(&self, path: &Path) -> io::Result<PathBuf> {
         if let Some((target, _)) = self.link(path) {
+            self.admitted(&target)?;
             return std::fs::canonicalize(target);
         }
         if self.virtual_directory(path) {
             return Ok(path.to_path_buf());
         }
+        self.admitted(path)?;
         std::fs::canonicalize(path)
     }
 }

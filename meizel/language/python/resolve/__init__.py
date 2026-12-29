@@ -11,7 +11,7 @@ from meizel.language.python.resolve.bindings import (
     provides,
     unambiguous_function_lines,
 )
-from meizel.language.python.resolve.impacted import python_reverse_closure
+from meizel.language.python.resolve.impacted import python_reverse_closure, python_reverse_edges
 from meizel.language.python.resolve.imports import ImportAccess
 from meizel.language.python.resolve.modules import PythonModules, python_modules
 from meizel.language.python.resolve.scopes import (
@@ -40,5 +40,6 @@ __all__ = [
     "provides",
     "python_modules",
     "python_reverse_closure",
+    "python_reverse_edges",
     "unambiguous_function_lines",
 ]

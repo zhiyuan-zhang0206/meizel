@@ -40,8 +40,15 @@ from meizel.contracts.sync import Sync, sync_manifests
 from meizel.graph import ReachabilityScope, reachability_analysis
 from meizel.graph.model import Diagnostic, MeizelError
 from meizel.graph.universe import Checkout, SourceTree, Universe
-from meizel.language import PACKAGE_INITS, SOURCE_EXTENSIONS, facts_report, reverse_closure
+from meizel.language import (
+    PACKAGE_INITS,
+    SOURCE_EXTENSIONS,
+    dependency_readers,
+    facts_report,
+    reverse_closure,
+)
 from meizel.roles import select_packages
+from meizel.test_graph.dependencies import DependencyReaders, ImpactedFiles
 from meizel.test_graph.model import TestLanes, TestSelection
 
 __all__ = ["CommandDeps", "build_parser", "dispatch"]
@@ -64,6 +71,15 @@ _DEBT_MODES_WITH_PATHS = frozenset({"record", "resolve", "sites"})
 class Repository(Checkout, test_cache.CacheRepository, Protocol):
     def universe(self, *, include_untracked: bool = False) -> Universe: ...
 
+    def impacted_files(
+        self,
+        changed: Sequence[str],
+        language: str,
+        base_ref: str | None,
+        jobs: int | None,
+        readers: DependencyReaders,
+    ) -> ImpactedFiles: ...
+
     def test_lanes(self) -> TestLanes: ...
 
     def select_tests(
@@ -84,6 +100,7 @@ class CommandDeps:
     read_roles: Callable[[Checkout], Mapping[str, tuple[str, ...]]]
     read_text: Callable[[Path, str], str]
     relative_target: Callable[[str], str]
+    changed_target: Callable[[str], str]
     source_tree: Callable[[Path], SourceTree]
     today: str
     environment: Callable[[Sequence[str]], dict[str, str]]
@@ -361,13 +378,19 @@ def build_parser() -> argparse.ArgumentParser:
     show.add_argument("path")
     impacted = commands.add_parser(
         "impacted",
-        help="print tracked Python files in the reverse-import closure of changed files",
+        help="query files and TypeScript projects affected by changed paths",
     )
-    impacted.add_argument(
+    impacted_language = impacted.add_mutually_exclusive_group()
+    impacted_language.add_argument(
         "--python",
         action="store_true",
         help="select Python reverse-import closure (default)",
     )
+    impacted_language.add_argument(
+        "--lang", choices=("python", "typescript", "all"), default="python"
+    )
+    impacted.add_argument("--base-ref", help="include dependencies from this Git revision")
+    impacted.add_argument("--json", action="store_true", help="emit the impact decision as JSON")
     impacted.add_argument("paths", nargs="*", help="changed repository paths")
     tests_cmd = commands.add_parser(
         "tests",
@@ -653,18 +676,45 @@ def _add_debt_parser(commands: argparse._SubParsersAction[argparse.ArgumentParse
 class Impacted:
     paths: Sequence[str]
     jobs: int | None
+    lang: str
+    base_ref: str | None
+    json: bool
 
 
 def _run_impacted(repo: Repository, deps: CommandDeps, opts: Impacted) -> int:
-    targets = [deps.relative_target(p) for p in opts.paths]
+    if opts.lang != "python" or opts.base_ref is not None or opts.json:
+        return _snapshot_impact(repo, deps, opts)
     universe = repo.universe()
-    reached = reverse_closure(universe, load_policy(universe)[0], targets, jobs=opts.jobs)
+    policy, diagnostics = load_policy(universe)
+    if policy.contract_edges or (diagnostics and "contract-edges" in "\n".join(policy.lines)):
+        return _snapshot_impact(repo, deps, opts)
+    targets = [deps.relative_target(path) for path in opts.paths]
+    reached = reverse_closure(universe, policy, targets, jobs=opts.jobs)
     if reached is None:
         raise MeizelError(
             "cannot compute impacted Python files: a tracked Python file could not be read or parsed"
         )
     for path in sorted(reached):
         print(path)
+    return 0
+
+
+def _snapshot_impact(repo: Repository, deps: CommandDeps, opts: Impacted) -> int:
+    targets = [deps.changed_target(path) for path in opts.paths]
+    return _emit_impacted(
+        repo.impacted_files(targets, opts.lang, opts.base_ref, opts.jobs, dependency_readers()),
+        opts,
+    )
+
+
+def _emit_impacted(result: ImpactedFiles, opts: Impacted) -> int:
+    if opts.json:
+        print(json.dumps(dataclasses.asdict(result), ensure_ascii=False, separators=(",", ":")))
+    elif result.decision == "FULL":
+        raise MeizelError(f"cannot compute impacted files: {result.reason}")
+    else:
+        for path in result.files:
+            print(path)
     return 0
 
 

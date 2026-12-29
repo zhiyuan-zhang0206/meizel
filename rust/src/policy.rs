@@ -12,6 +12,7 @@ pub enum Shape {
     Reasons,
     Readers,
     Names,
+    ContractEdges,
 }
 
 fn builtin_rule_sections(rule: &str) -> Option<BTreeMap<String, Shape>> {
@@ -63,6 +64,7 @@ fn builtin_rule_sections(rule: &str) -> Option<BTreeMap<String, Shape>> {
             m.insert("enabled".to_string(), Shape::Names);
         }
         "test-graph" => {
+            m.insert("contract-edges".into(), Shape::ContractEdges);
             for s in [
                 "native-fixtures",
                 "native-markers",
@@ -137,6 +139,7 @@ const BUILTIN_RULES: &[&str] = &[
 
 #[derive(Debug, Clone, Default)]
 pub struct Policy {
+    pub contract_edges: Vec<ContractEdge>,
     pub external: BTreeMap<String, String>,
     pub dynamic_attrs: BTreeMap<String, String>,
     pub loads: BTreeMap<String, Vec<String>>,
@@ -392,6 +395,70 @@ fn sections_for(
         .unwrap_or_default()
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct ContractEdge {
+    pub consumers: Vec<String>,
+    pub inputs: Vec<String>,
+}
+
+fn contract_path(path: &str) -> bool {
+    !path
+        .chars()
+        .any(|c| c.is_ascii_control() || "\\:*?[]".contains(c))
+        && path
+            .strip_suffix('/')
+            .unwrap_or(path)
+            .split('/')
+            .all(|part| !matches!(part, "" | "." | ".." | ".git"))
+}
+
+fn contract_paths(value: Option<&toml::Value>) -> Option<Vec<String>> {
+    let paths = value?.as_array()?;
+    if paths.is_empty() {
+        return None;
+    }
+    paths
+        .iter()
+        .map(|path| {
+            path.as_str()
+                .filter(|p| contract_path(p))
+                .map(str::to_owned)
+        })
+        .collect()
+}
+
+pub(crate) fn parse_contract_edges(
+    value: &toml::Value,
+    problems: &mut Vec<String>,
+) -> Vec<ContractEdge> {
+    let where_ = "[test-graph.contract-edges]";
+    let Some(rows) = value.as_array() else {
+        problems.push(format!("{where_} must be an array of tables"));
+        return Vec::new();
+    };
+    let mut edges = Vec::new();
+    for row in rows {
+        let Some(row) = row.as_table().filter(|row| {
+            row.len() == 2 && row.contains_key("consumers") && row.contains_key("inputs")
+        }) else {
+            problems.push(format!(
+                "{where_} entries must contain consumers and inputs"
+            ));
+            continue;
+        };
+        match (
+            contract_paths(row.get("consumers")),
+            contract_paths(row.get("inputs")),
+        ) {
+            (Some(consumers), Some(inputs)) => edges.push(ContractEdge { consumers, inputs }),
+            _ => problems.push(format!(
+                "{where_} requires non-empty lists of repository-relative paths"
+            )),
+        }
+    }
+    edges
+}
+
 pub fn parse_policy_text(text: &str) -> (Policy, Vec<String>) {
     let lines: Vec<String> = text.lines().map(|l| l.to_string()).collect();
     let doc: toml::Value = match toml::from_str(text) {
@@ -554,6 +621,7 @@ pub fn parse_policy_text(text: &str) -> (Policy, Vec<String>) {
     let mut listed = BTreeMap::new();
     let mut named = BTreeMap::new();
     let mut unless = BTreeMap::new();
+    let mut contract_edges = Vec::new();
 
     for rule in BUILTIN_RULES
         .iter()
@@ -579,6 +647,9 @@ pub fn parse_policy_text(text: &str) -> (Policy, Vec<String>) {
                 format!("[{rule}.{section}]")
             };
             match shape {
+                Some(Shape::ContractEdges) => {
+                    contract_edges = parse_contract_edges(value, &mut problems)
+                }
                 Some(Shape::Reasons) => {
                     listed.insert(
                         (rule.clone(), section.clone()),
@@ -656,6 +727,7 @@ pub fn parse_policy_text(text: &str) -> (Policy, Vec<String>) {
 
     (
         Policy {
+            contract_edges,
             external,
             dynamic_attrs,
             loads,
@@ -674,7 +746,22 @@ pub fn load_policy(universe: &crate::universe::Universe) -> (Policy, Vec<Diagnos
         return (Policy::default(), Vec::new());
     }
     let text = universe.load_text(POLICY).unwrap_or_default();
-    let (policy, problems) = parse_policy_text(&text);
+    let (policy, mut problems) = parse_policy_text(&text);
+    let paths: BTreeSet<_> = policy
+        .contract_edges
+        .iter()
+        .flat_map(|edge| edge.inputs.iter().chain(&edge.consumers))
+        .collect();
+    for path in paths {
+        let found = if let Some(dir) = path.strip_suffix('/') {
+            universe.dirs.contains(dir)
+        } else {
+            universe.files.contains(path)
+        };
+        if !found {
+            problems.push(format!("[test-graph.contract-edges] missing path {path}"));
+        }
+    }
     let diags = problems
         .into_iter()
         .map(|m| Diagnostic::plain(POLICY, 1, Code::PolicySyntax, m))
