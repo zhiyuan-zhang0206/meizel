@@ -209,7 +209,8 @@ Vitest versions 4 and 5 are supported. Pytest scheduling and reporting
 arguments are ignored when forming keys. Behavioral arguments, including
 plugin arguments, participate in the key in their original order. The planner
 rejects partial-run options such as `-k`, `--last-failed` and individual case IDs.
-Vitest reporter and output-file arguments are also ignored when forming keys.
+Vitest built-in reporter and output-file arguments are also ignored when forming
+keys. A custom reporter executes code, so it prevents reuse.
 
 Plans without complete evidence still list known candidates and give reasons.
 `FULL` calls for the original runner invocation. `SELECTED` lists

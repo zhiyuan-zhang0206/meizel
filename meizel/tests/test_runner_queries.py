@@ -166,7 +166,10 @@ def test_vitest_plan_records_only_proven_complete_passes(
         "--runner-arg=--outputFile.junit=out.xml",
         *evidence,
     )
-    assert output(root, capsys, *plan_args, "--runner-arg=--shard=1/2", *evidence)["keys"] == {}
+    for unsupported in ("--shard=1/2", "--reporter=./custom-reporter.mjs"):
+        assert (
+            output(root, capsys, *plan_args, f"--runner-arg={unsupported}", *evidence)["keys"] == {}
+        )
 
     assert initial["decision"] == "SELECTED"
     assert initial["run"] == [test]

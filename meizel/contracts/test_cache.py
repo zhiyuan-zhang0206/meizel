@@ -216,6 +216,24 @@ _PYTEST_BEHAVIOR_VALUES = frozenset(
     }
 )
 _PYTEST_INLINE_WORKERS = re.compile(r"-n(?:[0-9]+|auto|logical)")
+# Vitest loads other reporter names as executable modules.
+_VITEST_BUILTIN_REPORTERS = frozenset(
+    {
+        "agent",
+        "blob",
+        "default",
+        "dot",
+        "github-actions",
+        "hanging-process",
+        "json",
+        "junit",
+        "minimal",
+        "tap",
+        "tap-flat",
+        "tree",
+        "verbose",
+    }
+)
 _VITEST_REPORT_OPTIONS = frozenset(
     {
         "--reporter",
@@ -374,7 +392,9 @@ def _runner_args(runner: str, args: Sequence[str]) -> _RunnerArgs:
         ):
             value = args[index]
             index += 1
-        if flag in _VITEST_REPORT_OPTIONS:
+        if flag == "--reporter":
+            allowed = value in _VITEST_BUILTIN_REPORTERS
+        elif flag in _VITEST_REPORT_OPTIONS:
             allowed = bool(value)
         elif flag in {"run", "--run"} and value is None:
             runs += 1

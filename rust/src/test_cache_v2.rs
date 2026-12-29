@@ -369,6 +369,25 @@ impl RunnerArgs {
                 }
             });
             let accepted = match (flag, value) {
+                // Vitest loads other reporter names as executable modules.
+                ("--reporter", value) => matches!(
+                    value,
+                    Some(
+                        "agent"
+                            | "blob"
+                            | "default"
+                            | "dot"
+                            | "github-actions"
+                            | "hanging-process"
+                            | "json"
+                            | "junit"
+                            | "minimal"
+                            | "tap"
+                            | "tap-flat"
+                            | "tree"
+                            | "verbose"
+                    )
+                ),
                 (_, Some(value)) if report_option => !value.is_empty(),
                 ("run" | "--run", None) => {
                     runs += 1;
