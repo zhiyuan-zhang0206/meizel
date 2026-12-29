@@ -184,7 +184,15 @@ def query_tests(
             )
     listed = tests | {runner_profile_node(profile) for profile in profiles} if listing else set()
     affected, scopes, global_change, diagnostics = affected_paths(graph, query.changed, listed)
-    opaque = graph.consumers_of(set(head_view.opaque))
+    # Dynamic imports already consume every admitted input in their package scope.
+    opaque = graph.consumers_of(
+        {
+            path
+            for path, reason in head_view.opaque.items()
+            if not reason.startswith("dynamic-import:")
+        },
+        include_dynamic=False,
+    )
     inherited = _inherited_native_reasons(graph, head_view)
     native: dict[str, str] = {}
     selected: list[str] = []

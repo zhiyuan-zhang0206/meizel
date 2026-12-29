@@ -1,7 +1,8 @@
 [package]
 name = "meizel-rs"
-version = "0.17.0"
+version = "0.17.1"
 edition = "2024"
+default-run = "meizel-rs"
 rust-version = "1.95"
 license = "MIT"
 description = "Fast parallel Rust AST & DAG engine for meizel"
@@ -9,6 +10,10 @@ description = "Fast parallel Rust AST & DAG engine for meizel"
 [[bin]]
 name = "meizel-rs"
 path = "src/main.rs"
+
+[[bin]]
+name = "meizel"
+path = "src/launcher.rs"
 
 [dependencies]
 anyhow = "1"

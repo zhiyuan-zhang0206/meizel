@@ -265,22 +265,28 @@ impl Consumption {
         forward
     }
 
-    fn reachable(&self, seeds: BTreeSet<String>) -> BTreeSet<String> {
+    fn reachable(&self, seeds: BTreeSet<String>, include_dynamic: bool) -> BTreeSet<String> {
         let mut reached: BTreeSet<_> = seeds
             .iter()
             .map(|path| node("bytes", path))
             .filter(|path| self.reverse.contains_key(path))
             .collect();
         reached.extend(seeds);
-        self.consumers_of(reached)
+        self.consumers_of(reached, include_dynamic)
     }
 
-    fn consumers_of(&self, mut reached: BTreeSet<String>) -> BTreeSet<String> {
+    fn consumers_of(
+        &self,
+        mut reached: BTreeSet<String>,
+        include_dynamic: bool,
+    ) -> BTreeSet<String> {
         let mut pending: VecDeque<_> = reached.iter().cloned().collect();
         while let Some(path) = pending.pop_front() {
             if let Some(consumers) = self.reverse.get(&path) {
                 for consumer in consumers {
-                    if reached.insert(consumer.clone()) {
+                    if (include_dynamic || !consumer.starts_with("\0ts-dynamic-inputs:"))
+                        && reached.insert(consumer.clone())
+                    {
                         pending.push_back(consumer.clone());
                     }
                 }
@@ -304,11 +310,13 @@ impl Consumption {
         if self.problems.is_empty() {
             return BTreeMap::new();
         }
-        let forward = if include_inputs {
+        let mut forward = if include_inputs {
             self.forward()
         } else {
             BTreeMap::new()
         };
+        // Dynamic candidates are possible inputs to an already unbounded file.
+        forward.retain(|path, _| !path.starts_with("\0ts-dynamic-inputs:"));
         let inputs = if include_inputs {
             runner_queries::inputs(&forward, "", Some(paths))
         } else {
@@ -834,14 +842,15 @@ fn add_typescript(
     for path in universe.files_ending(&[".css"]) {
         add_css(universe, graph, &path, &layout);
     }
-    let mut import_providers: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    let mut providers_by_package = BTreeMap::<String, BTreeSet<String>>::new();
+    let mut dynamic = BTreeSet::new();
     for (src, facts) in scan.sources {
         let package = owners[src.as_str()];
         if let Some(config) = facts.config {
             graph.consumes(&src, [config]);
         }
         if facts.dynamic {
-            graph.problem(&src, "dynamic-import", package);
+            dynamic.insert(src.clone());
         }
         for import in facts.imports {
             let clean = crate::ts_scanner::clean_specifier(&import.specifier);
@@ -869,10 +878,10 @@ fn add_typescript(
                 for target in &import.targets {
                     let provider = owner(target, &layout.roots);
                     if provider != package {
-                        import_providers
-                            .entry(package)
+                        providers_by_package
+                            .entry(package.to_owned())
                             .or_default()
-                            .insert(provider);
+                            .insert(provider.to_owned());
                         graph.consumes(&src, [node("ts-pins", provider)]);
                     }
                 }
@@ -894,6 +903,10 @@ fn add_typescript(
         }
     }
     for package in packages {
+        let observed = providers_by_package
+            .get(package)
+            .cloned()
+            .unwrap_or_default();
         for (name, version) in layout.dependencies(package) {
             let mut providers = layout.providers.get(&name).cloned().unwrap_or_default();
             if let Some(target) = version.as_str().and_then(|spec| {
@@ -928,10 +941,11 @@ fn add_typescript(
                 .filter(|provider| provider.as_str() != package)
             {
                 graph.consumes(&node("ts-pins", package), [node("ts-pins", provider)]);
-                if !import_providers
-                    .get(package)
-                    .is_some_and(|inputs| inputs.contains(provider.as_str()))
-                {
+                providers_by_package
+                    .entry(package.to_owned())
+                    .or_default()
+                    .insert(provider.clone());
+                if !observed.contains(provider) {
                     graph.consumes(&node("ts-pins", package), [node("ts-contents", provider)]);
                 }
             }
@@ -962,8 +976,62 @@ fn add_typescript(
             let target = owner(&reference, &layout.roots);
             if package != target {
                 graph.consumes(&node("ts-pins", package), [node("ts-pins", target)]);
+                providers_by_package
+                    .entry(package.to_owned())
+                    .or_default()
+                    .insert(target.to_owned());
             }
         }
+    }
+    if !dynamic.is_empty() {
+        add_dynamic_imports(universe, graph, &layout, dynamic, &providers_by_package);
+    }
+}
+
+fn add_dynamic_imports(
+    universe: &Universe,
+    graph: &mut Consumption,
+    layout: &TypeScriptLayout,
+    dynamic: BTreeSet<String>,
+    providers: &BTreeMap<String, BTreeSet<String>>,
+) {
+    let mut packages: BTreeSet<_> = dynamic
+        .iter()
+        .map(|path| owner(path, &layout.roots))
+        .collect();
+    let mut pending: VecDeque<_> = packages.iter().copied().collect();
+    while let Some(package) = pending.pop_front() {
+        for provider in providers.get(package).into_iter().flatten() {
+            if packages.insert(provider) {
+                pending.push_back(provider);
+            }
+        }
+    }
+    for package in &packages {
+        let marker = node("ts-dynamic-inputs", package);
+        graph.consumes(&marker, [node("ts-pins", package)]);
+        graph.consumes(
+            &marker,
+            providers
+                .get(*package)
+                .into_iter()
+                .flatten()
+                .map(|provider| node("ts-dynamic-inputs", provider)),
+        );
+    }
+    for path in &universe.files_sorted {
+        let package = owner(path, &layout.roots);
+        if packages.contains(package) {
+            graph.consumes_bytes(&node("ts-dynamic-inputs", package), [path]);
+        }
+    }
+    for path in dynamic {
+        let package = owner(&path, &layout.roots);
+        graph.consumes(&path, [node("ts-dynamic-inputs", package)]);
+        graph
+            .opaque
+            .entry(path.clone())
+            .or_insert_with(|| format!("dynamic-import:{path}"));
     }
 }
 
@@ -1506,11 +1574,14 @@ fn affected_paths(
                 .iter()
                 .any(|prefix| path.starts_with(prefix))
     });
-    let mut affected = graph.reachable(seeds.clone());
+    let mut affected = graph.reachable(seeds.clone(), true);
+    // Speculative reachability selects unbounded consumers without widening structural fallback.
     let requested = if global {
         graph.available.clone()
     } else {
-        affected.union(&listing).cloned().collect()
+        let mut confirmed = graph.reachable(seeds.clone(), false);
+        confirmed.extend(listing);
+        confirmed
     };
     let mut problems = graph.relevant_problems(requested, false);
     if !global {
@@ -1521,7 +1592,7 @@ fn affected_paths(
     let mut scopes: BTreeSet<_> = problems.values().flatten().cloned().collect();
     if scopes.contains(".") {
         scopes = BTreeSet::from([".".to_owned()]);
-        affected.extend(graph.reachable(graph.available.clone()));
+        affected.extend(graph.reachable(graph.available.clone(), true));
     } else if !scopes.is_empty() {
         let scope_paths = graph
             .available
@@ -1529,7 +1600,7 @@ fn affected_paths(
             .filter(|path| graph.local_scopes(path).any(|scope| scopes.contains(scope)))
             .cloned()
             .collect();
-        affected.extend(graph.reachable(scope_paths));
+        affected.extend(graph.reachable(scope_paths, true));
     }
     (
         affected,

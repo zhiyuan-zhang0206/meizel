@@ -168,7 +168,7 @@ def test_incomplete_input_is_isolated_to_the_related_packages(
     write(
         root,
         {
-            "apps/b/index.ts": "import(globalThis.modulePath);",
+            "apps/b/index.ts": 'import "./missing";',
             "apps/b/package.json": '{"name":"b","exports":"./index.ts"}',
             "apps/down/package.json": '{"name":"down","dependencies":{"b":"link:../b"}}',
             "apps/down/index.ts": 'import "b";',
@@ -181,7 +181,9 @@ def test_incomplete_input_is_isolated_to_the_related_packages(
     assert result["decision"] == "FULL"
     assert result["full_scopes"] == ["apps/b"]
     assert result["files"] == ["apps/b/index.ts", "apps/down/index.ts"]
-    assert result["diagnostics"] == [{"code": "dynamic-import", "path": "apps/b/index.ts"}]
+    assert result["diagnostics"] == [
+        {"code": "unresolved-typescript-import", "path": "apps/b/index.ts"}
+    ]
     result = query(root, capsys, "--lang", "typescript", "apps/down/index.ts")
     assert result["full_scopes"] == ["apps/b"]
     assert run(root, "impacted", "--lang", "typescript", "apps/b/index.ts") == 2

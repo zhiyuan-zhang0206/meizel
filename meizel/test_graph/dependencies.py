@@ -215,19 +215,20 @@ class Consumption:
             scope = parent_of(path) or path
         self.problems[Issue(path, code)].add("." if scope is None else scope)
 
-    def reachable(self, seeds: set[str]) -> set[str]:
+    def reachable(self, seeds: set[str], *, include_dynamic: bool = True) -> set[str]:
         reached = seeds | {
             node for path in seeds if (node := scope_node("bytes", path)) in self.reverse
         }
-        return self.consumers_of(reached)
+        return self.consumers_of(reached, include_dynamic=include_dynamic)
 
-    def consumers_of(self, seeds: set[str]) -> set[str]:
+    def consumers_of(self, seeds: set[str], *, include_dynamic: bool = True) -> set[str]:
         reached = set(seeds)
         pending = deque(seeds)
         while pending:
             for consumer in self.reverse.get(pending.popleft(), set()) - reached:
-                reached.add(consumer)
-                pending.append(consumer)
+                if include_dynamic or not consumer.startswith("\0ts-dynamic-inputs:"):
+                    reached.add(consumer)
+                    pending.append(consumer)
         return reached
 
     def forward_inputs(self) -> dict[str, set[str]]:
@@ -249,6 +250,12 @@ class Consumption:
         if not self.problems:
             return {}
         forward = self.forward_inputs() if include_inputs else {}
+        # A dynamic candidate is a possible input to an already unbounded file.
+        forward = {
+            path: children
+            for path, children in forward.items()
+            if not path.startswith("\0ts-dynamic-inputs:")
+        }
         inputs = input_paths(forward, "", paths) if include_inputs else paths
         physical: set[str] = set()
         for path in inputs:
@@ -309,7 +316,7 @@ def _attach_runner_inputs(graph: Consumption, profiles: Iterable[RunnerProfile])
     for source, facts in graph.ts_facts.items():
         if not facts.cwd_inputs:
             continue
-        consumers = graph.consumers_of({source})
+        consumers = graph.consumers_of({source}, include_dynamic=False)
         for package, files in suites:
             tests = consumers & files
             if not tests:
@@ -564,8 +571,11 @@ def _add_typescript(
         graph.problem(path, code, path_owner(path, layout.roots))
     for path in universe.files_ending((".css",)):
         _add_css(universe, graph, path, layout)
-    import_providers = _add_ts_imports(graph, layout, owners, scan)
-    _add_workspace_dependencies(graph, layout, packages, import_providers)
+    if query.include_tests:
+        _add_typescript_tests(universe, graph, layout, scan, query)
+
+    providers = _add_ts_imports(graph, layout, owners, scan)
+    _add_workspace_dependencies(graph, layout, packages, providers)
     for config, project in scan.projects.items():
         graph.projects.add(config)
         marker = scope_node("project", config)
@@ -581,9 +591,11 @@ def _add_typescript(
             target = path_owner(ref, layout.roots)
             if owner != target:
                 graph.consumes(scope_node("ts-pins", owner), [scope_node("ts-pins", target)])
+                providers[owner].add(target)
 
-    if query.include_tests:
-        _add_typescript_tests(universe, graph, layout, scan, query)
+    dynamic = {src for src, facts in scan.sources.items() if facts.dynamic}
+    if dynamic:
+        _add_dynamic_imports(universe, graph, layout, dynamic, providers)
 
 
 def _add_typescript_tests(
@@ -618,14 +630,12 @@ def _add_ts_imports(
     layout: TypeScriptLayout,
     owners: Mapping[str, str],
     scan: TypeScriptDependencies,
-) -> dict[str, set[str]]:
-    import_providers: dict[str, set[str]] = defaultdict(set)
+) -> defaultdict[str, set[str]]:
+    import_providers: defaultdict[str, set[str]] = defaultdict(set)
     for src, facts in scan.sources.items():
         owner = owners[src]
         if facts.config is not None:
             graph.consumes(src, [facts.config])
-        if facts.dynamic:
-            graph.problem(src, "dynamic-import", owner)
         for dependency in facts.imports:
             spec = dependency.specifier
             clean = re.split(r"[?#]", spec[1:] if spec.startswith("#") else spec, maxsplit=1)[0]
@@ -660,9 +670,10 @@ def _add_workspace_dependencies(
     graph: Consumption,
     layout: TypeScriptLayout,
     packages: set[str],
-    import_providers: Mapping[str, set[str]],
+    import_providers: defaultdict[str, set[str]],
 ) -> None:
     for owner in packages:
+        observed = import_providers.get(owner, set()).copy()
         for name, version in layout.dependencies(owner).items():
             providers = layout.providers.get(name, set())
             if isinstance(version, str) and version.startswith(("file:", "link:")):
@@ -677,10 +688,41 @@ def _add_workspace_dependencies(
                 graph.problem(file_at(owner, "package.json"), "invalid-typescript-layout", owner)
             for provider in providers - {owner}:
                 graph.consumes(scope_node("ts-pins", owner), [scope_node("ts-pins", provider)])
-                if provider not in import_providers.get(owner, set()):
+                import_providers[owner].add(provider)
+                if provider not in observed:
                     graph.consumes(
                         scope_node("ts-pins", owner), [scope_node("ts-contents", provider)]
                     )
+
+
+def _add_dynamic_imports(
+    universe: Universe,
+    graph: Consumption,
+    layout: TypeScriptLayout,
+    dynamic: set[str],
+    providers: Mapping[str, set[str]],
+) -> None:
+    packages = {path_owner(path, layout.roots) for path in dynamic}
+    pending = deque(packages)
+    while pending:
+        for provider in providers.get(pending.popleft(), set()) - packages:
+            packages.add(provider)
+            pending.append(provider)
+    for package in packages:
+        marker = scope_node("ts-dynamic-inputs", package)
+        graph.consumes(marker, [scope_node("ts-pins", package)])
+        graph.consumes(
+            marker,
+            (scope_node("ts-dynamic-inputs", provider) for provider in providers.get(package, ())),
+        )
+    for path in universe.files:
+        package = path_owner(path, layout.roots)
+        if package in packages:
+            graph.consumes_bytes(scope_node("ts-dynamic-inputs", package), [path])
+    for path in dynamic:
+        package = path_owner(path, layout.roots)
+        graph.consumes(path, [scope_node("ts-dynamic-inputs", package)])
+        graph.opaque.setdefault(path, f"dynamic-import:{path}")
 
 
 def _css_export_targets(exports: object) -> Iterable[str]:
@@ -1006,7 +1048,12 @@ def affected_paths(
     global_change = bool(seeds & graph.global_files) or any(
         path.startswith(tuple(graph.global_prefixes)) for path in seeds
     )
-    requested = graph.available if global_change else affected | set(listing)
+    # Speculative reachability selects unbounded consumers without widening structural fallback.
+    requested = (
+        graph.available
+        if global_change
+        else graph.reachable(seeds, include_dynamic=False) | set(listing)
+    )
     problems = graph.relevant_problems(requested, include_inputs=False)
     if not global_change:
         for issue, owners in graph.relevant_problems(seeds, include_inputs=True).items():

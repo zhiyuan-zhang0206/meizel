@@ -110,7 +110,7 @@ impl Consumption {
             .collect();
         let mut extras = BTreeMap::<String, BTreeSet<String>>::new();
         for (source, relatives) in &self.cwd_inputs {
-            let consumers = self.consumers_of(BTreeSet::from([source.clone()]));
+            let consumers = self.consumers_of(BTreeSet::from([source.clone()]), false);
             let consumers: BTreeSet<_> = consumers.iter().collect();
             for (package, tests) in &profiles {
                 let targets: Vec<_> = relatives
@@ -225,7 +225,15 @@ pub(crate) fn query_runner_tests(
     }
     let (affected, scopes, global_change, diagnostics) =
         affected_paths(&mut graph, changed, listed);
-    let opaque = graph.consumers_of(head.opaque.keys().cloned().collect());
+    // Dynamic imports already consume every admitted input in their package scope.
+    let opaque = graph.consumers_of(
+        head.opaque
+            .iter()
+            .filter(|(_, reason)| !reason.starts_with("dynamic-import:"))
+            .map(|(path, _)| path.clone())
+            .collect(),
+        false,
+    );
     let mut sources = BTreeMap::<&str, Vec<&str>>::new();
     for (source, reasons) in &head.native_source {
         if let Some(reason) = reasons.first() {
