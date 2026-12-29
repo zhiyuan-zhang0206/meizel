@@ -21,6 +21,7 @@ from contextlib import ExitStack, closing, contextmanager, suppress
 from dataclasses import dataclass, field, replace
 from functools import cache, partial
 from pathlib import Path
+from time import time_ns
 
 from meizel.graph.model import MeizelError
 from meizel.graph.universe import (
@@ -32,7 +33,7 @@ from meizel.graph.universe import (
 )
 from meizel.installation import TOOLCHAIN_ENV, typescript_toolchain
 from meizel.roles import parse_roles
-from meizel.source_text import object_of, object_pairs
+from meizel.source_text import is_mapping, is_object_list, object_of, object_pairs
 from meizel.test_graph import (
     InputClosure,
     derive_test_lanes,
@@ -485,7 +486,7 @@ class GitRepo:
                 ImpactQuery(
                     changed, language, jobs, base_ref is not None, use_cache=self.use_scan_cache
                 ),
-                readers,
+                replace(readers, snapshot_digests=self.snapshot_digests),
             )
 
     def has_test_contracts(self, base_ref: str | None) -> bool:
@@ -496,9 +497,21 @@ class GitRepo:
             self.show_optional_text(base_ref, POLICY_FILE) or ""
         )
 
-    def _python_test_inputs(self, universe: Universe) -> PythonTestInputs:
-        repo = self if universe.root == self.root else GitRepo(universe.root, use_scan_cache=False)
-        return python_test_inputs(universe, repo.test_graph_state())
+    def _python_test_inputs(
+        self, snapshot: DependencySnapshot, digests: Mapping[str, str] | None
+    ) -> PythonTestInputs:
+        universe = snapshot.universe
+        repo = self if not snapshot.base else GitRepo(universe.root, use_scan_cache=False)
+        if digests is None:
+            return python_test_inputs(universe, repo.test_graph_state())
+        admitted = {
+            path: token
+            for path, token in digests.items()
+            if token.startswith("raw:")
+            and (path in snapshot.tracked or path.endswith(".py") or is_test_config_file(path))
+        }
+        checkout, facts = _load_test_graph_state(repo.root, repo, digests=admitted)
+        return python_test_inputs(universe, TestGraphState(checkout, facts, admitted))
 
     def query_runner_tests(
         self, query: ImpactQuery, base_ref: str | None, readers: DependencyReaders, *, listing: bool
@@ -515,7 +528,11 @@ class GitRepo:
                 head,
                 old,
                 replace(query, use_cache=self.use_scan_cache),
-                replace(readers, python_tests=self._python_test_inputs),
+                replace(
+                    readers,
+                    python_tests=self._python_test_inputs,
+                    snapshot_digests=self.snapshot_digests,
+                ),
                 listing=listing,
             )
 
@@ -531,14 +548,13 @@ class GitRepo:
             use_cache=self.use_scan_cache,
         )
 
-    def snapshot_digests(self, snapshot: DependencySnapshot | None = None) -> dict[str, str]:
+    def snapshot_digests(
+        self, snapshot: DependencySnapshot | None = None, *, observed_at_ns: int | None = None
+    ) -> dict[str, str]:
         snapshot = self.dependency_snapshot() if snapshot is None else snapshot
-        digests = {}
-        for path in sorted(snapshot.universe.files):
-            with (self.root / path).open("rb") as handle:
-                mode = os.fstat(handle.fileno()).st_mode & 0o111
-                content = hashlib.sha256(handle.read()).hexdigest()
-                digests[path] = f"raw:{content}:{mode:o}"
+        digests = _snapshot_regular_digests(
+            self, snapshot.universe.files, time_ns() if observed_at_ns is None else observed_at_ns
+        )
         for path in sorted(snapshot.directory_links):
             target = os.fsencode((self.root / path).readlink())
             digests[path] = f"link:{hashlib.sha256(target).hexdigest()}"
@@ -946,6 +962,68 @@ def _common_git_dir(root: Path) -> Path | None:
         return None
     _COMMON_DIRS[(resolved, ino)] = common
     return common
+
+
+def _snapshot_fingerprint(meta: os.stat_result) -> list[int]:
+    if not stat.S_ISREG(meta.st_mode):
+        raise MeizelError("expected a regular snapshot input")
+    return [
+        meta.st_dev,
+        meta.st_ino,
+        meta.st_size,
+        meta.st_mtime_ns,
+        meta.st_ctime_ns,
+        meta.st_mode & 0o111,
+    ]
+
+
+# Reuse only observations outside the same coarse-filesystem race window as the
+# native snapshot reader. An open handle still determines readability and mode.
+def _snapshot_regular_digests(
+    repo: GitRepo, paths: Collection[str], observed_at_ns: int
+) -> dict[str, str]:
+    use_cache = repo.use_scan_cache
+    key = f"pysnapshot:v1:{hashlib.sha256(os.fsencode(repo.root)).hexdigest()}"
+    previous: Mapping[str, object] = {}
+    if use_cache:
+        loaded = repo.memo_get(key)
+        if loaded is None and (value := repo.cache_get_many((key,)).get(key)) is not None:
+            with suppress(ValueError, RecursionError):
+                loaded = object_of(json.loads, value)
+        if is_mapping(loaded):
+            previous = loaded
+
+    stable_before_ns = observed_at_ns - 2_000_000_000
+    updates: dict[str, tuple[list[int], str]] = {}
+    digests: dict[str, str] = {}
+    for path in sorted(paths):
+        with (repo.root / path).open("rb") as handle:
+            fingerprint = _snapshot_fingerprint(os.fstat(handle.fileno()))
+            stable = use_cache and stable_before_ns > max(fingerprint[3:5])
+            entry = previous.get(path) if stable else None
+            if (
+                is_object_list(entry)
+                and len(entry) == 2
+                and fingerprint == entry[0]
+                and isinstance(entry[1], str)
+            ):
+                token = entry[1]
+            else:
+                content = hashlib.file_digest(handle, "sha256").hexdigest()
+                if _snapshot_fingerprint(os.fstat(handle.fileno())) != fingerprint:
+                    raise MeizelError(f"{path}: snapshot input changed during read")
+                token = f"raw:{content}:{fingerprint[-1]:o}"
+            digests[path] = token
+            if stable:
+                updates[path] = (fingerprint, token)
+
+    if use_cache:
+        # Use lists in the memo so its representation matches decoded SQLite records.
+        records = {path: [fingerprint, digest] for path, (fingerprint, digest) in updates.items()}
+        if previous != records:
+            repo.cache_put_many({key: json.dumps(records, separators=(",", ":"))})
+        repo.memo_put(key, records)
+    return digests
 
 
 def _working_tree_digests(root: Path) -> dict[str, str]:

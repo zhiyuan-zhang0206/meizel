@@ -7,6 +7,7 @@ use crate::scan_cache::ScanCacheContext;
 
 #[path = "test_snapshot_cache.rs"]
 mod snapshot_cache;
+pub(crate) use snapshot_cache::regular_digests;
 
 #[derive(Clone)]
 pub(crate) struct RunnerProfile {
@@ -17,6 +18,8 @@ pub(crate) struct RunnerProfile {
     pub inputs: Vec<String>,
     pub incomplete_reason: Option<String>,
     pub native_reasons: Vec<String>,
+    pub aliases: Vec<(String, String)>,
+    pub config_sources: Vec<String>,
 }
 
 pub(crate) struct PythonSourceInputs {
@@ -25,11 +28,14 @@ pub(crate) struct PythonSourceInputs {
     pub unanchored_sites: Vec<(usize, String)>,
 }
 
+pub(crate) type PythonClosureGroups = Vec<(Vec<String>, Vec<String>)>;
+
 pub(crate) struct PythonTestInputs {
     pub profiles: Vec<RunnerProfile>,
     pub native_reasons: BTreeMap<String, String>,
     pub forbidden: BTreeMap<String, String>,
-    pub closures: BTreeMap<String, InputClosure>,
+    pub closure_groups: PythonClosureGroups,
+    pub unbounded: BTreeMap<String, String>,
     pub sources: BTreeMap<String, PythonSourceInputs>,
 }
 
@@ -69,7 +75,7 @@ fn pin_kind(profile: &RunnerProfile) -> &'static str {
     }
 }
 
-fn profile_node(profile: &RunnerProfile) -> String {
+pub(super) fn profile_node(profile: &RunnerProfile) -> String {
     node(
         "runner",
         &format!(
@@ -85,7 +91,14 @@ impl Consumption {
     pub(super) fn add_profiles(&mut self, profiles: impl IntoIterator<Item = RunnerProfile>) {
         for profile in profiles {
             let marker = profile_node(&profile);
-            self.consumes(&marker, &profile.inputs);
+            self.consumes_bytes(&marker, &profile.config_sources);
+            self.consumes(
+                &marker,
+                profile
+                    .inputs
+                    .iter()
+                    .filter(|path| !profile.config_sources.contains(path)),
+            );
             self.consumes(&marker, [node(pin_kind(&profile), &profile.package)]);
             for path in &profile.files {
                 self.consumes(path, [&marker]);
@@ -224,16 +237,20 @@ pub(crate) fn query_runner_tests(
         }
     }
     let (affected, scopes, global_change, diagnostics) =
-        affected_paths(&mut graph, changed, listed);
+        affected_paths(&mut graph, changed, listed, !listing);
     // Dynamic imports already consume every admitted input in their package scope.
-    let opaque = graph.consumers_of(
-        head.opaque
-            .iter()
-            .filter(|(_, reason)| !reason.starts_with("dynamic-import:"))
-            .map(|(path, _)| path.clone())
-            .collect(),
-        false,
-    );
+    let opaque = if listing {
+        BTreeSet::new()
+    } else {
+        graph.consumers_of(
+            head.opaque
+                .iter()
+                .filter(|(_, reason)| !reason.starts_with("dynamic-import:"))
+                .map(|(path, _)| path.clone())
+                .collect(),
+            false,
+        )
+    };
     let mut sources = BTreeMap::<&str, Vec<&str>>::new();
     for (source, reasons) in &head.native_source {
         if let Some(reason) = reasons.first() {

@@ -4,11 +4,17 @@ from collections.abc import Mapping
 from pathlib import Path
 from textwrap import dedent
 
+import pytest
+
 from meizel.allowances import Policy
 from meizel.checkout import GitRepo
 from meizel.graph.universe import Universe
 from meizel.language.typescript.dependencies import scan_dependencies
-from meizel.test_graph.dependencies import SOURCE_EXTENSIONS, discover_typescript_tests
+from meizel.test_graph.dependencies import (
+    SOURCE_EXTENSIONS,
+    RunnerProfile,
+    discover_typescript_tests,
+)
 
 
 def _fixture(root: Path, files: Mapping[str, str]) -> Universe:
@@ -112,7 +118,7 @@ def test_dynamic_config_preserves_candidates_with_a_full_reason(tmp_path: Path) 
     assert profile.files == ("src/a.test.ts",)
 
 
-def test_vitest_alias_mismatch_preserves_collection_and_requires_full_run(
+def test_vitest_alias_is_exported_for_profile_resolution(
     tmp_path: Path,
 ) -> None:
     universe = _fixture(
@@ -138,6 +144,223 @@ def test_vitest_alias_mismatch_preserves_collection_and_requires_full_run(
         include_tests=True,
     )
     (profile,) = discover_typescript_tests(universe, [""], scan).profiles
-    assert profile.incomplete_reason == "unresolved-runner-alias"
+    assert profile.incomplete_reason is None
+    assert profile.aliases == {"@": "runtime"}
+    assert profile.config_sources == ("vitest.config.mts",)
     assert profile.files == ("src/a.test.ts",)
     assert profile.inputs == ("global-setup.ts", "vitest.config.mts")
+
+
+def _discover(universe: Universe, *packages: str) -> tuple[RunnerProfile, ...]:
+    scan = scan_dependencies(
+        universe,
+        tuple(sorted(p for p in universe.files if p.endswith(SOURCE_EXTENSIONS))),
+        Policy(),
+        include_tests=True,
+        use_cache=False,
+    )
+    return discover_typescript_tests(universe, packages, scan).profiles
+
+
+def test_vite_spread_keeps_original_path_anchors_and_runtime_helper(tmp_path: Path) -> None:
+    universe = _fixture(
+        tmp_path,
+        {
+            "ui/vitest.config.ts": """
+                import { defineConfig } from 'vitest/config';
+                import shared from '../shared/runner';
+                export default defineConfig({
+                    ...shared,
+                    test: { ...shared.test, include: ['tests/**/*.test.ts'] }
+                });
+            """,
+            "shared/runner.ts": r"""
+                import { defineConfig } from 'vite';
+                import react from '@vitejs/plugin-react';
+                import svgr from 'vite-plugin-svgr';
+                import tailwind from '@tailwindcss/vite';
+                import { dirname, join } from 'node:path';
+                import { fileURLToPath } from 'node:url';
+                import Sequencer from './sequencer.mjs';
+                const root = dirname(fileURLToPath(import.meta.url));
+                export default defineConfig({
+                    plugins: [react(), svgr({include: '**/*.svg?react'}), tailwind(),
+                      {name: 'html-only', transformIndexHtml: html => html},
+                      {name: 'build-only', apply: (_config, env) => env.command === 'build',
+                       writeBundle() {}},
+                      {name: 'dev-only', apply: 'serve', configureServer() {}}],
+                    oxc: {jsx: {runtime: 'automatic'}}, esbuild: false, base: '/',
+                    define: {'import.meta.env.CHANNEL': JSON.stringify('stable')},
+                    server: {host: process.env.DEV_HOST || 'localhost'},
+                    build: {sourcemap: true}, preview: {port: 7777},
+                    resolve: {dedupe: ['react'], alias: {
+                        '@docs': join(root, 'docs'),
+                        ...Object.fromEntries(['z', 'a'].map(name => [
+                            '@app/' + name, fileURLToPath(new URL('./src/' + name, import.meta.url)),
+                        ])),
+                    }},
+                    test: {
+                        environment: 'node', restoreMocks: true, clearMocks: true, mockReset: true,
+                        unstubEnvs: true, unstubGlobals: true, css: {include: [/theme\.css/]},
+                        sequence: {sequencer: Sequencer}, deps: {optimizer: {}}, coverage: {enabled: false},
+                    },
+                });
+            """,
+            "shared/sequencer.d.mts": "declare const Sequencer: unknown; export default Sequencer;",
+            "shared/sequencer.mjs": "export default class Sequencer {}",
+            "ui/tests/sample.test.ts": "export {};",
+            "ui/other.test.ts": "export {};",
+        },
+    )
+    (profile,) = _discover(universe, "ui")
+    assert profile.incomplete_reason is None
+    assert profile.files == ("ui/tests/sample.test.ts",)
+    assert list(profile.aliases.items()) == [
+        ("@docs", "shared/docs"),
+        ("@app/z", "shared/src/z"),
+        ("@app/a", "shared/src/a"),
+    ]
+    assert profile.inputs == ("shared/runner.ts", "shared/sequencer.mjs", "ui/vitest.config.ts")
+    assert profile.config_sources == ("shared/runner.ts", "ui/vitest.config.ts")
+    assert profile.native_reasons == ("custom-runner-sequencer",)
+
+
+def test_playwright_projects_union_files_and_track_lifecycle_inputs(tmp_path: Path) -> None:
+    universe = _fixture(
+        tmp_path,
+        {
+            "e2e/playwright.config.ts": r"""
+                import { defineConfig } from '@playwright/test';
+                import { args } from './runtime';
+                export default defineConfig({
+                    testDir: './specs',
+                    globalSetup: './setup.ts',
+                    outputDir: args.output,
+                    webServer: process.env.WEB ? { command: args.run } : undefined,
+                    projects: [
+                        { name: 'setup', testMatch: /bootstrap\.ts$/ },
+                        { name: 'browser', testMatch: '**/*.spec.ts', dependencies: ['setup'],
+                          use: { baseURL: args.web } },
+                        { name: 'alt', testDir: './alt', testIgnore: '**/ignore.spec.ts',
+                          globalTeardown: './teardown.ts' },
+                    ],
+                });
+            """,
+            "e2e/runtime.ts": "export const args = process.env;",
+            "e2e/setup.ts": "export {};",
+            "e2e/teardown.ts": "export {};",
+            "e2e/specs/bootstrap.ts": "export {};",
+            "e2e/specs/page.spec.ts": "export {};",
+            "e2e/specs/other.test.ts": "export {};",
+            "e2e/alt/ignore.spec.ts": "export {};",
+            "e2e/alt/page.spec.ts": "export {};",
+        },
+    )
+    (profile,) = _discover(universe, "e2e")
+    assert profile.incomplete_reason is None
+    assert profile.files == (
+        "e2e/alt/page.spec.ts",
+        "e2e/specs/bootstrap.ts",
+        "e2e/specs/page.spec.ts",
+    )
+    assert profile.inputs == (
+        "e2e/playwright.config.ts",
+        "e2e/runtime.ts",
+        "e2e/setup.ts",
+        "e2e/teardown.ts",
+    )
+    assert profile.config_sources == ("e2e/playwright.config.ts",)
+    assert profile.native_reasons == ("playwright",)
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        "define: { FLAG: process.env.FEATURE }",
+        "resolve: { alias: { '@app': process.env.SOURCE } }",
+        "test: { include: process.env.GLOBS?.split(',') }",
+        "plugins: [{ name: 'unknown', resolveId() { return 'other'; } }]",
+        "plugins: [{ name: 'unknown', apply: process.env.CI, transformIndexHtml() {} }]",
+        "server: { host: mutateConfig() }",
+        """plugins: [{ name: 'unknown', apply: 'serve',
+            configureServer(server) { server.config.test = {}; } }]""",
+    ],
+)
+def test_runner_config_rejects_unknown_runtime_expressions(tmp_path: Path, options: str) -> None:
+    universe = _fixture(
+        tmp_path,
+        {
+            "vitest.config.ts": f"""
+                import {{ defineConfig }} from 'vitest/config';
+                export default defineConfig({{ {options} }});
+            """,
+            "src/example.test.ts": "export {};",
+        },
+    )
+    (profile,) = _discover(universe, "")
+    assert profile.incomplete_reason
+    assert profile.config_sources == ()
+    assert profile.files == ("src/example.test.ts",)
+
+
+def test_javascript_implicit_globals_do_not_shadow_runner_environment(tmp_path: Path) -> None:
+    universe = _fixture(
+        tmp_path,
+        {
+            "tools/exit.mjs": "process.exitCode = 0;",
+            "app/environment.test.ts": """
+                import { test } from 'vitest';
+                test('reads an environment value', () => process.env.APP_MODE);
+            """,
+            "app/implicit.test.mjs": """
+                import { test } from 'vitest';
+                process.exitCode = 0;
+                test('reads an environment value', () => process.env.APP_MODE);
+            """,
+            "app/shadowed.test.ts": """
+                import { test } from 'vitest';
+                function read(process: {env: {MODE: string}}) { return process.env.MODE; }
+                test('reads a regular argument', () => read({env: {MODE: 'sample'}}));
+            """,
+        },
+    )
+    scan = scan_dependencies(
+        universe,
+        tuple(sorted(universe.files)),
+        Policy(),
+        include_tests=True,
+        use_cache=False,
+    )
+    for path in ("app/environment.test.ts", "app/implicit.test.mjs"):
+        assert scan.runner_facts[path].native_reasons == ("environment-input",)
+    assert scan.runner_facts["app/shadowed.test.ts"].native_reasons == ()
+
+
+@pytest.mark.parametrize(
+    ("coverage", "reason", "native"),
+    [
+        ("{ enabled: true, provider: 'istanbul' }", None, ("runner-coverage",)),
+        ("{ enabled: false, provider: 'v8' }", None, ()),
+        (
+            "{ provider: 'custom', customProviderModule: './provider' }",
+            "unsupported-runner-config",
+            (),
+        ),
+    ],
+)
+def test_vitest_coverage_is_an_invocation_effect(
+    tmp_path: Path, coverage: str, reason: str | None, native: tuple[str, ...]
+) -> None:
+    universe = _fixture(
+        tmp_path,
+        {
+            "vitest.config.ts": f"""
+                import {{ defineConfig }} from 'vitest/config';
+                export default defineConfig({{ test: {{ coverage: {coverage} }} }});
+            """,
+            "example.test.ts": "export {};",
+        },
+    )
+    (profile,) = _discover(universe, "")
+    assert profile.incomplete_reason == reason
+    assert profile.native_reasons == native

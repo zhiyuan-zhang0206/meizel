@@ -89,7 +89,10 @@ export function project(ts, input) {
       const parsed = readConfig(absolute(config));
       const references = parsed.references.map(relative);
       if (references.some(ref => !tracked.has(ref))) throw new Error('missing project reference');
-      validProjects.set(config, {sources: [...parsed.sources].map(relative).filter(file => tracked.has(file)), references, inputs: parsed.inputs});
+      const base = parsed.options.baseUrl ?? parsed.options.pathsBasePath ?? path.dirname(absolute(config));
+      const aliases = Object.entries(parsed.options.paths ?? {}).map(([pattern, targets]) =>
+        [pattern, targets.map(target => relative(path.resolve(base, target)))]);
+      validProjects.set(config, {sources: [...parsed.sources].map(relative).filter(file => tracked.has(file)), references, inputs: parsed.inputs, aliases});
     } catch {
       projectErrors.add(config);
     }
@@ -247,9 +250,12 @@ export function project(ts, input) {
           directories.has(path.resolve(options.baseUrl, clean.split('/')[0])));
       });
   }
-  const urlDirectory = (specifier, importer) => directories.has(
-    path.resolve(path.dirname(importer), cleanSpecifier(specifier)),
-  );
+  const urlDirectory = (specifier, importer) => {
+    const clean = cleanSpecifier(specifier);
+    const target = path.resolve(path.dirname(importer), clean);
+    // A slash-terminated URL identifies a directory even before its build creates it.
+    return inside(target) && (clean.endsWith('/') || directories.has(target));
+  };
   function dependencyTargets(specifier, importer) {
     const clean = cleanSpecifier(specifier);
     const optionsSet = dependencyOptions(importer);

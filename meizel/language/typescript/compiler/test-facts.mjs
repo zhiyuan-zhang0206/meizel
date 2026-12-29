@@ -1,9 +1,5 @@
 // Source facts are deliberately independent of the package and runner profile that use them.
 const PLAYWRIGHT = new Set(['@playwright/test', 'playwright/test']);
-const CONFIG_RUNNERS = new Map([
-  ['vitest/config', 'vitest'], ['vite', 'vite'],
-  ...[...PLAYWRIGHT].map(name => [name, 'playwright']),
-]);
 const REGISTRATIONS = new Set(['test', 'it', 'describe', 'suite', 'bench']);
 const MODIFIERS = new Map([
   ['skip', 'test-skip'], ['skipIf', 'test-skip'], ['runIf', 'test-skip'],
@@ -26,7 +22,6 @@ const NETWORK_MODULES = new Set([
   'undici', 'node-fetch', 'ws', 'axios',
 ]);
 const NETWORK_GLOBALS = new Set(['fetch', 'WebSocket', 'XMLHttpRequest', 'EventSource']);
-const BUILTIN_VITEST_EXCLUDES = ['**/node_modules/**', '**/.git/**'];
 
 export function testFacts(ts, tree, checker) {
   const declarations = new Map();
@@ -35,10 +30,11 @@ export function testFacts(ts, tree, checker) {
   const sourceInputs = new Set();
   const cwdInputs = new Set();
   let runner = null;
-  let configRunner = null;
-  let configOptions = null;
   const symbol = id => checker.getSymbolAtLocation(id);
-  const local = id => symbol(id)?.declarations?.some(decl => !decl.getSourceFile().isDeclarationFile);
+  // A program's implicit JavaScript globals can merge across files. Only actual lexical
+  // declarations in this source shadow a runtime global for the per-file scanner.
+  const local = id => !tree.isDeclarationFile && symbol(id)?.declarations?.some(decl =>
+    decl.getSourceFile() === tree && !ts.isIdentifier(decl));
   for (const node of tree.statements) {
     if (!ts.isImportDeclaration(node) || !ts.isStringLiteralLike(node.moduleSpecifier) || node.importClause?.isTypeOnly) continue;
     const module = node.moduleSpecifier.text;
@@ -232,59 +228,9 @@ export function testFacts(ts, tree, checker) {
   visit(tree);
   if (runner === 'playwright') native.add('playwright');
 
-  function staticValue(expr) {
-    expr = inner(expr);
-    const text = literal(expr);
-    if (text !== null) return text;
-    switch (expr.kind) {
-      case ts.SyntaxKind.TrueKeyword: return true;
-      case ts.SyntaxKind.FalseKeyword: return false;
-      case ts.SyntaxKind.NumericLiteral: return Number(expr.text);
-    }
-    const imported = binding(expr);
-    if (imported?.module === 'vitest/config' && imported.member === 'configDefaults.exclude') {
-      return BUILTIN_VITEST_EXCLUDES;
-    }
-    if (ts.isObjectLiteralExpression(expr)) {
-      const options = Object.create(null);
-      for (const entry of expr.properties) {
-        if (!ts.isPropertyAssignment(entry) || !ts.isIdentifier(entry.name) && !ts.isStringLiteral(entry.name)
-          || entry.name.text.startsWith('$') || entry.name.text === '__proto__') return null;
-        options[entry.name.text] = staticValue(entry.initializer);
-      }
-      return options;
-    }
-    if (ts.isArrayLiteralExpression(expr)) {
-      const values = [];
-      for (const entry of expr.elements) {
-        if (ts.isSpreadElement(entry)) {
-          const imported = binding(entry.expression);
-          if (imported?.module !== 'vitest/config' || imported.member !== 'configDefaults.exclude') return null;
-          values.push(...BUILTIN_VITEST_EXCLUDES);
-        } else values.push(staticValue(entry));
-      }
-      return values;
-    }
-    const path = ts.isCallExpression(expr) && pathArgument(expr);
-    return path && path.base === 'source' ? {$configPath: path.path} : null;
-  }
-  const exported = tree.statements.find(statement => ts.isExportAssignment(statement) && !statement.isExportEquals);
-  if (exported) {
-    let expr = inner(exported.expression);
-    if (ts.isCallExpression(expr)) {
-      const callee = binding(expr.expression);
-      if (callee?.member === 'defineConfig') configRunner = CONFIG_RUNNERS.get(callee.module) ?? null;
-      expr = configRunner && expr.arguments.length === 1 ? inner(expr.arguments[0]) : null;
-    }
-    if (expr && ts.isObjectLiteralExpression(expr) && tree.statements.every(statement =>
-      statement === exported || ts.isInterfaceDeclaration(statement) || ts.isTypeAliasDeclaration(statement)
-      || ts.isEmptyStatement(statement) || ts.isImportDeclaration(statement)
-        && (statement.importClause?.isTypeOnly || ['path', 'node:path'].includes(literal(statement.moduleSpecifier))
-          || CONFIG_RUNNERS.has(literal(statement.moduleSpecifier))))) configOptions = staticValue(expr);
-  }
   return {
     runner, native_reasons: [...native].sort(), source_inputs: [...sourceInputs].sort(),
-    cwd_inputs: [...cwdInputs].sort(), opaque_inputs: [...opaque].sort(), config_runner: configRunner,
-    config_options: configOptions,
+    cwd_inputs: [...cwdInputs].sort(), opaque_inputs: [...opaque].sort(), config_runner: null,
+    config_options: null,
   };
 }

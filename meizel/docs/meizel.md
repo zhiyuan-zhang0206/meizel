@@ -195,6 +195,13 @@ profile, including imported code and declared runtime contracts. A dynamic
 TypeScript import makes its consumers unbounded within its package and
 workspace dependency inputs. Other tests keep their individually proven inputs.
 
+Configuration inputs are analyzed statically. A validated runner config and
+its imported configuration files invalidate its tests when edited. Test-body
+effects follow executable inputs such as test helpers and setup files.
+Shared sources can resolve aliases and public assets in the context of each
+consuming project or runner. Playwright discovery reads the project and
+lifecycle paths while the runner evaluates its runtime options.
+
 A v2 cache plan describes one pytest or Vitest invocation. A runner's collected
 file inventory is the authority on membership. Run collection with the same
 package, config, profile, arguments and environment as execution. Supply the

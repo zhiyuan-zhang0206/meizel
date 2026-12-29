@@ -3230,10 +3230,24 @@ fn discover_collectable(
 pub(crate) fn python_test_inputs(
     universe: &Universe,
     use_cache: bool,
+    digests: Option<&BTreeMap<String, String>>,
+    tracked: &BTreeSet<&str>,
 ) -> Result<crate::test_dependencies::PythonTestInputs, String> {
     use crate::test_dependencies::{PythonSourceInputs, PythonTestInputs, RunnerProfile};
     let scanner = fallback_scanner_digest(&universe.root);
-    let mut state = load_test_graph_state(universe, &scanner, None, use_cache)?;
+    let digests = digests.map(|values| {
+        values
+            .iter()
+            .filter(|(path, token)| {
+                token.starts_with("raw:")
+                    && (tracked.contains(path.as_str())
+                        || path.ends_with(".py")
+                        || is_test_config_file(path))
+            })
+            .map(|(path, value)| (path.clone(), value.clone()))
+            .collect()
+    });
+    let mut state = load_test_graph_state(universe, &scanner, digests, use_cache)?;
     let checkout = &mut state.checkout;
     let mut packages = BTreeSet::from([String::new()]);
     for path in &universe.files_sorted {
@@ -3306,6 +3320,8 @@ pub(crate) fn python_test_inputs(
             inputs,
             incomplete_reason: None,
             native_reasons: Vec::new(),
+            aliases: Vec::new(),
+            config_sources: Vec::new(),
         });
     }
     checkout.collectable = all_tests;
@@ -3325,12 +3341,13 @@ pub(crate) fn python_test_inputs(
             forbidden.insert(test.clone(), format!("marker:{marker}"));
         }
     }
-    let closures = input_closures(checkout, &state.facts);
+    let (closure_groups, unbounded) = input_closure_groups(checkout, &state.facts);
     Ok(PythonTestInputs {
         profiles,
         native_reasons,
         forbidden,
-        closures,
+        closure_groups,
+        unbounded,
         sources: state
             .facts
             .into_iter()
@@ -3672,19 +3689,21 @@ fn load_test_graph_state(
         }
     }
     if !misses.is_empty() {
-        let scanned: Result<Vec<(String, String, RawFileTestFacts, String)>, String> = misses
-            .par_iter()
+        let scanned: Result<Vec<_>, String> = misses
+            .into_par_iter()
             .map(|(rel, ckey)| {
-                let src = read_text_at(&universe.root, rel)?;
-                let facts = scan_raw_test_facts(rel, &src, &graph.pytester_native_tokens);
-                let encoded = encode_raw_facts(&facts);
-                Ok((rel.clone(), ckey.clone(), facts, encoded))
+                let src = read_text_at(&universe.root, &rel)?;
+                let facts = scan_raw_test_facts(&rel, &src, &graph.pytester_native_tokens);
+                let encoded = use_cache.then(|| encode_raw_facts(&facts));
+                Ok((rel, ckey, facts, encoded))
             })
             .collect();
         let mut updates = BTreeMap::new();
         for (rel, ckey, facts, encoded) in scanned? {
+            if let Some(encoded) = encoded {
+                updates.insert(ckey, encoded);
+            }
             raw_map.insert(rel, facts);
-            updates.insert(ckey, encoded);
         }
         cache_put_many(universe, &updates);
     }
@@ -4203,23 +4222,23 @@ fn tree_scan_pins(
     out
 }
 
-fn runtime_consumers_for_path(
+fn runtime_consumers_for_path<'a>(
     path: &str,
-    reverse: &BTreeMap<String, BTreeSet<String>>,
-) -> BTreeSet<String> {
+    reverse: &'a BTreeMap<String, BTreeSet<String>>,
+) -> BTreeSet<&'a str> {
     let mut found = BTreeSet::new();
     if let Some(hits) = reverse.get(path) {
-        found.extend(hits.iter().cloned());
+        found.extend(hits.iter().map(String::as_str));
     }
     let mut curr = rpartition_slash(path).0;
     while !curr.is_empty() {
         if let Some(hits) = reverse.get(curr) {
-            found.extend(hits.iter().cloned());
+            found.extend(hits.iter().map(String::as_str));
         }
         curr = rpartition_slash(curr).0;
     }
     if let Some(hits) = reverse.get("") {
-        found.extend(hits.iter().cloned());
+        found.extend(hits.iter().map(String::as_str));
     }
     found
 }
@@ -4253,12 +4272,11 @@ fn is_global_path(path: &str, checkout: &TestCheckout) -> bool {
         || starts_with_any(path, &checkout.graph.global_prefixes)
 }
 
-fn package_local_tests(
+fn package_local_tests<'a>(
     path: &str,
     test_dirs: &BTreeSet<String>,
-    collectable: &BTreeSet<String>,
-    include_root_tests: bool,
-) -> BTreeSet<String> {
+    collectable: &'a BTreeSet<String>,
+) -> BTreeSet<&'a str> {
     let mut directory = rpartition_slash(path).0;
     while !directory.is_empty() {
         let tests_dir = if rpartition_slash(directory).1 == "tests" {
@@ -4269,18 +4287,18 @@ fn package_local_tests(
         if test_dirs.contains(&tests_dir) {
             let prefix = format!("{tests_dir}/");
             return collectable
-                .iter()
-                .filter(|t| t.starts_with(&prefix))
-                .cloned()
+                .range(prefix.clone()..)
+                .take_while(|t| t.starts_with(&prefix))
+                .map(String::as_str)
                 .collect();
         }
         directory = rpartition_slash(directory).0;
     }
-    if include_root_tests && test_dirs.contains("tests") {
+    if test_dirs.contains("tests") {
         return collectable
-            .iter()
-            .filter(|t| t.starts_with("tests/"))
-            .cloned()
+            .range("tests/".to_owned()..)
+            .take_while(|t| t.starts_with("tests/"))
+            .map(String::as_str)
             .collect();
     }
     BTreeSet::new()
@@ -4349,32 +4367,32 @@ fn collect_tainted_and_diagnostics(
     (tainted, diagnostics)
 }
 
-fn select_for_one_path(
+fn select_for_one_path<'a>(
     path: &str,
-    checkout: &TestCheckout,
-    reverse: &BTreeMap<String, BTreeSet<String>>,
-) -> BTreeSet<String> {
+    checkout: &'a TestCheckout,
+    reverse: &'a BTreeMap<String, BTreeSet<String>>,
+) -> BTreeSet<&'a str> {
     let mut runtime_hits = runtime_consumers_for_path(path, reverse);
     if path.ends_with("/conftest.py") {
         let prefix = format!("{}/", rpartition_slash(path).0);
-        for t in &checkout.collectable {
-            if t.starts_with(&prefix) {
-                runtime_hits.insert(t.clone());
-            }
-        }
+        runtime_hits.extend(
+            checkout
+                .collectable
+                .range(prefix.clone()..)
+                .take_while(|test| test.starts_with(&prefix))
+                .map(String::as_str),
+        );
         return runtime_hits;
     }
-    if checkout.collectable.contains(path) {
-        runtime_hits.insert(path.to_string());
+    if let Some(test) = checkout.collectable.get(path) {
+        runtime_hits.insert(test.as_str());
         return runtime_hits;
     }
-    let local_hits = package_local_tests(path, &checkout.test_dirs, &checkout.collectable, false);
-    let owner_hits = if local_hits.is_empty() {
-        package_local_tests(path, &checkout.test_dirs, &checkout.collectable, true)
-    } else {
-        local_hits
-    };
-    runtime_hits.extend(owner_hits);
+    runtime_hits.extend(package_local_tests(
+        path,
+        &checkout.test_dirs,
+        &checkout.collectable,
+    ));
     runtime_hits
 }
 
@@ -4467,7 +4485,11 @@ fn select_impacted_tests(
                 diagnostics: out,
             };
         }
-        selected.extend(select_for_one_path(path, checkout, &reverse));
+        selected.extend(
+            select_for_one_path(path, checkout, &reverse)
+                .into_iter()
+                .map(str::to_owned),
+        );
     }
 
     let pins = tree_scan_pins(&checkout.collectable, facts_by_file, &graph.tree_scan_pins);
@@ -4514,27 +4536,24 @@ fn global_imports<'a>(
     seen
 }
 
-fn input_closures(
+fn input_closure_groups(
     checkout: &TestCheckout,
     facts_by_file: &BTreeMap<String, FileTestFacts>,
-) -> BTreeMap<String, InputClosure> {
-    let all_arc = std::sync::Arc::clone(&checkout.all_files);
+) -> (
+    crate::test_dependencies::PythonClosureGroups,
+    BTreeMap<String, String>,
+) {
     let (edges, missing_scopes) = match build_runtime_edges(checkout, facts_by_file) {
         RuntimeEdgesResult::Edges(e, m) => (e, m),
         RuntimeEdgesResult::Full(sel) => {
-            return checkout
-                .collectable
-                .iter()
-                .map(|t| {
-                    (
-                        t.clone(),
-                        InputClosure {
-                            files: std::sync::Arc::clone(&all_arc),
-                            unbounded: Some(sel.reason.clone()),
-                        },
-                    )
-                })
-                .collect();
+            return (
+                Vec::new(),
+                checkout
+                    .collectable
+                    .iter()
+                    .map(|test| (test.clone(), sel.reason.clone()))
+                    .collect(),
+            );
         }
     };
     let reverse = propagate_test_consumers(&edges, &checkout.collectable);
@@ -4595,17 +4614,19 @@ fn input_closures(
     }
 
     let graph = &checkout.graph;
-    let mut bounded: BTreeMap<String, BTreeSet<String>> = checkout
+    let bounded: Vec<_> = checkout
         .collectable
         .iter()
-        .map(|t| (t.clone(), BTreeSet::new()))
+        .filter(|test| !unbounded.contains_key(*test))
+        .map(String::as_str)
         .collect();
+    let mut groups = BTreeMap::<Vec<&str>, Vec<String>>::new();
     for path in checkout.all_files.iter() {
         if starts_with_any(path, &graph.excluded_prefixes) {
             continue;
         }
         let impacted = if is_global_path(path, checkout) {
-            checkout.collectable.clone()
+            bounded.clone()
         } else if is_frontend_only_path(path, graph)
             || (is_doc_only_path(path, graph)
                 && runtime_consumers_for_path(path, &reverse).is_empty())
@@ -4613,40 +4634,21 @@ fn input_closures(
             continue;
         } else {
             select_for_one_path(path, checkout, &reverse)
-                .intersection(&checkout.collectable)
-                .cloned()
+                .into_iter()
+                .filter(|test| !unbounded.contains_key(*test))
                 .collect()
         };
-        for test in impacted {
-            if let Some(set) = bounded.get_mut(&test) {
-                set.insert(path.clone());
-            }
+        if !impacted.is_empty() {
+            groups.entry(impacted).or_default().push(path.clone());
         }
     }
-
-    bounded
+    let groups = groups
         .into_iter()
-        .map(|(test, files)| {
-            if let Some(reason) = unbounded.remove(&test) {
-                (
-                    test,
-                    InputClosure {
-                        files: std::sync::Arc::clone(&all_arc),
-                        unbounded: Some(reason),
-                    },
-                )
-            } else {
-                (
-                    test,
-                    InputClosure {
-                        files: std::sync::Arc::new(files),
-                        unbounded: None,
-                    },
-                )
-            }
-        })
-        .collect()
+        .map(|(tests, files)| (files, tests.into_iter().map(str::to_owned).collect()))
+        .collect();
+    (groups, unbounded)
 }
+
 struct CachePolicy {
     uncacheable_markers: BTreeSet<String>,
     unknown_external_unsafe: bool,

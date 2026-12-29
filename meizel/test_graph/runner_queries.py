@@ -10,7 +10,7 @@ from dataclasses import dataclass, replace
 from meizel.graph.model import MeizelError
 from meizel.graph.universe import Universe, parent_of
 from meizel.test_graph.cache_key import CachePolicy
-from meizel.test_graph.closure import InputClosure, input_closures
+from meizel.test_graph.closure import InputClosure, input_closure_groups
 from meizel.test_graph.dependencies import (
     Consumption,
     DependencyReaders,
@@ -137,9 +137,8 @@ def python_test_inputs(universe: Universe, state: TestGraphState) -> PythonTestI
         raw = state.facts.get(test)
         if raw is not None and (markers := sorted(set(raw.markers) & policy.uncacheable_markers)):
             forbidden[test] = f"marker:{markers[0]}"
-    return PythonTestInputs(
-        tuple(profiles), reasons, forbidden, input_closures(suite, state.facts), state.facts
-    )
+    groups, unbounded = input_closure_groups(suite, state.facts)
+    return PythonTestInputs(tuple(profiles), reasons, forbidden, groups, unbounded, state.facts)
 
 
 def _is_profile_enabled(profile: RunnerProfile, languages: set[str]) -> bool:
@@ -183,15 +182,21 @@ def query_tests(
                 profile.config or profile.package or ".", profile.incomplete_reason, profile.package
             )
     listed = tests | {runner_profile_node(profile) for profile in profiles} if listing else set()
-    affected, scopes, global_change, diagnostics = affected_paths(graph, query.changed, listed)
+    affected, scopes, global_change, diagnostics = affected_paths(
+        graph, query.changed, listed, include_affected=not listing
+    )
     # Dynamic imports already consume every admitted input in their package scope.
-    opaque = graph.consumers_of(
-        {
-            path
-            for path, reason in head_view.opaque.items()
-            if not reason.startswith("dynamic-import:")
-        },
-        include_dynamic=False,
+    opaque = (
+        set()
+        if listing
+        else graph.consumers_of(
+            {
+                path
+                for path, reason in head_view.opaque.items()
+                if not reason.startswith("dynamic-import:")
+            },
+            include_dynamic=False,
+        )
     )
     inherited = _inherited_native_reasons(graph, head_view)
     native: dict[str, str] = {}

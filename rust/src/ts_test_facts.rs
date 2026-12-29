@@ -4,7 +4,10 @@ use oxc_semantic::{Semantic, SymbolId};
 use oxc_span::{GetSpan, Span};
 use oxc_syntax::node::NodeId;
 use serde::{Deserialize, Deserializer, Serialize, de};
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
+
+#[path = "ts_runner_config_facts.rs"]
+mod config_facts;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -26,7 +29,9 @@ pub(crate) struct SourceTestFacts {
     pub opaque_inputs: Vec<&'static str>,
     #[serde(default, deserialize_with = "read_runner")]
     pub config_runner: Option<RunnerName>,
-    pub config_options: Option<Map<String, Value>>,
+    pub config_options: Option<Value>,
+    pub config_imports: Vec<String>,
+    pub config_runtime_safe: bool,
 }
 
 fn read_runner<'de, D: Deserializer<'de>>(decoder: D) -> Result<Option<&'static str>, D::Error> {
@@ -392,120 +397,6 @@ impl<'a> Scanner<'a, '_> {
             }
         }
     }
-
-    fn static_value(&self, expr: &Expression<'a>) -> Value {
-        let expr = expr.get_inner_expression();
-        if let Some(value) = literal(expr) {
-            return json!(value);
-        }
-        if self.binding(expr).is_some_and(|(module, name)| {
-            module == "vitest/config" && name == "configDefaults.exclude"
-        }) {
-            return json!(VITEST_EXCLUDES);
-        }
-        match expr {
-            Expression::BooleanLiteral(value) => json!(value.value),
-            Expression::NumericLiteral(value) => json!(value.value),
-            Expression::ObjectExpression(object) => {
-                let mut options = Map::new();
-                for entry in &object.properties {
-                    let ObjectPropertyKind::ObjectProperty(entry) = entry else {
-                        return Value::Null;
-                    };
-                    if entry.computed
-                        || entry.method
-                        || entry.shorthand
-                        || entry.kind != PropertyKind::Init
-                    {
-                        return Value::Null;
-                    }
-                    let name = match &entry.key {
-                        PropertyKey::StaticIdentifier(name) => name.name.as_str(),
-                        PropertyKey::StringLiteral(text) => text.value.as_str(),
-                        _ => return Value::Null,
-                    };
-                    if name.starts_with('$') || name == "__proto__" {
-                        return Value::Null;
-                    }
-                    options.insert(name.to_owned(), self.static_value(&entry.value));
-                }
-                Value::Object(options)
-            }
-            Expression::ArrayExpression(array) => {
-                let mut options = Vec::new();
-                for entry in &array.elements {
-                    if let ArrayExpressionElement::SpreadElement(spread) = entry {
-                        if !self
-                            .binding(&spread.argument)
-                            .is_some_and(|(module, name)| {
-                                module == "vitest/config" && name == "configDefaults.exclude"
-                            })
-                        {
-                            return Value::Null;
-                        }
-                        options.extend(VITEST_EXCLUDES.map(|pattern| json!(pattern)));
-                    } else {
-                        options.push(
-                            entry
-                                .as_expression()
-                                .map_or(Value::Null, |expr| self.static_value(expr)),
-                        );
-                    }
-                }
-                Value::Array(options)
-            }
-            Expression::CallExpression(_) => self
-                .path(expr, &mut BTreeSet::new())
-                .filter(|(source, _)| *source)
-                .map_or(Value::Null, |(_, path)| json!({"$configPath": path})),
-            _ => Value::Null,
-        }
-    }
-
-    fn config(&self, program: &'a Program<'a>, facts: &mut SourceTestFacts) {
-        let Some(exported) = program.body.iter().find_map(|stmt| match stmt {
-            Statement::ExportDefaultDeclaration(export) => export.declaration.as_expression(),
-            _ => None,
-        }) else {
-            return;
-        };
-        let mut expr = exported.get_inner_expression();
-        if let Expression::CallExpression(call) = expr {
-            facts.config_runner = self.binding(&call.callee).and_then(|(module, name)| {
-                if name != "defineConfig" {
-                    return None;
-                }
-                config_runner(module)
-            });
-            if facts.config_runner.is_none() || call.arguments.len() != 1 {
-                return;
-            }
-            let Some(arg) = call.arguments.first().and_then(Argument::as_expression) else {
-                return;
-            };
-            expr = arg.get_inner_expression();
-        }
-        if matches!(expr, Expression::ObjectExpression(_))
-            && program.body.iter().all(|stmt| match stmt {
-                Statement::ImportDeclaration(import) => {
-                    let module = import.source.value.as_str();
-                    import.import_kind.is_type()
-                        || matches!(module, "path" | "node:path")
-                        || config_runner(module).is_some()
-                }
-                _ => matches!(
-                    stmt,
-                    Statement::ExportDefaultDeclaration(_)
-                        | Statement::TSInterfaceDeclaration(_)
-                        | Statement::TSTypeAliasDeclaration(_)
-                        | Statement::EmptyStatement(_)
-                ),
-            })
-            && let Value::Object(options) = self.static_value(expr)
-        {
-            facts.config_options = Some(options);
-        }
-    }
 }
 
 pub(super) fn scan_test_facts<'a>(
@@ -638,7 +529,7 @@ pub(super) fn scan_test_facts<'a>(
     if facts.runner == Some("playwright") {
         facts.native_reasons.push("playwright");
     }
-    scanner.config(program, &mut facts);
+    config_facts::extract(&scanner, program, &mut facts);
     facts.native_reasons.sort_unstable();
     facts.native_reasons.dedup();
     facts.opaque_inputs.sort_unstable();

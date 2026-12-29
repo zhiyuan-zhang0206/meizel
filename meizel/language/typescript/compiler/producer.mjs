@@ -6,6 +6,7 @@ import {project} from './project.mjs';
 import {imports} from './imports.mjs';
 import {restricted} from './restricted.mjs';
 import {semantics} from './semantics.mjs';
+import {encodeConfigExpression, runnerConfigReader} from './runner-config.mjs';
 import {testFacts} from './test-facts.mjs';
 
 function main() {
@@ -75,6 +76,7 @@ function sourceDependencies(tree, context, includeTests, cacheRaw) {
 function produceDependencies(input, context) {
   const sources = {};
   const independentSources = Object.create(null);
+  const configFacts = input.include_tests ? runnerConfigReader(ts, context) : null;
   for (const name of Object.keys(input.sources)) {
     const absolute = context.absolute(name);
     const tree = context.program.getSourceFile(absolute);
@@ -96,7 +98,9 @@ function produceDependencies(input, context) {
     }
     const config = context.owningConfig(absolute);
     sources[name] = {
-      ...(input.include_tests ? {runner_facts: facts.runner_facts} : {}),
+      ...(configFacts ? {runner_facts: {
+        ...facts.runner_facts, config_runner: null, config_options: null, ...configFacts(tree),
+      }} : {}),
       imports: [...directoryUrls, ...[...specifiers].map(spec =>
         [spec, context.dependencyTargets(spec, absolute), context.localSpecifier(spec, absolute)])],
       dynamic: facts.dynamic,
@@ -106,6 +110,6 @@ function produceDependencies(input, context) {
   process.stdout.write(JSON.stringify({
     sources, projects: Object.fromEntries(context.projects), invalid_projects: [...context.projectErrors],
     independent_sources: independentSources,
-  }) + '\n');
+  }, encodeConfigExpression) + '\n');
 }
 try { main(); } catch (error) { console.error(String(error)); process.exitCode = 1; }
