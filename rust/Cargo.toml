@@ -1,6 +1,6 @@
 [package]
 name = "meizel-rs"
-version = "0.18.0"
+version = "0.18.1"
 edition = "2024"
 default-run = "meizel-rs"
 rust-version = "1.95"
