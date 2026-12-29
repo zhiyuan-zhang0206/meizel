@@ -174,6 +174,12 @@ declared under `[sections]` ([the policy file](checker/policy/policy.md)).
 
 ## Test selection and result cache
 
+The supported Python dependency toolchain is uv. A Python project is discovered
+from `pyproject.toml`, and `uv.lock` provides the dependency pins. A
+`pytest.ini` configures pytest within a project or at the repository root.
+For TypeScript and JavaScript, pnpm uses `package.json` for packages,
+`pnpm-workspace.yaml` for workspace membership, and `pnpm-lock.yaml` for pins.
+
 Use `meizel tests --lang typescript --changed ... --json` to select Vitest and
 Playwright files. Python remains the default. `--lang all` selects both
 languages, and `--lane` filters the result. Supply both names of a rename and a

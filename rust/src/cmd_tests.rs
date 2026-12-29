@@ -3237,9 +3237,7 @@ pub(crate) fn python_test_inputs(
     let mut packages = BTreeSet::from([String::new()]);
     for path in &universe.files_sorted {
         let name = path.rsplit('/').next().unwrap_or(path);
-        if matches!(name, "pytest.ini" | "pyproject.toml" | "uv.lock")
-            || (name.starts_with("requirements") && name.ends_with(".txt"))
-        {
+        if name == "pyproject.toml" {
             packages.insert(crate::model::parent_of(path).to_owned());
         }
     }

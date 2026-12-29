@@ -96,10 +96,7 @@ def python_test_inputs(universe: Universe, state: TestGraphState) -> PythonTestI
     checkout = state.checkout
     candidates = candidate_test_files(checkout.python_files, checkout.graph.excluded_prefixes)
     packages = {
-        parent_of(p)
-        for p in universe.files
-        if p.rsplit("/", 1)[-1] in {"pytest.ini", "pyproject.toml", "uv.lock"}
-        or (p.rsplit("/", 1)[-1].startswith("requirements") and p.endswith(".txt"))
+        parent_of(p) for p in universe.files if p.rsplit("/", 1)[-1] == "pyproject.toml"
     } | {""}
     grouped: dict[str, list[str]] = defaultdict(list)
     for path in candidates:

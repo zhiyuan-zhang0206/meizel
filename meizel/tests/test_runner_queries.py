@@ -27,11 +27,11 @@ FILES = {
     "apps/a/src/value.ts": "export const value = 42;",
     "apps/a/src/value.test.ts": 'import {test} from "vitest"; import {value} from "./value"; test("value", () => value);',
     "apps/b/package.json": '{"name":"b","devDependencies":{"vitest":"5.0.0"}}',
-    "apps/b/package-lock.json": "{}",
+    "apps/b/pnpm-lock.yaml": 'lockfileVersion: "9.0"\n',
     "apps/b/tsconfig.json": "{}",
     "apps/b/value.test.ts": 'import {test} from "vitest"; test("other", () => {});',
-    "apps/c/package.json": '{"name":"c","dependencies":{"@app/a":"workspace:*","vitest":"5.0.0"}}',
-    "apps/c/package-lock.json": "{}",
+    "apps/c/package.json": '{"name":"c","dependencies":{"@app/a":"link:../a","vitest":"5.0.0"}}',
+    "apps/c/pnpm-lock.yaml": 'lockfileVersion: "9.0"\n',
     "apps/c/tsconfig.json": "{}",
     "apps/c/consumer.test.ts": 'import {test} from "vitest"; import {value} from "@app/a"; test("consumer", () => value);',
     "apps/c/skipped.test.ts": 'import {test as spec} from "vitest"; spec.skip("skipped", () => {});',
@@ -39,7 +39,8 @@ FILES = {
     "python/api/uv.lock": "version = 1\n",
     "python/api/tests/test_contract.py": "def test_value():\n    assert True\n",
     "python/cli/pytest.ini": "[pytest]\n",
-    "python/cli/requirements-dev.txt": "pytest\n",
+    "python/cli/pyproject.toml": '[project]\nname="cli"\nversion="1.0"\n',
+    "python/cli/uv.lock": "version = 1\n",
     "python/cli/test_cli.py": "def test_cli():\n    assert True\n",
     "e2e/browser.spec.ts": 'import {test} from "@playwright/test"; test("browser", () => {});',
     "e2e/playwright.config.ts": 'import {defineConfig} from "@playwright/test"; export default defineConfig({});',
@@ -93,7 +94,7 @@ def test_selection_crosses_contracts_and_keeps_independent_lock_domains(
         "all",
         "--json",
         "--changed",
-        "python/cli/requirements-dev.txt",
+        "python/cli/uv.lock",
     )
     assert other["tests"] == ["python/cli/test_cli.py"]
     native = output(root, capsys, "tests", "--lang", "typescript", "--json", "--lane", "native")
@@ -145,9 +146,7 @@ def test_vitest_plan_records_only_proven_complete_passes(
         "apps/b",
         "--runner-arg=run",
     ]
-    evidence = plan_evidence(
-        tmp_path, "vitest", "apps/b", None, [test], ["apps/b/package-lock.json"]
-    )
+    evidence = plan_evidence(tmp_path, "vitest", "apps/b", None, [test], ["apps/b/pnpm-lock.yaml"])
     initial = output(root, capsys, *plan_args, *evidence)
     assert initial["decision"] == "SELECTED"
     assert initial["run"] == [test]
@@ -201,7 +200,7 @@ def test_vitest_plan_records_only_proven_complete_passes(
     assert unchanged["keys"] == initial["keys"]
     assert unchanged["skippable"] == [test]
     assert unchanged["snapshot"] != initial["snapshot"]
-    write(root, {"apps/b/package-lock.json": '{"lockfileVersion":3}'})
+    write(root, {"apps/b/pnpm-lock.yaml": 'lockfileVersion: "9.0"\n# updated'})
     assert output(root, capsys, *plan_args, *evidence)["skippable"] == []
 
 
@@ -372,7 +371,7 @@ def test_runner_cli_bytes_match_the_native_engine(
     root = make_repo(FILES)
     commit(root)
     evidence = plan_evidence(
-        tmp_path, "vitest", "apps/b", None, ["apps/b/value.test.ts"], ["apps/b/package-lock.json"]
+        tmp_path, "vitest", "apps/b", None, ["apps/b/value.test.ts"], ["apps/b/pnpm-lock.yaml"]
     )
     for args in (
         ("tests", "--lang", "all", "--json", "--changed", "db/001.sql"),

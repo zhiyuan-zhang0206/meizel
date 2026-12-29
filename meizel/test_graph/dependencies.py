@@ -36,8 +36,9 @@ __all__ = [
 ]
 
 
-_TS_LOCKS = ("pnpm-lock.yaml", "package-lock.json", "npm-shrinkwrap.json")
-_PY_PINS = ("pyproject.toml", "pytest.ini", "uv.lock", "setup.cfg", "setup.py", ".python-version")
+_PNPM_LOCK = "pnpm-lock.yaml"
+_PNPM_WORKSPACE = "pnpm-workspace.yaml"
+_PY_PINS = ("pyproject.toml", "uv.lock", "pytest.ini", ".python-version")
 _TS_DEPENDENCIES = ("dependencies", "devDependencies", "peerDependencies", "optionalDependencies")
 _GLOBAL_FILES = frozenset({POLICY, "meizel.toml"})
 _GLOBAL_PREFIXES = (".github/workflows/", ".github/actions/")
@@ -87,7 +88,6 @@ _NODE_BUILTINS = frozenset(
     ]
 )
 _CSS_IMPORT = re.compile(r"""@import\s+["']([^"']+)["']|url\(\s*["']?([^"'\s)]+)""")
-_REQUIREMENT_OPTION = re.compile(r"^(-r|--requirement|-c|--constraint|-e|--editable)(?:\s+|=)(.+)$")
 
 
 SOURCE_EXTENSIONS = (".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs")
@@ -252,11 +252,6 @@ def _attach_runner_inputs(graph: Consumption, profiles: Iterable[RunnerProfile])
                         graph.opaque.setdefault(test, "unresolved-runner-input")
 
 
-def _requirements(path: str) -> bool:
-    name = path.rsplit("/", 1)[-1]
-    return name.startswith("requirements") and name.endswith(".txt")
-
-
 def _package_name(spec: str) -> str:
     return "/".join(spec.split("/")[: 2 if spec.startswith("@") else 1])
 
@@ -324,9 +319,7 @@ class TypeScriptLayout:
     providers: dict[str, set[str]] = field(default_factory=lambda: defaultdict(set))
     installs: dict[str, frozenset[str]] = field(default_factory=dict[str, frozenset[str]])
     patches: dict[str, set[str]] = field(default_factory=lambda: defaultdict(set))
-    workspaces: dict[str, dict[str, tuple[str, ...]]] = field(
-        default_factory=dict[str, dict[str, tuple[str, ...]]]
-    )
+    workspaces: dict[str, tuple[str, ...]] = field(default_factory=dict[str, tuple[str, ...]])
     roots: set[str] = field(default_factory=set[str])
 
     def dependencies(self, package: str) -> dict[str, object]:
@@ -341,25 +334,10 @@ class TypeScriptLayout:
     def installations(self, owner: str) -> set[str]:
         return {
             root
-            for root, manifests in self.workspaces.items()
+            for root, patterns in self.workspaces.items()
             if within(owner, root)
-            and any(
-                root == owner or _within_patterns(owner[len(root) + bool(root) :], patterns)
-                for patterns in manifests.values()
-            )
+            and (root == owner or _within_patterns(owner[len(root) + bool(root) :], patterns))
         }
-
-
-def _npm_members(manifest: Mapping[str, object]) -> tuple[str, ...] | None:
-    patterns = manifest.get("workspaces")
-    if is_mapping(patterns):
-        patterns = patterns.get("packages")
-    if patterns is None:
-        return None
-    members = _strings(patterns)
-    if members is None:
-        raise ValueError("invalid npm workspace packages")
-    return members
 
 
 def _pnpm_importers(text: str) -> frozenset[str]:
@@ -390,19 +368,6 @@ def _pnpm_patches(text: str) -> Iterable[str]:
                 yield path
 
 
-def _read_install(
-    universe: Universe, layout: TypeScriptLayout, path: str, root: str, name: str
-) -> None:
-    if root not in layout.workspaces:
-        return
-    if name == "pnpm-lock.yaml":
-        layout.installs[path] = _pnpm_importers(universe.repo.load_text(path))
-    else:
-        lock = _read_manifest(universe, path)
-        members = lock.get("packages")
-        layout.installs[path] = frozenset(members) if is_mapping(members) else frozenset()
-
-
 def _typescript_layout(universe: Universe, graph: Consumption, policy: Policy) -> TypeScriptLayout:
     layout = TypeScriptLayout()
     explicit = {
@@ -419,32 +384,26 @@ def _typescript_layout(universe: Universe, graph: Consumption, policy: Policy) -
                 package_name = manifest.get("name")
                 if isinstance(package_name, str) and (not explicit or root in explicit):
                     layout.providers[package_name].add(root)
-                members = _npm_members(manifest)
-                if members is not None:
-                    layout.workspaces.setdefault(root, {})[path] = members
                 pnpm = manifest.get("pnpm")
                 patches = pnpm.get("patchedDependencies") if is_mapping(pnpm) else None
                 if is_mapping(patches):
                     layout.patches[root].update(
                         value for value in patches.values() if isinstance(value, str)
                     )
-            elif name == "pnpm-workspace.yaml":
+            elif name == _PNPM_WORKSPACE:
                 text = universe.repo.load_text(path)
-                layout.workspaces.setdefault(root, {})[path] = _pnpm_members(text)
+                layout.workspaces[root] = _pnpm_members(text)
                 layout.patches[root].update(_pnpm_patches(text))
-            elif name in _TS_LOCKS:
+            elif name == _PNPM_LOCK:
                 layout.roots.add(root)
             elif is_project(path):
                 project_roots.add(root)
         except (OSError, UnicodeError, ValueError, MeizelError):
             graph.problem(path, "invalid-typescript-layout", root)
-    for root, manifests in layout.workspaces.items():
+    for root, patterns in layout.workspaces.items():
         layout.roots.add(root)
-        for path, patterns in manifests.items():
-            if any(
-                not p or p.startswith("/") or any(char in p for char in "[]{}\\") for p in patterns
-            ):
-                graph.problem(path, "invalid-typescript-layout", root)
+        if any(not p or p.startswith("/") or any(char in p for char in "[]{}\\") for p in patterns):
+            graph.problem(file_at(root, _PNPM_WORKSPACE), "invalid-typescript-layout", root)
     for root, manifest in layout.packages.items():
         if (
             not root
@@ -461,13 +420,13 @@ def _typescript_layout(universe: Universe, graph: Consumption, policy: Policy) -
         if not any(within(root, package) for package in layout.roots):
             layout.roots.add(root)
     for root in layout.workspaces:
-        for name in _TS_LOCKS:
-            if (path := file_at(root, name)) not in universe.files:
-                continue
-            try:
-                _read_install(universe, layout, path, root, name)
-            except (OSError, UnicodeError, ValueError, MeizelError):
-                graph.problem(path, "invalid-typescript-layout", root)
+        path = file_at(root, _PNPM_LOCK)
+        if path not in universe.files:
+            continue
+        try:
+            layout.installs[path] = _pnpm_importers(universe.repo.load_text(path))
+        except (OSError, UnicodeError, MeizelError):
+            graph.problem(path, "invalid-typescript-layout", root)
     return layout
 
 
@@ -475,26 +434,22 @@ def _package_pins(
     graph: Consumption, universe: Universe, layout: TypeScriptLayout, owner: str
 ) -> None:
     workspaces = layout.installations(owner)
-    local_locks = {file_at(owner, lock) for lock in _TS_LOCKS} & universe.files
-    pins = {file_at(owner, "package.json"), file_at(owner, ".npmrc"), ".npmrc", *local_locks}
+    local_lock = file_at(owner, _PNPM_LOCK)
+    has_local_lock = local_lock in universe.files
+    pins = {file_at(owner, "package.json"), file_at(owner, ".npmrc"), ".npmrc", local_lock}
     for root in workspaces:
-        pins.update(layout.workspaces[root])
-        for lock in _TS_LOCKS:
-            path = file_at(root, lock)
-            if path not in universe.files or root == owner:
-                continue
-            members = layout.installs.get(path, frozenset())
-            relative = owner[len(root) + bool(root) :]
-            if not local_locks or relative in members:
-                pins.update((path, file_at(root, "package.json"), file_at(root, ".npmrc")))
-                if relative not in members:
-                    graph.problem(path, "unverified-workspace-lock", owner)
+        pins.add(file_at(root, _PNPM_WORKSPACE))
+        path = file_at(root, _PNPM_LOCK)
+        if path not in universe.files or root == owner:
+            continue
+        relative = owner[len(root) + bool(root) :]
+        verified = relative in layout.installs.get(path, frozenset())
+        if not has_local_lock or verified:
+            pins.update((path, file_at(root, "package.json"), file_at(root, ".npmrc")))
+            if not verified:
+                graph.problem(path, "unverified-workspace-lock", owner)
     for root in workspaces | {owner}:
-        if (
-            root != owner
-            and local_locks
-            and not any(file_at(root, lock) in pins for lock in _TS_LOCKS)
-        ):
+        if root != owner and has_local_lock and file_at(root, _PNPM_LOCK) not in pins:
             continue
         for patch in layout.patches.get(root, ()):
             target = local_path(root, patch)
@@ -505,7 +460,7 @@ def _package_pins(
     admitted = pins & universe.files
     graph.consumes(scope_node("ts-pins", owner), admitted)
     graph.lockfiles[scope_node("ts-pins", owner)].update(
-        pin for pin in admitted if pin.rsplit("/", 1)[-1] in _TS_LOCKS
+        pin for pin in admitted if pin.rsplit("/", 1)[-1] == _PNPM_LOCK
     )
 
 
@@ -682,35 +637,6 @@ def _add_css(universe: Universe, graph: Consumption, path: str, layout: TypeScri
         graph.problem(path, "invalid-stylesheet", path_owner(path, layout.roots))
 
 
-def _add_requirements(
-    universe: Universe, graph: Consumption, path: str, root: str, seen: set[str]
-) -> None:
-    if path in seen:
-        return
-    seen.add(path)
-    try:
-        lines = universe.repo.load_text(path).splitlines()
-    except (OSError, UnicodeError, MeizelError):
-        graph.problem(path, "invalid-requirements", root)
-        return
-    for line in lines:
-        match = _REQUIREMENT_OPTION.match(line.partition("#")[0].strip())
-        if match is None:
-            continue
-        target = local_path(parent_of(path), match[2].strip().strip("\"'"))
-        if target == ".":
-            target = ""
-        if target is not None and target in universe.files:
-            graph.consumes(path, [target])
-            if match[1] not in ("-e", "--editable"):
-                _add_requirements(universe, graph, target, root, seen)
-        elif target is not None and (target in universe.dirs or not target):
-            graph.consumes(path, [scope_node("py-contents", target)])
-            graph.consumes(path, [scope_node("py-pins", target)])
-        else:
-            graph.problem(path, "unresolved-requirements-input", root)
-
-
 def _add_python(
     universe: Universe,
     graph: Consumption,
@@ -719,14 +645,11 @@ def _add_python(
     readers: DependencyReaders,
 ) -> None:
     paths = universe.files_ending((".py",))
-    pins = {
-        path
-        for path in universe.files
-        if path.rsplit("/", 1)[-1] in _PY_PINS or _requirements(path)
+    roots = {
+        parent_of(path) for path in universe.files if path.rsplit("/", 1)[-1] == "pyproject.toml"
     }
-    roots = {parent_of(path) for path in pins}
+    roots.add("")
     graph.execution_roots.update(roots)
-    requirements_seen: set[str] = set()
     for path in paths:
         graph.output[path] = "python"
         owner = path_owner(path, roots)
@@ -736,20 +659,20 @@ def _add_python(
             conf = file_at(current, "conftest.py")
             if conf in universe.files:
                 graph.consumes(path, [conf])
-            graph.consumes_bytes(scope_node("py-contents", current), [path])
             if not current:
                 break
             current = parent_of(current)
-    for path in pins:
-        root = parent_of(path)
+    for root in roots:
         pin = scope_node("py-pins", root)
-        graph.consumes(pin, [path])
-        if path.rsplit("/", 1)[-1] == "uv.lock":
-            graph.lockfiles[pin].add(path)
-        if _requirements(path):
-            _add_requirements(universe, graph, path, root, requirements_seen)
-        elif path.endswith("pyproject.toml"):
-            _add_uv_workspace(universe, graph, path, roots)
+        graph.consumes(
+            pin, (path for name in _PY_PINS if (path := file_at(root, name)) in universe.files)
+        )
+        lock = file_at(root, "uv.lock")
+        if lock in universe.files:
+            graph.lockfiles[pin].add(lock)
+        project = file_at(root, "pyproject.toml")
+        if project in universe.files:
+            _add_uv_workspace(universe, graph, project, roots)
     reverse = readers.python_edges(universe, changed, jobs)
     if reverse is None:
         graph.problem(".", "invalid-python-source")

@@ -45,15 +45,9 @@ impl<'a> GraphQuery<'a> {
 
 const POLICY: &str = "meizel.policy.toml";
 const SOURCE_EXTENSIONS: &[&str] = &[".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"];
-const TS_LOCKS: &[&str] = &["pnpm-lock.yaml", "package-lock.json", "npm-shrinkwrap.json"];
-const PY_PINS: &[&str] = &[
-    "pyproject.toml",
-    "pytest.ini",
-    "uv.lock",
-    "setup.cfg",
-    "setup.py",
-    ".python-version",
-];
+const PNPM_LOCK: &str = "pnpm-lock.yaml";
+const PNPM_WORKSPACE: &str = "pnpm-workspace.yaml";
+const PY_PINS: &[&str] = &["pyproject.toml", "uv.lock", "pytest.ini", ".python-version"];
 const TS_DEPENDENCIES: &[&str] = &[
     "dependencies",
     "devDependencies",
@@ -322,10 +316,6 @@ fn local_path(directory: &str, target: &str) -> Option<String> {
     Some(parts.join("/"))
 }
 
-fn requirements(path: &str) -> bool {
-    basename(path).starts_with("requirements") && path.ends_with(".txt")
-}
-
 fn workspace_patterns(path: &str, patterns: &[String]) -> bool {
     patterns.iter().fold(false, |selected, pattern| {
         let bare = pattern.strip_prefix('!').unwrap_or(pattern);
@@ -434,7 +424,7 @@ struct TypeScriptLayout {
     providers: BTreeMap<String, BTreeSet<String>>,
     installs: BTreeMap<String, BTreeSet<String>>,
     patches: BTreeMap<String, BTreeSet<String>>,
-    workspaces: BTreeMap<String, BTreeMap<String, Vec<String>>>,
+    workspaces: BTreeMap<String, Vec<String>>,
     roots: BTreeSet<String>,
 }
 
@@ -450,13 +440,13 @@ impl TypeScriptLayout {
     fn installations(&self, owner: &str) -> BTreeSet<String> {
         self.workspaces
             .iter()
-            .filter(|(root, manifests)| {
+            .filter(|(root, patterns)| {
                 within(owner, root)
                     && (owner == *root
-                        || manifests.values().any(|patterns| {
-                            let relative = &owner[root.len() + usize::from(!root.is_empty())..];
-                            workspace_patterns(relative, patterns)
-                        }))
+                        || workspace_patterns(
+                            &owner[root.len() + usize::from(!root.is_empty())..],
+                            patterns,
+                        ))
             })
             .map(|(root, _)| root.clone())
             .collect()
@@ -502,26 +492,6 @@ fn typescript_layout(
                         .or_default()
                         .insert(root.to_owned());
                 }
-                if let Some(workspaces) = manifest.get("workspaces") {
-                    let patterns = if workspaces.is_object() {
-                        workspaces.get("packages")
-                    } else {
-                        Some(workspaces)
-                    };
-                    if let Some(patterns) = patterns {
-                        let patterns = patterns
-                            .as_array()
-                            .ok_or(())?
-                            .iter()
-                            .map(|part| part.as_str().map(str::to_owned).ok_or(()))
-                            .collect::<Result<Vec<_>, _>>()?;
-                        layout
-                            .workspaces
-                            .entry(root.to_owned())
-                            .or_default()
-                            .insert(path.clone(), patterns);
-                    }
-                }
                 if let Some(patches) = manifest
                     .get("pnpm")
                     .and_then(|pnpm| pnpm.get("patchedDependencies"))
@@ -537,13 +507,9 @@ fn typescript_layout(
                 layout.packages.insert(root.to_owned(), manifest);
                 Ok(())
             })(),
-            "pnpm-workspace.yaml" => read().and_then(|text| {
+            PNPM_WORKSPACE => read().and_then(|text| {
                 let members = pnpm_members(&text)?;
-                layout
-                    .workspaces
-                    .entry(root.to_owned())
-                    .or_default()
-                    .insert(path.clone(), members);
+                layout.workspaces.insert(root.to_owned(), members);
                 layout
                     .patches
                     .entry(root.to_owned())
@@ -552,7 +518,7 @@ fn typescript_layout(
                 Ok(())
             }),
             _ => {
-                if TS_LOCKS.contains(&name) {
+                if name == PNPM_LOCK {
                     layout.roots.insert(root.to_owned());
                 } else if is_project(path) {
                     project_roots.insert(root.to_owned());
@@ -564,16 +530,18 @@ fn typescript_layout(
             graph.problem(path, "invalid-typescript-layout", root);
         }
     }
-    for (root, manifests) in &layout.workspaces {
+    for (root, patterns) in &layout.workspaces {
         layout.roots.insert(root.clone());
-        for (path, patterns) in manifests {
-            if patterns.iter().any(|pattern| {
-                pattern.is_empty()
-                    || pattern.starts_with('/')
-                    || pattern.contains(['[', ']', '{', '}', '\\'])
-            }) {
-                graph.problem(path, "invalid-typescript-layout", root);
-            }
+        if patterns.iter().any(|pattern| {
+            pattern.is_empty()
+                || pattern.starts_with('/')
+                || pattern.contains(['[', ']', '{', '}', '\\'])
+        }) {
+            graph.problem(
+                &file(root, PNPM_WORKSPACE),
+                "invalid-typescript-layout",
+                root,
+            );
         }
     }
     for (root, manifest) in &layout.packages {
@@ -597,32 +565,14 @@ fn typescript_layout(
         }
     }
     for root in layout.workspaces.keys() {
-        for lock in TS_LOCKS {
-            let path = file(root, lock);
-            if !universe.files.contains(&path) {
-                continue;
-            }
-            let members = universe.load_text(&path).map_err(|_| ()).and_then(|text| {
-                if *lock == "pnpm-lock.yaml" {
-                    Ok(pnpm_importers(&text))
-                } else {
-                    let lock = serde_json::from_str::<Value>(&text).map_err(|_| ())?;
-                    if !lock.is_object() {
-                        return Err(());
-                    }
-                    Ok(lock
-                        .get("packages")
-                        .and_then(Value::as_object)
-                        .into_iter()
-                        .flat_map(|packages| packages.keys().cloned())
-                        .collect())
-                }
-            });
-            if let Ok(members) = members {
-                layout.installs.insert(path, members);
-            } else {
-                graph.problem(&path, "invalid-typescript-layout", root);
-            }
+        let path = file(root, PNPM_LOCK);
+        if !universe.files.contains(&path) {
+            continue;
+        }
+        if let Ok(text) = universe.load_text(&path) {
+            layout.installs.insert(path, pnpm_importers(&text));
+        } else {
+            graph.problem(&path, "invalid-typescript-layout", root);
         }
     }
     layout
@@ -635,42 +585,38 @@ fn package_pins(
     owner: &str,
 ) {
     let workspaces = layout.installations(owner);
-    let local_locks: BTreeSet<_> = TS_LOCKS
-        .iter()
-        .map(|lock| file(owner, lock))
-        .filter(|path| universe.files.contains(path))
-        .collect();
+    let local_lock = file(owner, PNPM_LOCK);
+    let has_local_lock = universe.files.contains(&local_lock);
     let mut pins = BTreeSet::from([
         file(owner, "package.json"),
         file(owner, ".npmrc"),
         ".npmrc".to_owned(),
+        local_lock,
     ]);
-    pins.extend(local_locks.iter().cloned());
     for root in &workspaces {
-        pins.extend(layout.workspaces[root].keys().cloned());
-        for lock in TS_LOCKS {
-            let path = file(root, lock);
-            if !universe.files.contains(&path) || root == owner {
-                continue;
-            }
-            let relative = &owner[root.len() + usize::from(!root.is_empty())..];
-            let verified = layout
-                .installs
-                .get(&path)
-                .is_some_and(|members| members.contains(relative));
-            if local_locks.is_empty() || verified {
-                if !verified {
-                    graph.problem(&path, "unverified-workspace-lock", owner);
-                }
-                pins.extend([path, file(root, "package.json"), file(root, ".npmrc")]);
+        pins.insert(file(root, PNPM_WORKSPACE));
+        let path = file(root, PNPM_LOCK);
+        if !universe.files.contains(&path) || root == owner {
+            continue;
+        }
+        let relative = &owner[root.len() + usize::from(!root.is_empty())..];
+        let verified = layout
+            .installs
+            .get(&path)
+            .is_some_and(|members| members.contains(relative));
+        if !has_local_lock || verified {
+            pins.extend([
+                path.clone(),
+                file(root, "package.json"),
+                file(root, ".npmrc"),
+            ]);
+            if !verified {
+                graph.problem(&path, "unverified-workspace-lock", owner);
             }
         }
     }
     for root in workspaces.iter().map(String::as_str).chain([owner]) {
-        if root != owner
-            && !local_locks.is_empty()
-            && !TS_LOCKS.iter().any(|lock| pins.contains(&file(root, lock)))
-        {
+        if root != owner && has_local_lock && !pins.contains(&file(root, PNPM_LOCK)) {
             continue;
         }
         for patch in layout.patches.get(root).into_iter().flatten() {
@@ -697,7 +643,7 @@ fn package_pins(
         .or_default()
         .extend(
             pins.into_iter()
-                .filter(|pin| universe.files.contains(pin) && TS_LOCKS.contains(&basename(pin))),
+                .filter(|pin| universe.files.contains(pin) && basename(pin) == PNPM_LOCK),
         );
 }
 
@@ -978,50 +924,6 @@ fn add_css(universe: &Universe, graph: &mut Consumption, path: &str, layout: &Ty
     }
 }
 
-static REQUIREMENT_OPTION: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^(-r|--requirement|-c|--constraint|-e|--editable)(?:\s+|=)(.+)$")
-        .expect("requirements include pattern")
-});
-
-fn add_requirements(
-    universe: &Universe,
-    graph: &mut Consumption,
-    path: &str,
-    root: &str,
-    seen: &mut BTreeSet<String>,
-) {
-    if !seen.insert(path.to_owned()) {
-        return;
-    }
-    let Ok(text) = universe.load_text(path) else {
-        graph.problem(path, "invalid-requirements", root);
-        return;
-    };
-    for line in text.lines() {
-        let clean = line.split('#').next().unwrap_or("").trim();
-        let Some(captures) = REQUIREMENT_OPTION.captures(clean) else {
-            continue;
-        };
-        let target = local_path(
-            parent_of(path),
-            captures[2].trim().trim_matches(['\'', '"']),
-        );
-        match target {
-            Some(target) if universe.files.contains(&target) => {
-                graph.consumes(path, [&target]);
-                if !matches!(&captures[1], "-e" | "--editable") {
-                    add_requirements(universe, graph, &target, root, seen);
-                }
-            }
-            Some(target) if target.is_empty() || universe.dirs.contains(&target) => graph.consumes(
-                path,
-                [node("py-contents", &target), node("py-pins", &target)],
-            ),
-            _ => graph.problem(path, "unresolved-requirements-input", root),
-        }
-    }
-}
-
 fn add_uv_workspace(
     universe: &Universe,
     graph: &mut Consumption,
@@ -1068,14 +970,14 @@ fn add_uv_workspace(
 }
 
 fn add_python(universe: &Universe, graph: &mut Consumption, changed: &[String]) {
-    let pins: Vec<_> = universe
+    let mut roots: BTreeSet<_> = universe
         .files_sorted
         .iter()
-        .filter(|path| PY_PINS.contains(&basename(path)) || requirements(path))
+        .filter(|path| basename(path) == "pyproject.toml")
+        .map(|path| parent_of(path).to_owned())
         .collect();
-    let roots: BTreeSet<_> = pins.iter().map(|path| parent_of(path).to_owned()).collect();
+    roots.insert(String::new());
     graph.execution_roots.extend(roots.iter().cloned());
-    let mut requirements_seen = BTreeSet::new();
     for path in universe.files_ending(&[".py"]) {
         graph.output.insert(path.clone(), "python");
         graph.consumes(&path, [node("py-pins", owner(&path, &roots))]);
@@ -1085,24 +987,28 @@ fn add_python(universe: &Universe, graph: &mut Consumption, changed: &[String]) 
             if universe.files.contains(&conf) {
                 graph.consumes(&path, [conf]);
             }
-            graph.consumes_bytes(&node("py-contents", directory), [&path]);
             if directory.is_empty() {
                 break;
             }
             directory = parent_of(directory);
         }
     }
-    for path in pins {
-        let root = parent_of(path);
+    for root in &roots {
         let pin = node("py-pins", root);
-        graph.consumes(&pin, [path]);
-        if basename(path) == "uv.lock" {
-            graph.lockfiles.entry(pin).or_default().insert(path.clone());
+        graph.consumes(
+            &pin,
+            PY_PINS
+                .iter()
+                .map(|name| file(root, name))
+                .filter(|path| universe.files.contains(path)),
+        );
+        let lock = file(root, "uv.lock");
+        if universe.files.contains(&lock) {
+            graph.lockfiles.entry(pin).or_default().insert(lock);
         }
-        if requirements(path) {
-            add_requirements(universe, graph, path, root, &mut requirements_seen);
-        } else if path.ends_with("pyproject.toml") {
-            add_uv_workspace(universe, graph, path, &roots);
+        let project = file(root, "pyproject.toml");
+        if universe.files.contains(&project) {
+            add_uv_workspace(universe, graph, &project, &roots);
         }
     }
     if let Ok(reverse) = python_reverse_edges(universe, changed) {

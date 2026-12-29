@@ -105,11 +105,7 @@ class PythonModules:
 def _build(universe: Universe) -> PythonModules:
     root_manifest = universe.repo.load_text(MANIFEST) if MANIFEST in universe.files else ""
     markers = project_markers(universe.files, root_manifest)
-    texts = {
-        path: universe.repo.load_text(path)
-        for path in markers.values()
-        if path.endswith("/pyproject.toml")
-    }
+    texts = {path: universe.repo.load_text(path) for path in markers.values()}
     return PythonModules(
         universe, standalone_projects(universe.files, root_manifest, markers, texts)
     )
