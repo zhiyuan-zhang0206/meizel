@@ -12,7 +12,8 @@ use crate::cmd_tests::date_to_jdn;
 #[derive(Default)]
 pub(crate) struct ParsedReports {
     pub(crate) outcomes: BTreeMap<String, String>,
-    diagnostics: BTreeSet<&'static str>,
+    pub(crate) diagnostics: BTreeSet<&'static str>,
+    pub(crate) durations: BTreeMap<String, f64>,
 }
 
 pub(crate) struct RunAssessment<'a> {
@@ -437,6 +438,18 @@ fn junit(reader: &mut ReportReader<'_>, text: &str) -> Option<()> {
                 continue;
             };
             case.attr("name")?;
+            if let Some(seconds) = case
+                .attr("time")
+                .and_then(|time| time.trim().parse::<f64>().ok())
+                && seconds.is_finite()
+                && seconds >= 0.0
+            {
+                let duration = reader.report.durations.entry(path.clone()).or_default();
+                let total = *duration + seconds;
+                if total.is_finite() {
+                    *duration = total;
+                }
+            }
             verdicts.entry(path).or_default().insert(verdict);
         }
         if unhandled {

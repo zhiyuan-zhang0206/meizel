@@ -34,12 +34,14 @@ from meizel.test_graph.lanes import derive_test_lanes
 from meizel.test_graph.model import TestGraphState
 from meizel.test_graph.pytest_collection import candidate_test_files, collectable_from_ini
 from meizel.test_graph.runner_outcomes import (
+    ParsedReports,
     RunAssessment,
     evaluate_outcomes,
     parse_reports,
 )
 
 __all__ = [
+    "ParsedReports",
     "PreparedRun",
     "RunAssessment",
     "RunIssue",

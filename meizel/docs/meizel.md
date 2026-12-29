@@ -260,6 +260,43 @@ batch. Each reusable file has at least one passing case and all its reported
 cases pass. A test file with a skip, pending task or no passing case earns
 no pass. Other fully passing files in a valid batch can still be recorded.
 
+### CI evidence commands
+
+- `test-cache execution` writes the v2 execution document when given the
+  runner, package, profile, runtime versions as repeated `--runtime NAME=VERSION`,
+  and explicit `--isolated --deterministic` attestations. Pass each applicable
+  lockfile using a repository-relative `--lockfile`. The command hashes those
+  files and captures the platform, architecture and policy-declared environment.
+  Supply `--config` relative to the runner package if it uses a config file.
+- Use the same runner, package, config selection, execution document and
+  behavior arguments with `plan`, `snapshot`, and `observe`. A config can be
+  supplied with `--config` relative to the package or via Vitest runner
+  arguments. `snapshot` prints the snapshot, invocation and Git dirty flag
+  without selecting or recording tests.
+- `observe --junit FILE --evidence-out FILE -- COMMAND …` runs the command
+  verbatim, optionally in `--cwd`. It streams output and returns the command's
+  status. Use a fresh JUnit file or have the runner rewrite it. The sidecar
+  records both checkout boundaries and the report's SHA-256. Keep report and
+  evidence paths distinct and outside the input snapshot.
+- `attest --plan PLAN --evidence SIDECAR --junit REPORT --nonce RUN --out RECEIPT`
+  checks the pairs in argument order and writes a v2 receipt. Include all
+  pytest shards. Use default shadow mode for a complete inventory and
+  `--mode active` for the selected files. Only use the receipt after a
+  successful attestation. `report` and `record` still verify the receipt and
+  reports before accepting results.
+- `report --markdown-summary FILE` replaces the file with the current summary.
+  Estimated testcase seconds use JUnit `time` values unless `--durations`
+  provides a separate time map. The estimate sums testcase durations and does
+  not model wall-clock savings under parallel execution.
+- `plan --run-files-out FILE` writes the plan's `run` list, one repository-relative
+  path per line. Use that list for a `SELECTED` plan. An empty selected list or
+  `SKIP` needs no test invocation. `FULL` still requires the original command.
+
+Artifact paths and explicit `--cwd` are relative to the CLI working directory
+or to the directory named by `--repo`. Without `--cwd`, the child inherits the
+invoking process's working directory. Configure isolation and dependency
+installation in CI.
+
 Native tests and tests with a configured uncacheable marker keep running.
 Opaque inputs appear in `unbounded`; `unanchored_sites` identifies the Python
 path reads that could not be anchored. `[test-cache.external-effects]` gives a

@@ -111,6 +111,11 @@ class CommandDeps:
     source_tree: Callable[[Path], SourceTree]
     today: str
     cache_package_target: Callable[[str], str]
+    cache_write: Callable[[Path, str], None]
+    cache_dirty_tree: Callable[[Path], bool]
+    cache_read_binary: Callable[[Path], bytes]
+    cache_host_platform: Callable[[], tuple[str, str]]
+    cache_env_value: Callable[[str], str | None]
     budget_report: Callable[
         [Path, Sequence[str], tuple[str, ...], Collection[str], bool], tuple[int, list[str]]
     ]
@@ -297,7 +302,7 @@ def _run_check(repo: Repository, deps: CommandDeps, opts: Check) -> int:
     return 0
 
 
-def _add_test_cache_parser(commands: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:  # pyright: ignore[reportPrivateUsage]
+def _add_test_cache_parser(commands: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:  # pyright: ignore[reportPrivateUsage]  # noqa: PLR0915
     cache = commands.add_parser(
         "test-cache",
         help="reuse a test file's passing result while nothing it reads has changed",
@@ -308,12 +313,46 @@ def _add_test_cache_parser(commands: argparse._SubParsersAction[argparse.Argumen
         ),
     )
     modes = cache.add_subparsers(dest="cache_mode", required=True)
-    plan = modes.add_parser(
-        "plan", help="print each test's key and whether a recorded pass covers it"
-    )
-    plan.add_argument("--runner", choices=["pytest", "vitest"], default="pytest")
-    plan.add_argument("--package", metavar="dir")
-    plan.add_argument("--lane", choices=["static", "native", "all"], default="static")
+
+    def runner_scope(parser: argparse.ArgumentParser) -> None:
+        parser.add_argument("--runner", choices=["pytest", "vitest"], default="pytest")
+        parser.add_argument("--package", metavar="dir")
+        parser.add_argument("--config", metavar="file")
+
+    def invocation(parser: argparse.ArgumentParser) -> None:
+        runner_scope(parser)
+        parser.add_argument("--lane", choices=["static", "native", "all"], default="static")
+        parser.add_argument("--execution", metavar="file")
+        parser.add_argument("--env", action="append", default=[], metavar="NAME=VALUE")
+
+    plan = modes.add_parser("plan", help="print which tests a recorded pass covers")
+    invocation(plan)
+    plan.add_argument("--run-files-out", metavar="file")
+    snapshot = modes.add_parser("snapshot", help="print the current snapshot and invocation")
+    invocation(snapshot)
+    snapshot.add_argument("--runner-arg", action="append", default=[], metavar="arg")
+    observe = modes.add_parser("observe", help="run a command verbatim and capture its boundaries")
+    invocation(observe)
+    observe.add_argument("--runner-arg", action="append", default=[], metavar="arg")
+    observe.add_argument("--junit", required=True)
+    observe.add_argument("--evidence-out", required=True)
+    observe.add_argument("--cwd")
+    observe.add_argument("child", nargs=argparse.REMAINDER)
+    attest = modes.add_parser("attest", help="assemble a receipt from observed JUnit reports")
+    attest.add_argument("--plan", required=True)
+    attest.add_argument("--evidence", action="append", default=[])
+    attest.add_argument("--junit", action="append", default=[])
+    attest.add_argument("--nonce", required=True)
+    attest.add_argument("--mode", choices=["shadow", "active"], default="shadow")
+    attest.add_argument("--out", required=True)
+    execution = modes.add_parser("execution", help="write explicit runner execution inputs")
+    runner_scope(execution)
+    execution.add_argument("--profile", required=True)
+    execution.add_argument("--runtime", action="append", required=True, metavar="NAME=VERSION")
+    execution.add_argument("--lockfile", action="append", default=[])
+    execution.add_argument("--isolated", action="store_true")
+    execution.add_argument("--deterministic", action="store_true")
+    execution.add_argument("--out", required=True)
     plan.add_argument("--tests-file", metavar="file", help="plan only the tests this file lists")
     plan.add_argument(
         "--closures-file",
@@ -324,8 +363,6 @@ def _add_test_cache_parser(commands: argparse._SubParsersAction[argparse.Argumen
     runner_args.add_argument("--runner-arg", action="append", default=[], metavar="arg")
     runner_args.add_argument("--pytest-arg", action="append", default=[], metavar="arg")
     plan.add_argument("--inventory", metavar="file")
-    plan.add_argument("--execution", metavar="file")
-    plan.add_argument("--env", action="append", default=[], metavar="NAME=VALUE")
     plan.add_argument("--ttl-days", type=int, default=_CACHE_TTL_DAYS)
     record = modes.add_parser("record", help="record the passes of a run the plan covered")
     record.add_argument("--plan", required=True, metavar="file")
@@ -340,6 +377,7 @@ def _add_test_cache_parser(commands: argparse._SubParsersAction[argparse.Argumen
     report_format.add_argument("--junit", action="append", default=[], metavar="file")
     report_format.add_argument("--vitest-json", action="append", default=[], metavar="file")
     report.add_argument("--receipt", metavar="file")
+    report.add_argument("--markdown-summary", metavar="file")
     report.add_argument("--durations", metavar="file", help="JSON of seconds by test file")
     report.add_argument(
         "--strict",
@@ -355,12 +393,45 @@ def _add_test_cache_parser(commands: argparse._SubParsersAction[argparse.Argumen
     prune.add_argument("--ttl-days", type=int, default=_CACHE_TTL_DAYS)
 
 
+def cache_observe_args(args: argparse.Namespace) -> test_cache.CacheObserve | None:
+    if (
+        read_args(args, Command).command == "test-cache"
+        and read_args(args, _CacheMode).cache_mode == "observe"
+    ):
+        return read_args(args, test_cache.CacheObserve)
+    return None
+
+
+def _cache_command_deps(base: Path, deps: CommandDeps) -> test_cache.CacheDeps:
+    return test_cache.CacheDeps(
+        base=base,
+        read_file=deps.read_text,
+        today=deps.today,
+        readers=dependency_readers(),
+        package_target=deps.cache_package_target,
+        write=deps.cache_write,
+        dirty_tree=deps.cache_dirty_tree,
+        read_binary=deps.cache_read_binary,
+        host_platform=deps.cache_host_platform,
+        env_value=deps.cache_env_value,
+    )
+
+
+def cache_boundary(
+    repo: Repository, base: Path, deps: CommandDeps, args: test_cache.CacheObserve
+) -> dict[str, object]:
+    return test_cache.boundary(repo, _cache_command_deps(base, deps), args)
+
+
 def _run_test_cache(
     repo: Repository, base: Path, args: argparse.Namespace, deps: CommandDeps
 ) -> int:
     mode = read_args(args, _CacheMode).cache_mode
     shapes: dict[str, type] = {
         "plan": test_cache.CachePlan,
+        "snapshot": test_cache.CacheBoundary,
+        "attest": test_cache.CacheAttest,
+        "execution": test_cache.CacheExecution,
         "record": test_cache.CacheRecord,
         "report": test_cache.CacheReport,
         "export": test_cache.CacheExport,
@@ -368,14 +439,7 @@ def _run_test_cache(
         "prune": test_cache.CachePrune,
     }
     shape = read_args(args, shapes[mode])
-    cache_deps = test_cache.CacheDeps(
-        base=base,
-        read_file=deps.read_text,
-        today=deps.today,
-        readers=dependency_readers(),
-        package_target=deps.cache_package_target,
-    )
-    return test_cache.run_cache_command(repo, cache_deps, mode, shape)
+    return test_cache.run_cache_command(repo, _cache_command_deps(base, deps), mode, shape)
 
 
 @dataclass(frozen=True)

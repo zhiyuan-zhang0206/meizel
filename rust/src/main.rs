@@ -28,6 +28,7 @@ mod tables;
 #[allow(dead_code)]
 #[rustfmt::skip]
 mod tables_gen;
+mod test_cache_observation;
 mod test_cache_v2;
 mod test_dependencies;
 mod test_outcomes;
@@ -47,7 +48,10 @@ use rustc_hash::FxHashSet;
 use crate::cmd_debt::DebtCmd;
 use crate::cmd_query::ReachabilityOpts;
 use crate::cmd_tests::TestsOpts;
-use crate::test_cache_v2::{PlanOptions, TestCacheCmd};
+use crate::test_cache_observation::ObserveOptions;
+use crate::test_cache_v2::{
+    AttestOptions, BoundaryOptions, ExecutionOptions, PlanOptions, TestCacheCmd,
+};
 use crate::universe::Universe;
 
 #[derive(Parser)]
@@ -209,30 +213,11 @@ enum Commands {
 
 #[derive(Subcommand)]
 enum TestCacheSubcommand {
-    Plan {
-        #[arg(long, default_value = "pytest", value_parser = ["pytest", "vitest"])]
-        runner: String,
-        #[arg(long)]
-        package: Option<String>,
-        #[arg(long, default_value = "static", value_parser = ["static", "native", "all"])]
-        lane: String,
-        #[arg(long)]
-        tests_file: Option<String>,
-        #[arg(long)]
-        closures_file: Option<String>,
-        #[arg(long, allow_hyphen_values = true, conflicts_with = "pytest_arg")]
-        runner_arg: Vec<String>,
-        #[arg(long, allow_hyphen_values = true)]
-        pytest_arg: Vec<String>,
-        #[arg(long)]
-        inventory: Option<String>,
-        #[arg(long)]
-        execution: Option<String>,
-        #[arg(long)]
-        env: Vec<String>,
-        #[arg(long = "ttl-days", allow_hyphen_values = true, default_value_t = 14)]
-        ttl_days: i64,
-    },
+    Plan(PlanOptions),
+    Snapshot(BoundaryOptions),
+    Observe(ObserveOptions),
+    Attest(AttestOptions),
+    Execution(ExecutionOptions),
     Record {
         #[arg(long)]
         plan: String,
@@ -256,6 +241,8 @@ enum TestCacheSubcommand {
         receipt: Option<String>,
         #[arg(long)]
         durations: Option<String>,
+        #[arg(long)]
+        markdown_summary: Option<String>,
         #[arg(long)]
         strict: bool,
     },
@@ -422,6 +409,10 @@ fn today_utc() -> String {
     {
         return override_day.trim().to_string();
     }
+    actual_today_utc()
+}
+
+fn actual_today_utc() -> String {
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
@@ -464,6 +455,21 @@ fn run() -> Result<i32, String> {
         Some(p) => std::path::absolute(p).map_err(|e| format!("{}: {e}", p.display()))?,
         None => cwd,
     };
+    if let Commands::TestCache {
+        mode: TestCacheSubcommand::Observe(options),
+    } = &cli.command
+    {
+        return Ok(test_cache_observation::observe(&base, options, || {
+            let root = match cli.repo.as_ref() {
+                Some(_) => base.clone(),
+                None => Universe::git_toplevel(&base).map_err(|error| error.to_string())?,
+            };
+            let universe = Universe::from_repo_with_untracked(&root, false)
+                .map_err(|error| error.to_string())?;
+            let cache = scan_cache::ScanCacheContext::open(&root, cli.no_cache);
+            test_cache_v2::boundary(&universe, &base, &options.boundary, &cache)
+        }));
+    }
     let root = match cli.repo.as_ref() {
         Some(_) => base.clone(),
         None => Universe::git_toplevel(&base).map_err(|e| e.to_string())?,
@@ -712,38 +718,12 @@ fn run() -> Result<i32, String> {
         }
         Commands::TestCache { mode } => {
             let cmd = match mode {
-                TestCacheSubcommand::Plan {
-                    runner,
-                    package,
-                    lane,
-                    tests_file,
-                    closures_file,
-                    runner_arg,
-                    pytest_arg,
-                    inventory,
-                    execution,
-                    env,
-                    ttl_days,
-                } => {
-                    if runner != "pytest" && !pytest_arg.is_empty() {
-                        return Err("--pytest-arg requires the pytest runner".to_string());
-                    }
-                    TestCacheCmd::Plan(PlanOptions {
-                        runner,
-                        package,
-                        lane,
-                        tests_file,
-                        closures_file,
-                        args: if pytest_arg.is_empty() {
-                            runner_arg
-                        } else {
-                            pytest_arg
-                        },
-                        inventory,
-                        execution,
-                        env,
-                        ttl_days,
-                    })
+                TestCacheSubcommand::Plan(options) => TestCacheCmd::Plan(options),
+                TestCacheSubcommand::Snapshot(options) => TestCacheCmd::Snapshot(options),
+                TestCacheSubcommand::Attest(options) => TestCacheCmd::Attest(options),
+                TestCacheSubcommand::Execution(options) => TestCacheCmd::Execution(options),
+                TestCacheSubcommand::Observe(_) => {
+                    unreachable!("observation runs before checkout opening")
                 }
                 TestCacheSubcommand::Record {
                     plan,
@@ -764,6 +744,7 @@ fn run() -> Result<i32, String> {
                     vitest_json,
                     receipt,
                     durations,
+                    markdown_summary,
                     strict,
                 } => TestCacheCmd::Report {
                     plan,
@@ -771,6 +752,7 @@ fn run() -> Result<i32, String> {
                     vitest_json,
                     receipt,
                     durations,
+                    markdown_summary,
                     strict,
                 },
                 TestCacheSubcommand::Export { ttl_days } => TestCacheCmd::Export { ttl_days },
