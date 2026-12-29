@@ -1,0 +1,322 @@
+"""Project the consumption graph onto native runner inventories."""
+
+from __future__ import annotations
+
+import posixpath
+from collections import defaultdict
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, replace
+
+from meizel.graph.model import MeizelError
+from meizel.graph.universe import Universe, parent_of
+from meizel.test_graph.cache_key import CachePolicy
+from meizel.test_graph.closure import InputClosure, input_closures
+from meizel.test_graph.dependencies import (
+    Consumption,
+    DependencyReaders,
+    DependencySnapshot,
+    ImpactQuery,
+    Issue,
+    PythonTestInputs,
+    RunnerProfile,
+    affected_paths,
+    dependency_graph,
+    input_paths,
+    runner_profile_node,
+)
+from meizel.test_graph.dependency_paths import local_path, path_owner, scope_node, within
+from meizel.test_graph.lanes import derive_test_lanes
+from meizel.test_graph.model import TestGraphState
+from meizel.test_graph.pytest_collection import candidate_test_files, collectable_from_ini
+from meizel.test_graph.runner_outcomes import (
+    RunAssessment,
+    evaluate_outcomes,
+    parse_reports,
+)
+
+__all__ = [
+    "PreparedRun",
+    "RunAssessment",
+    "RunIssue",
+    "RunRequest",
+    "TestQuery",
+    "evaluate_outcomes",
+    "parse_reports",
+    "prepare_run",
+    "python_test_inputs",
+    "query_tests",
+]
+
+
+@dataclass(frozen=True, slots=True)
+class TestQuery:
+    decision: str
+    reason: str
+    tests: tuple[str, ...]
+    native: Mapping[str, str]
+    diagnostics: tuple[Issue, ...]
+    full_scopes: tuple[str, ...]
+
+
+@dataclass(frozen=True, order=True, slots=True)
+class RunIssue:
+    code: str
+    path: str
+    scope: str
+
+
+@dataclass(frozen=True, slots=True)
+class RunRequest:
+    runner: str
+    package: str | None
+    config: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class PreparedRun:
+    package: str
+    config: str | None
+    tests: Mapping[str, str | None]
+    inputs: Mapping[str, InputClosure]
+    forbidden: Mapping[str, str]
+    digests: Mapping[str, str]
+    lockfiles: frozenset[str]
+    issues: tuple[RunIssue, ...]
+    unanchored_sites: Mapping[str, tuple[tuple[int, str], ...]]
+
+
+def python_test_inputs(universe: Universe, state: TestGraphState) -> PythonTestInputs:
+    """Recover scoped pytest inventories without changing legacy root collection."""
+    checkout = state.checkout
+    candidates = candidate_test_files(checkout.python_files, checkout.graph.excluded_prefixes)
+    packages = {
+        parent_of(p)
+        for p in universe.files
+        if p.rsplit("/", 1)[-1] in {"pytest.ini", "pyproject.toml", "uv.lock"}
+        or (p.rsplit("/", 1)[-1].startswith("requirements") and p.endswith(".txt"))
+    } | {""}
+    grouped: dict[str, list[str]] = defaultdict(list)
+    for path in candidates:
+        package = path_owner(path, packages)
+        if package or path in checkout.collectable:
+            grouped[package].append(path)
+    profiles: list[RunnerProfile] = []
+    all_tests: set[str] = set()
+    for package in sorted(packages):
+        prefix = f"{package}/" if package else ""
+        ini, toml = f"{prefix}pytest.ini", f"{prefix}pyproject.toml"
+        config = ini if ini in universe.files else toml if toml in universe.files else None
+        files = grouped[package]
+        if package and config == ini:
+            relative = [path.removeprefix(prefix) for path in files]
+            files = sorted(
+                prefix + path
+                for path in collectable_from_ini(relative, universe.repo.load_text(ini))
+            )
+        if not files:
+            continue
+        all_tests.update(files)
+        profiles.append(
+            RunnerProfile(
+                "pytest", package, config, tuple(sorted(files)), (config,) if config else (), None
+            )
+        )
+    suite = replace(checkout, collectable=frozenset(all_tests))
+    lanes = derive_test_lanes(suite, state.facts)
+    reasons = dict(lanes.reasons)
+    forbidden: dict[str, str] = {}
+    policy = CachePolicy.from_policy_text(universe.repo.load_text("meizel.policy.toml", default=""))
+    for test in all_tests - lanes.native:
+        raw = state.facts.get(test)
+        if raw is not None and (markers := sorted(set(raw.markers) & policy.uncacheable_markers)):
+            forbidden[test] = f"marker:{markers[0]}"
+    sites = {
+        path: facts.unanchored_sites
+        for path, facts in state.facts.items()
+        if facts.unanchored_sites
+    }
+    return PythonTestInputs(
+        tuple(profiles), reasons, forbidden, input_closures(suite, state.facts), sites
+    )
+
+
+def _is_profile_enabled(profile: RunnerProfile, languages: set[str]) -> bool:
+    return ("python" if profile.runner == "pytest" else "typescript") in languages
+
+
+def _test_reasons(test: str, view: Consumption, inputs: set[str]) -> set[str]:
+    reasons = set(view.native_reasons.get(test, ()))
+    for path in inputs:
+        if (facts := view.ts_facts.get(path)) is not None:
+            reasons.update(facts.native_reasons)
+    return reasons
+
+
+def query_tests(
+    head: DependencySnapshot,
+    base: DependencySnapshot | None,
+    query: ImpactQuery,
+    readers: DependencyReaders,
+    *,
+    listing: bool,
+) -> TestQuery:
+    if not listing and not query.changed:
+        return TestQuery("SKIP", "no-changes", (), {}, (), ())
+    graph, head_view, languages = dependency_graph(head, base, query, readers)
+    profiles = [
+        profile for profile in head_view.profiles if _is_profile_enabled(profile, languages)
+    ]
+    tests = {path for profile in profiles for path in profile.files}
+    for profile in profiles:
+        if profile.incomplete_reason is not None:
+            graph.problem(
+                profile.config or profile.package or ".", profile.incomplete_reason, profile.package
+            )
+    affected, scopes, global_change = affected_paths(graph, query.changed)
+    forward = graph.forward_inputs()
+    native: dict[str, str] = {}
+    selected: list[str] = []
+    for test in sorted(tests):
+        inputs = input_paths(forward, test)
+        held = _test_reasons(test, head_view, inputs)
+        if held:
+            native[test] = min(held)
+        if (
+            listing
+            or global_change
+            or test in affected
+            or any(p in head_view.opaque for p in inputs)
+        ):
+            selected.append(test)
+    decision = "FULL" if scopes else "SELECTED"
+    reason = (
+        "incomplete-dependencies" if scopes else "affected" if selected else "no-affected-tests"
+    )
+    return TestQuery(
+        decision, reason, tuple(selected), native, tuple(sorted(graph.problems)), scopes
+    )
+
+
+def _run_profiles(
+    profiles: Sequence[RunnerProfile],
+    request: RunRequest,
+) -> tuple[list[RunnerProfile], str, str | None, str | None]:
+    candidates = [p for p in profiles if p.runner == request.runner]
+    packages = sorted({p.package for p in candidates})
+    package = (
+        request.package
+        if request.package is not None
+        else packages[0]
+        if len(packages) == 1
+        else ""
+    )
+    if request.package is None and len(packages) > 1:
+        return candidates, package, None, "ambiguous-package"
+    at_root = [p for p in candidates if p.package == package]
+    if request.config is not None:
+        config = local_path(package, request.config)
+        matches = [p for p in at_root if p.config == config]
+        return matches, package, config, None if len(matches) == 1 else "unknown-runner-config"
+    if len(at_root) <= 1:
+        return at_root, package, at_root[0].config if at_root else None, None
+    standard = [
+        p
+        for p in at_root
+        if p.config is not None
+        and posixpath.basename(p.config).startswith(("vitest.config.", "vite.config."))
+    ]
+    if len(standard) == 1:
+        return standard, package, standard[0].config, None
+    return at_root, package, None, "ambiguous-runner-config"
+
+
+def _run_closures(
+    graph: Consumption,
+    profiles: Sequence[RunnerProfile],
+    digests: Mapping[str, str],
+) -> tuple[dict[str, str | None], dict[str, InputClosure]]:
+    forward = graph.forward_inputs()
+    tests: dict[str, str | None] = {}
+    closures: dict[str, InputClosure] = {}
+    pins = set(digests) & graph.global_files
+    pins.update(path for path in digests if path.startswith(tuple(graph.global_prefixes)))
+    for profile in profiles:
+        for test in profile.files:
+            # An unselected profile's setup and native classification do not govern this invocation.
+            direct = {path for path in forward.get(test, ()) if not path.startswith("\0runner:")}
+            paths = input_paths(forward, test, direct | {runner_profile_node(profile)})
+            sources = set(profile.native_reasons)
+            if profile.runner == "pytest":
+                sources.update(graph.native_reasons.get(test, ()))
+            else:
+                for path in paths:
+                    if (facts := graph.ts_facts.get(path)) is not None:
+                        sources.update(facts.native_reasons)
+            if test in tests:
+                sources.add("overlapping-runner-profiles")
+            tests[test] = min(sources) if sources else None
+            reason = min(
+                (graph.opaque[path] for path in paths if path in graph.opaque), default=None
+            )
+            closures[test] = InputClosure(frozenset((paths & digests.keys()) | pins), reason)
+    return tests, closures
+
+
+def prepare_run(
+    head: DependencySnapshot,
+    readers: DependencyReaders,
+    request: RunRequest,
+    digests: Mapping[str, str],
+) -> PreparedRun:
+    query = ImpactQuery(
+        (),
+        "python" if request.runner == "pytest" else "typescript",
+        None,
+        base_requested=False,
+        include_tests=True,
+        package=request.package,
+        config=request.config,
+    )
+    graph, _, _ = dependency_graph(head, None, query, readers)
+    profiles, package, config, error = _run_profiles(graph.profiles, request)
+    issues = {
+        RunIssue(issue.code, issue.path, scope or ".")
+        for issue, scopes in graph.problems.items()
+        for scope in scopes
+        if within(package, scope) or within(scope, package)
+    }
+    if error is not None:
+        issues.add(RunIssue(error, config or ".", package or "."))
+    if not profiles and request.package and error is None:
+        issues.add(RunIssue("unknown-package", ".", package))
+    for profile in profiles:
+        if profile.incomplete_reason is not None:
+            issues.add(
+                RunIssue(profile.incomplete_reason, profile.config or ".", profile.package or ".")
+            )
+    tests, closures = _run_closures(graph, profiles, digests)
+    if not set(tests) <= digests.keys() or not set(graph.available) <= digests.keys():
+        issues.add(RunIssue("incomplete-snapshot", ".", package or "."))
+    pin_kind = "py-pins" if request.runner == "pytest" else "ts-pins"
+    pin = scope_node(pin_kind, package)
+    dependencies = input_paths(graph.forward_inputs(), pin)
+    locks = {path for dependency in dependencies for path in graph.lockfiles.get(dependency, ())}
+    return PreparedRun(
+        package=package or ".",
+        config=config,
+        tests=tests,
+        inputs=closures,
+        forbidden={test: graph.forbidden[test] for test in tests if test in graph.forbidden},
+        digests=digests,
+        lockfiles=frozenset(locks),
+        issues=tuple(sorted(issues)),
+        unanchored_sites=graph.unanchored_sites,
+    )
+
+
+def run_package(raw: str | None) -> str | None:
+    if raw is None:
+        return None
+    if raw.startswith("/") or "\\" in raw or (package := local_path("", raw)) is None:
+        raise MeizelError(f"{raw}: package must be a repository-relative directory")
+    return "" if package == "." else package

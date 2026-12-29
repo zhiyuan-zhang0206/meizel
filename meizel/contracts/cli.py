@@ -48,8 +48,9 @@ from meizel.language import (
     reverse_closure,
 )
 from meizel.roles import select_packages
-from meizel.test_graph.dependencies import DependencyReaders, ImpactedFiles
+from meizel.test_graph.dependencies import DependencyReaders, ImpactedFiles, ImpactQuery
 from meizel.test_graph.model import TestLanes, TestSelection
+from meizel.test_graph.runner_queries import TestQuery
 
 __all__ = ["CommandDeps", "build_parser", "dispatch"]
 
@@ -80,6 +81,12 @@ class Repository(Checkout, test_cache.CacheRepository, Protocol):
         readers: DependencyReaders,
     ) -> ImpactedFiles: ...
 
+    def has_test_contracts(self, base_ref: str | None) -> bool: ...
+
+    def query_runner_tests(
+        self, query: ImpactQuery, base_ref: str | None, readers: DependencyReaders, *, listing: bool
+    ) -> TestQuery: ...
+
     def test_lanes(self) -> TestLanes: ...
 
     def select_tests(
@@ -103,7 +110,7 @@ class CommandDeps:
     changed_target: Callable[[str], str]
     source_tree: Callable[[Path], SourceTree]
     today: str
-    environment: Callable[[Sequence[str]], dict[str, str]]
+    cache_package_target: Callable[[str], str]
     budget_report: Callable[
         [Path, Sequence[str], tuple[str, ...], Collection[str], bool], tuple[int, list[str]]
     ]
@@ -296,33 +303,49 @@ def _add_test_cache_parser(commands: argparse._SubParsersAction[argparse.Argumen
         help="reuse a test file's passing result while nothing it reads has changed",
         description=(
             "Keys each test file by the content of every file that can change its result, the "
-            "interpreter, the declared environment and the pytest arguments, and reports which tests a "
-            "recorded pass lets a run skip. It only plans and records: skipping is the caller's choice."
+            "runner invocation and declared execution environment. Plans report which tests a "
+            "recorded pass covers. Recording requires a receipt for the run."
         ),
     )
     modes = cache.add_subparsers(dest="cache_mode", required=True)
     plan = modes.add_parser(
         "plan", help="print each test's key and whether a recorded pass covers it"
     )
-    plan.add_argument("--lane", choices=["static", "native"], default="static")
+    plan.add_argument("--runner", choices=["pytest", "vitest"], default="pytest")
+    plan.add_argument("--package", metavar="dir")
+    plan.add_argument("--lane", choices=["static", "native", "all"], default="static")
     plan.add_argument("--tests-file", metavar="file", help="plan only the tests this file lists")
     plan.add_argument(
         "--closures-file",
         metavar="file",
         help="JSON {test: {files: [...], unbounded: reason|null}} from the host's own selection",
     )
-    plan.add_argument("--pytest-arg", action="append", default=[], metavar="arg")
+    runner_args = plan.add_mutually_exclusive_group()
+    runner_args.add_argument("--runner-arg", action="append", default=[], metavar="arg")
+    runner_args.add_argument("--pytest-arg", action="append", default=[], metavar="arg")
+    plan.add_argument("--inventory", metavar="file")
+    plan.add_argument("--execution", metavar="file")
     plan.add_argument("--env", action="append", default=[], metavar="NAME=VALUE")
     plan.add_argument("--ttl-days", type=int, default=_CACHE_TTL_DAYS)
     record = modes.add_parser("record", help="record the passes of a run the plan covered")
     record.add_argument("--plan", required=True, metavar="file")
-    record.add_argument("--junit", action="append", default=[], metavar="file")
+    record_format = record.add_mutually_exclusive_group()
+    record_format.add_argument("--junit", action="append", default=[], metavar="file")
+    record_format.add_argument("--vitest-json", action="append", default=[], metavar="file")
+    record.add_argument("--receipt", metavar="file")
     record.add_argument("--run", default="", metavar="id")
     report = modes.add_parser("report", help="set a plan against how its tests ended")
     report.add_argument("--plan", required=True, metavar="file")
-    report.add_argument("--junit", action="append", default=[], metavar="file")
+    report_format = report.add_mutually_exclusive_group()
+    report_format.add_argument("--junit", action="append", default=[], metavar="file")
+    report_format.add_argument("--vitest-json", action="append", default=[], metavar="file")
+    report.add_argument("--receipt", metavar="file")
     report.add_argument("--durations", metavar="file", help="JSON of seconds by test file")
-    report.add_argument("--strict", action="store_true", help="exit 1 when a skippable test failed")
+    report.add_argument(
+        "--strict",
+        action="store_true",
+        help="exit 1 when shadow evidence is incomplete or contradicts the plan",
+    )
     export = modes.add_parser("export", help="print the recorded passes as JSON lines")
     export.add_argument("--ttl-days", type=int, default=_CACHE_TTL_DAYS)
     importing = modes.add_parser("import", help="add the passes of a JSON lines file")
@@ -346,7 +369,11 @@ def _run_test_cache(
     }
     shape = read_args(args, shapes[mode])
     cache_deps = test_cache.CacheDeps(
-        base=base, read_file=deps.read_text, today=deps.today, environment=deps.environment
+        base=base,
+        read_file=deps.read_text,
+        today=deps.today,
+        readers=dependency_readers(),
+        package_target=deps.cache_package_target,
     )
     return test_cache.run_cache_command(repo, cache_deps, mode, shape)
 
@@ -396,6 +423,7 @@ def build_parser() -> argparse.ArgumentParser:
         "tests",
         help="query derived static/native test lanes and changed-file impacted tests",
     )
+    tests_cmd.add_argument("--lang", choices=("python", "typescript", "all"), default="python")
     tests_cmd.add_argument(
         "--lane",
         choices=["static", "native"],
@@ -950,6 +978,8 @@ def _print_selection_query(
 # `nargs="*"`, so a bare `--changed` arrives as an empty list rather than as "not asked".
 @dataclass(frozen=True)
 class Tests:
+    lang: str
+    jobs: int | None
     lane: str | None
     changed: Sequence[str] | None
     changed_files: str | None
@@ -960,7 +990,23 @@ class Tests:
 def _run_tests(repo: Repository, base: Path, opts: Tests, deps: CommandDeps) -> int:
     if opts.lane is None and opts.changed is None and opts.changed_files is None:
         raise MeizelError("tests requires --lane, --changed, or --changed-files")
-    if opts.changed is None and opts.changed_files is None:
+    listing = opts.changed is None and opts.changed_files is None
+    if opts.lang != "python" or (not listing and repo.has_test_contracts(opts.base_ref)):
+        changed = _read_changed_targets(
+            deps.changed_target,
+            base,
+            opts.changed,
+            opts.changed_files,
+            read=deps.read_text,
+        )
+        query = ImpactQuery(
+            changed, opts.lang, opts.jobs, opts.base_ref is not None, include_tests=True
+        )
+        result = repo.query_runner_tests(
+            query, opts.base_ref, dependency_readers(), listing=listing
+        )
+        return _print_runner_query(result, opts, listing=listing)
+    if listing:
         return _print_lane_query(repo, str(opts.lane), as_json=opts.as_json)
     rel_changed = _read_changed_targets(
         deps.relative_target, base, opts.changed, opts.changed_files, read=deps.read_text
@@ -972,6 +1018,35 @@ def _run_tests(repo: Repository, base: Path, opts: Tests, deps: CommandDeps) -> 
         lane=opts.lane,
         as_json=opts.as_json,
     )
+
+
+def _print_runner_query(result: TestQuery, opts: Tests, *, listing: bool) -> int:
+    selected = [
+        path
+        for path in result.tests
+        if opts.lane is None or ((path in result.native) == (opts.lane == "native"))
+    ]
+    if opts.as_json:
+        payload: dict[str, object] = {"count": len(selected), "lane": opts.lane, "tests": selected}
+        if listing and opts.lane == "native":
+            payload["reasons"] = {path: result.native[path] for path in selected}
+        if not listing or result.decision == "FULL":
+            payload.update(
+                decision=result.decision,
+                reason=result.reason,
+                diagnostics=[f"{issue.path}: {issue.code}" for issue in result.diagnostics],
+            )
+        if result.full_scopes:
+            payload["full_scopes"] = result.full_scopes
+        print(json.dumps(payload, indent=2, sort_keys=True))
+    else:
+        if result.decision == "FULL":
+            print(f"meizel: full suite required ({result.reason})", file=sys.stderr)
+            if opts.lang != "python":
+                return 2
+        for path in selected:
+            print(path)
+    return 0
 
 
 @dataclass(frozen=True)

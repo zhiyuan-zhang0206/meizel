@@ -28,13 +28,14 @@ mod tables;
 #[allow(dead_code)]
 #[rustfmt::skip]
 mod tables_gen;
+mod test_cache_v2;
 mod test_dependencies;
+mod test_outcomes;
 mod ts_config;
 mod ts_scanner;
 mod ts_workspace;
 mod universe;
 
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -44,7 +45,8 @@ use rustc_hash::FxHashSet;
 
 use crate::cmd_debt::DebtCmd;
 use crate::cmd_query::ReachabilityOpts;
-use crate::cmd_tests::{TestCacheCmd, TestsOpts};
+use crate::cmd_tests::TestsOpts;
+use crate::test_cache_v2::{PlanOptions, TestCacheCmd};
 use crate::universe::Universe;
 
 #[derive(Parser)]
@@ -116,6 +118,8 @@ enum Commands {
     },
     /// Query derived static/native test lanes and changed-file impacted tests
     Tests {
+        #[arg(long, value_parser = ["python", "typescript", "all"], default_value = "python")]
+        lang: String,
         #[arg(long, value_parser = ["static", "native"])]
         lane: Option<String>,
         #[arg(long, num_args = 0..)]
@@ -204,15 +208,25 @@ enum Commands {
 #[derive(Subcommand)]
 enum TestCacheSubcommand {
     Plan {
-        #[arg(long, default_value = "static", value_parser = ["static", "native"])]
+        #[arg(long, default_value = "pytest", value_parser = ["pytest", "vitest"])]
+        runner: String,
+        #[arg(long)]
+        package: Option<String>,
+        #[arg(long, default_value = "static", value_parser = ["static", "native", "all"])]
         lane: String,
-        #[arg(long = "tests-file")]
+        #[arg(long)]
         tests_file: Option<String>,
-        #[arg(long = "closures-file")]
+        #[arg(long)]
         closures_file: Option<String>,
-        #[arg(long = "pytest-arg", default_values_t = Vec::<String>::new())]
+        #[arg(long, allow_hyphen_values = true, conflicts_with = "pytest_arg")]
+        runner_arg: Vec<String>,
+        #[arg(long, allow_hyphen_values = true)]
         pytest_arg: Vec<String>,
-        #[arg(long = "env", default_values_t = Vec::<String>::new())]
+        #[arg(long)]
+        inventory: Option<String>,
+        #[arg(long)]
+        execution: Option<String>,
+        #[arg(long)]
         env: Vec<String>,
         #[arg(long = "ttl-days", allow_hyphen_values = true, default_value_t = 14)]
         ttl_days: i64,
@@ -220,16 +234,24 @@ enum TestCacheSubcommand {
     Record {
         #[arg(long)]
         plan: String,
-        #[arg(long = "junit", default_values_t = Vec::<String>::new())]
+        #[arg(long, conflicts_with = "vitest_json")]
         junit: Vec<String>,
+        #[arg(long)]
+        vitest_json: Vec<String>,
+        #[arg(long)]
+        receipt: Option<String>,
         #[arg(long, default_value = "")]
         run: String,
     },
     Report {
         #[arg(long)]
         plan: String,
-        #[arg(long = "junit", default_values_t = Vec::<String>::new())]
+        #[arg(long, conflicts_with = "vitest_json")]
         junit: Vec<String>,
+        #[arg(long)]
+        vitest_json: Vec<String>,
+        #[arg(long)]
+        receipt: Option<String>,
         #[arg(long)]
         durations: Option<String>,
         #[arg(long)]
@@ -415,30 +437,6 @@ fn today_utc() -> String {
     format!("{year:04}-{m:02}-{d:02}")
 }
 
-fn default_host_env() -> BTreeMap<String, String> {
-    if let Ok(raw) = std::env::var("MEIZEL_HOST_ENV_JSON")
-        && let Ok(parsed) = serde_json::from_str::<BTreeMap<String, String>>(&raw)
-    {
-        return parsed;
-    }
-    let mut env = BTreeMap::new();
-    env.insert("python".to_string(), "3.12".to_string());
-    env.insert("implementation".to_string(), "cpython".to_string());
-    let platform = match std::env::consts::OS {
-        "macos" => "Darwin",
-        "linux" => "Linux",
-        "windows" => "Windows",
-        other => other,
-    };
-    let machine = match std::env::consts::ARCH {
-        "aarch64" => "arm64",
-        other => other,
-    };
-    env.insert("platform".to_string(), platform.to_string());
-    env.insert("machine".to_string(), machine.to_string());
-    env
-}
-
 fn emit_tuple(res: (i32, Vec<String>, Vec<String>)) -> i32 {
     let (code, stdout, stderr) = res;
     for line in stdout {
@@ -473,6 +471,7 @@ fn run() -> Result<i32, String> {
     // Fast paths that avoid spawning `git ls-files -z` when non-git or cache-satisfied.
     match &cli.command {
         Commands::Tests {
+            lang,
             lane,
             changed,
             changed_files,
@@ -480,6 +479,7 @@ fn run() -> Result<i32, String> {
             as_json,
         } => {
             let opts = TestsOpts {
+                lang: lang.clone(),
                 lane: lane.clone(),
                 changed: changed.clone(),
                 changed_files: changed_files.clone(),
@@ -710,31 +710,63 @@ fn run() -> Result<i32, String> {
         Commands::TestCache { mode } => {
             let cmd = match mode {
                 TestCacheSubcommand::Plan {
+                    runner,
+                    package,
                     lane,
                     tests_file,
                     closures_file,
+                    runner_arg,
                     pytest_arg,
+                    inventory,
+                    execution,
                     env,
                     ttl_days,
-                } => TestCacheCmd::Plan {
-                    lane,
-                    tests_file,
-                    closures_file,
-                    pytest_arg,
-                    env,
-                    ttl_days,
-                },
-                TestCacheSubcommand::Record { plan, junit, run } => {
-                    TestCacheCmd::Record { plan, junit, run }
+                } => {
+                    if runner != "pytest" && !pytest_arg.is_empty() {
+                        return Err("--pytest-arg requires the pytest runner".to_string());
+                    }
+                    TestCacheCmd::Plan(PlanOptions {
+                        runner,
+                        package,
+                        lane,
+                        tests_file,
+                        closures_file,
+                        args: if pytest_arg.is_empty() {
+                            runner_arg
+                        } else {
+                            pytest_arg
+                        },
+                        inventory,
+                        execution,
+                        env,
+                        ttl_days,
+                    })
                 }
+                TestCacheSubcommand::Record {
+                    plan,
+                    junit,
+                    vitest_json,
+                    receipt,
+                    run,
+                } => TestCacheCmd::Record {
+                    plan,
+                    junit,
+                    vitest_json,
+                    receipt,
+                    run,
+                },
                 TestCacheSubcommand::Report {
                     plan,
                     junit,
+                    vitest_json,
+                    receipt,
                     durations,
                     strict,
                 } => TestCacheCmd::Report {
                     plan,
                     junit,
+                    vitest_json,
+                    receipt,
                     durations,
                     strict,
                 },
@@ -744,16 +776,11 @@ fn run() -> Result<i32, String> {
                 }
                 TestCacheSubcommand::Prune { ttl_days } => TestCacheCmd::Prune { ttl_days },
             };
-            let today = today_utc();
-            let host_env = default_host_env();
-            let scanner_digest = std::env::var("MEIZEL_SCANNER_DIGEST").unwrap_or_default();
-            Ok(emit_tuple(cmd_tests::run_test_cache(
+            Ok(emit_tuple(test_cache_v2::run(
                 &universe,
                 &base,
                 &cmd,
-                &today,
-                &host_env,
-                &scanner_digest,
+                &today_utc(),
             )?))
         }
         Commands::Bootstrap { out } => {

@@ -92,7 +92,12 @@ RULES: dict[str, dict[str, str]] = {
         ),
         NAMES,
     ),
-    "test-cache": {"env": NAMES, "uncacheable-markers": NAMES},
+    "test-cache": {
+        "env": NAMES,
+        "uncacheable-markers": NAMES,
+        "unknown-external": NAMES,
+        "external-effects": REASONS,
+    },
     "typescript": {
         "scopes": NAMES,
         "import-sources": NAMES,
@@ -373,6 +378,11 @@ def _comment_section(section: str, value: object, where: str, into: _Sections) -
 def _names_section(rule: str, section: str, value: object, where: str, into: _Sections) -> None:
     if rule == "comments":
         _comment_section(section, value, where, into)
+    elif (rule, section) == ("test-cache", "unknown-external"):
+        if isinstance(value, str) and value in ("assume-clean", "unsafe"):
+            into.named[(rule, section)] = (value,)
+        else:
+            into.problems.append(f"{where} must be one of assume-clean, unsafe")
     elif (
         rule == "purity"
         and section.startswith("max-")

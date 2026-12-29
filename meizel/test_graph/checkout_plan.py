@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import configparser
 import hashlib
 import tomllib
 from collections import deque
@@ -19,6 +18,7 @@ from meizel.test_graph.model import (
     decode_raw_facts,
     encode_raw_facts,
 )
+from meizel.test_graph.pytest_collection import candidate_test_files, collectable_from_ini
 from meizel.test_graph.scan_facts import resolve_test_facts, scan_raw_test_facts
 
 __all__ = [
@@ -59,10 +59,6 @@ def _is_str_list(value: object) -> TypeGuard[list[str]]:
     return _is_array(value) and all(isinstance(item, str) for item in value)
 
 
-def _is_test_basename(name: str) -> bool:
-    return name != "conftest.py" and (name.startswith("test_") or name.endswith("_test.py"))
-
-
 def _discover_top_packages(
     python_files: tuple[str, ...],
     manifests: Mapping[str, str],
@@ -76,52 +72,12 @@ def _discover_top_packages(
     return frozenset(tops | {"tests"})
 
 
-def _parse_pytest_ini_patterns(ini_text: str) -> tuple[str, ...] | None:
-    parser = configparser.ConfigParser()
-    try:
-        parser.read_string(ini_text)
-    except configparser.Error:
-        return None
-    if not parser.has_option("pytest", "testpaths"):
-        return None
-    raw = parser.get("pytest", "testpaths")
-    entries = tuple(token.strip("/") for token in raw.split() if token.strip("/"))
-    return entries or None
-
-
-def _matches_ini_pattern(rel: str, pattern: str) -> bool:
-    parts = rel.split("/")
-    if pattern == "tests":
-        return parts[0] == "tests"
-    if pattern.endswith("/**/tests"):
-        prefix = pattern.removesuffix("/**/tests")
-        return (rel.startswith(f"{prefix}/") or parts[0] == prefix) and "tests" in parts[:-1]
-    return rel == pattern or rel.startswith(f"{pattern}/")
-
-
-def _candidate_test_files(python_files: tuple[str, ...], excluded: tuple[str, ...]) -> list[str]:
-    return [
-        rel
-        for rel in python_files
-        if not rel.startswith(excluded) and _is_test_basename(rel.rpartition("/")[2])
-    ]
-
-
-def _collectable_from_ini(candidates: list[str], ini_text: str) -> frozenset[str]:
-    patterns = _parse_pytest_ini_patterns(ini_text)
-    if patterns is None:
-        return frozenset(candidates)
-    return frozenset(
-        rel for rel in candidates if any(_matches_ini_pattern(rel, pat) for pat in patterns)
-    )
-
-
 def _discover_collectable(
     python_files: tuple[str, ...],
     config_texts: Mapping[str, str],
     excluded: tuple[str, ...],
 ) -> frozenset[str]:
-    candidates = _candidate_test_files(python_files, excluded)
+    candidates = candidate_test_files(python_files, excluded)
     pyproject = config_texts.get("pyproject.toml")
     if (
         pyproject is not None
@@ -136,7 +92,7 @@ def _discover_collectable(
         )
     ini_text = config_texts.get("pytest.ini")
     if ini_text is not None:
-        return _collectable_from_ini(candidates, ini_text)
+        return collectable_from_ini(candidates, ini_text)
     return frozenset(rel for rel in candidates if "tests" in rel.split("/")[:-1])
 
 

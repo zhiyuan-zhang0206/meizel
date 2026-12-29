@@ -85,6 +85,8 @@ fn builtin_rule_sections(rule: &str) -> Option<BTreeMap<String, Shape>> {
         "test-cache" => {
             m.insert("env".to_string(), Shape::Names);
             m.insert("uncacheable-markers".to_string(), Shape::Names);
+            m.insert("unknown-external".into(), Shape::Names);
+            m.insert("external-effects".into(), Shape::Reasons);
         }
         "typescript" => {
             for s in [
@@ -664,7 +666,13 @@ pub fn parse_policy_text(text: &str) -> (Policy, Vec<String>) {
                     }
                 }
                 Some(Shape::Names) => {
-                    if rule == "comments" {
+                    if rule == "test-cache" && section == "unknown-external" {
+                        if let Some(mode @ ("assume-clean" | "unsafe")) = value.as_str() {
+                            named.insert((rule.clone(), section.clone()), vec![mode.to_owned()]);
+                        } else {
+                            problems.push(format!("{where_} must be one of assume-clean, unsafe"));
+                        }
+                    } else if rule == "comments" {
                         if section == "allow-fixture-docstrings" {
                             if let Some(b) = value.as_bool() {
                                 named.insert(

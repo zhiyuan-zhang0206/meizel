@@ -87,7 +87,7 @@ fn ts_call_kind(name: &str) -> Option<&'static str> {
 
 #[path = "ts_dependency_scan.rs"]
 mod dependency_scan;
-pub(crate) use dependency_scan::scan_dependencies;
+pub(crate) use dependency_scan::{discover_typescript_tests, scan_dependencies};
 
 #[derive(Clone, Copy, Eq, Hash, PartialEq)]
 enum ModuleConditions {

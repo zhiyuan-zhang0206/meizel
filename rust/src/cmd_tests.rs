@@ -4,10 +4,7 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
-use quick_xml::Reader;
-use quick_xml::events::{BytesStart, Event};
 use rayon::prelude::*;
-use regex::Regex;
 use ruff_python_ast as ast;
 use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
 use ruff_python_parser::parse_module;
@@ -29,8 +26,6 @@ const FACT_PYTESTER_NATIVE: i64 = 8;
 const FACT_SYNTAX_ERROR: i64 = 16;
 const FACT_UNANCHORED_READ: i64 = 32;
 
-const SCHEMA: &str = "v1";
-const PASS_PREFIX: &str = "test-pass:v1:";
 const POLICY_FILE: &str = "meizel.policy.toml";
 
 const CACHE_DB: &str = "meizel-scan-cache-v1.sqlite3";
@@ -47,7 +42,7 @@ const CACHE_PUT_SQL: &str =
     "INSERT OR REPLACE INTO scan_cache (k, v, used_at, sz) VALUES (?, ?, unixepoch(), ?)";
 const CACHE_LIST_SQL: &str = "SELECT k, v FROM scan_cache WHERE substr(k, 1, ?) = ?";
 const CACHE_DELETE_SQL: &str = "DELETE FROM scan_cache WHERE k = ?";
-const CACHE_EVICT_SQL: &str = "SELECT rowid, sz FROM scan_cache WHERE (substr(k, 1, 5) = 'pass:') = ? ORDER BY used_at, rowid LIMIT 256";
+const CACHE_EVICT_SQL: &str = "SELECT rowid, sz FROM scan_cache WHERE (substr(k, 1, 5) = 'pass:' OR substr(k, 1, 10) = 'test-pass:') = ? ORDER BY used_at, rowid LIMIT 256";
 
 const CONFIG_EXACT: &[&str] = &[
     "pyproject.toml",
@@ -78,77 +73,18 @@ const DYN_FILE_CALLS: &[&str] = &[
     "spec_from_file_location",
     "importlib.util.spec_from_file_location",
 ];
-const NOISE_WITH_VALUE: &[&str] = &[
-    "-n",
-    "--numprocesses",
-    "--dist",
-    "--junit-xml",
-    "--junitxml",
-    "--count",
-    "--files-from",
-    "--durations",
-    "--durations-min",
-    "--tb",
-    "--color",
-];
-const TAKES_VALUE: &[&str] = &[
-    "-m",
-    "-k",
-    "-p",
-    "-c",
-    "-W",
-    "-o",
-    "--ignore",
-    "--ignore-glob",
-    "--rootdir",
-    "--deselect",
-    "--confcutdir",
-    "--import-mode",
-    "--maxfail",
-];
 
 // ---------------------------------------------------------------------------
 // Public CLI types and entry points
 // ---------------------------------------------------------------------------
 
 pub struct TestsOpts {
+    pub lang: String,
     pub lane: Option<String>,
     pub changed: Option<Vec<String>>,
     pub changed_files: Option<String>,
     pub base_ref: Option<String>,
     pub as_json: bool,
-}
-
-pub enum TestCacheCmd {
-    Plan {
-        lane: String,
-        tests_file: Option<String>,
-        closures_file: Option<String>,
-        pytest_arg: Vec<String>,
-        env: Vec<String>,
-        ttl_days: i64,
-    },
-    Record {
-        plan: String,
-        junit: Vec<String>,
-        run: String,
-    },
-    Report {
-        plan: String,
-        junit: Vec<String>,
-        durations: Option<String>,
-        strict: bool,
-    },
-    Export {
-        ttl_days: i64,
-    },
-    Import {
-        file: String,
-        ttl_days: i64,
-    },
-    Prune {
-        ttl_days: i64,
-    },
 }
 
 /// Returns Ok((exit_code, stdout_lines, stderr_lines)) for `meizel tests` using the
@@ -169,6 +105,24 @@ pub fn run_tests_fast(
         return Err(format!(
             "invalid --lane {lane:?} (expected static or native)"
         ));
+    }
+
+    let listing = opts.changed.is_none() && opts.changed_files.is_none();
+    if opts.lang != "python" || (!listing && has_test_contracts(root, opts.base_ref.as_deref())) {
+        let universe = Universe::from_repo(root).map_err(|error| error.to_string())?;
+        let changed =
+            read_changed_paths(base, opts.changed.as_deref(), opts.changed_files.as_deref())?
+                .iter()
+                .map(|path| crate::lexical_changed_target(root, base, path))
+                .collect::<Result<Vec<_>, _>>()?;
+        let result = crate::test_dependencies::query_runner_tests(
+            &universe,
+            &changed,
+            &opts.lang,
+            opts.base_ref.as_deref(),
+            listing,
+        )?;
+        return Ok(format_runner_query(result, opts, listing));
     }
 
     if opts.changed.is_none() && opts.changed_files.is_none() {
@@ -228,6 +182,90 @@ pub fn run_tests_fast(
         Universe::non_git(root)
     };
     run_tests_with_cache(&universe, base, opts, cache.enabled)
+}
+
+fn has_test_contracts(root: &Path, base_ref: Option<&str>) -> bool {
+    if fs::read_to_string(root.join(POLICY_FILE))
+        .is_ok_and(|policy| policy.contains("contract-edges"))
+    {
+        return true;
+    }
+    base_ref
+        .filter(|reference| !reference.starts_with('-'))
+        .is_some_and(|reference| {
+            Universe::non_git(root)
+                .git_show(reference, POLICY_FILE)
+                .is_some_and(|policy| policy.contains("contract-edges"))
+        })
+}
+
+fn format_runner_query(
+    result: crate::test_dependencies::TestQuery,
+    opts: &TestsOpts,
+    listing: bool,
+) -> (i32, Vec<String>, Vec<String>) {
+    let tests: Vec<_> = result
+        .tests
+        .into_iter()
+        .filter(|path| {
+            opts.lane
+                .as_deref()
+                .is_none_or(|lane| result.native.contains_key(path) == (lane == "native"))
+        })
+        .collect();
+    if opts.as_json {
+        let mut obj = BTreeMap::from([
+            ("count".to_owned(), JsonVal::Int(tests.len() as i64)),
+            (
+                "lane".to_owned(),
+                opts.lane
+                    .as_ref()
+                    .map_or(JsonVal::Null, |lane| JsonVal::Str(lane.clone())),
+            ),
+        ]);
+        if listing && opts.lane.as_deref() == Some("native") {
+            obj.insert(
+                "reasons".into(),
+                JsonVal::Obj(
+                    tests
+                        .iter()
+                        .map(|path| (path.clone(), JsonVal::Str(result.native[path].clone())))
+                        .collect(),
+                ),
+            );
+        }
+        if !listing || result.decision == "FULL" {
+            obj.insert("decision".into(), JsonVal::Str(result.decision.into()));
+            obj.insert("reason".into(), JsonVal::Str(result.reason.into()));
+            obj.insert(
+                "diagnostics".into(),
+                JsonVal::Arr(result.diagnostics.into_iter().map(JsonVal::Str).collect()),
+            );
+        }
+        if !result.full_scopes.is_empty() {
+            obj.insert(
+                "full_scopes".into(),
+                JsonVal::Arr(result.full_scopes.into_iter().map(JsonVal::Str).collect()),
+            );
+        }
+        obj.insert(
+            "tests".into(),
+            JsonVal::Arr(tests.into_iter().map(JsonVal::Str).collect()),
+        );
+        return (
+            0,
+            vec![format_py_json(&JsonVal::Obj(obj), JsonFmt::Pretty)],
+            Vec::new(),
+        );
+    }
+    if result.decision == "FULL" {
+        let error = vec![format!("meizel: full suite required ({})", result.reason)];
+        if opts.lang != "python" {
+            return (2, Vec::new(), error);
+        }
+        return (0, tests, error);
+    }
+    (0, tests, Vec::new())
 }
 
 fn format_lanes_output(
@@ -394,61 +432,11 @@ fn run_tests_with_cache(
     Ok((0, selected, stderr))
 }
 
-/// `host_env` holds python/implementation/platform/machine (+ declared `env:<NAME>` values)
-/// when supplied by `meizel/entry.py` via env var `MEIZEL_HOST_ENV_JSON` (or computed directly
-/// if absent); `scanner_digest` comes from `MEIZEL_SCANNER_DIGEST` if supplied, else computed
-/// deterministically from `meizel/` sources (or binary digest fallback).
-pub fn run_test_cache(
-    universe: &Universe,
-    base: &Path,
-    cmd: &TestCacheCmd,
-    today: &str,
-    host_env: &BTreeMap<String, String>,
-    scanner_digest: &str,
-) -> Result<(i32, Vec<String>, Vec<String>), String> {
-    match cmd {
-        TestCacheCmd::Plan {
-            lane,
-            tests_file,
-            closures_file,
-            pytest_arg,
-            env,
-            ttl_days,
-        } => run_cache_plan(
-            universe,
-            base,
-            lane,
-            tests_file.as_deref(),
-            closures_file.as_deref(),
-            pytest_arg,
-            env,
-            *ttl_days,
-            today,
-            host_env,
-            scanner_digest,
-        ),
-        TestCacheCmd::Record { plan, junit, run } => {
-            run_cache_record(universe, base, plan, junit, run, today)
-        }
-        TestCacheCmd::Report {
-            plan,
-            junit,
-            durations,
-            strict,
-        } => run_cache_report(base, plan, junit, durations.as_deref(), *strict),
-        TestCacheCmd::Export { ttl_days } => run_cache_export(universe, today, *ttl_days),
-        TestCacheCmd::Import { file, ttl_days } => {
-            run_cache_import(universe, base, file, today, *ttl_days)
-        }
-        TestCacheCmd::Prune { ttl_days } => run_cache_prune(universe, today, *ttl_days),
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Hashing, JSON formatting (Python json.dumps parity), dates, paths
 // ---------------------------------------------------------------------------
 
-fn sha256_hex(bytes: &[u8]) -> String {
+pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
     let digest = Sha256::digest(bytes);
     let mut out = String::with_capacity(64);
     for b in digest {
@@ -506,7 +494,7 @@ fn fallback_scanner_digest(root: &Path) -> String {
 }
 
 /// Encodes a string matching Python `json.dumps(s, ensure_ascii=True)`.
-fn py_json_str(s: &str) -> String {
+pub(crate) fn py_json_str(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
     for c in s.chars() {
@@ -518,7 +506,7 @@ fn py_json_str(s: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
+            c if (c as u32) < 0x20 || c == '\x7f' => {
                 let _ = write!(out, "\\u{:04x}", c as u32);
             }
             c if c.is_ascii() => out.push(c),
@@ -535,8 +523,9 @@ fn py_json_str(s: &str) -> String {
 }
 
 #[derive(Clone)]
-enum JsonVal {
+pub(crate) enum JsonVal {
     Null,
+    Bool(bool),
     Int(i64),
     Float(f64),
     Str(String),
@@ -545,7 +534,7 @@ enum JsonVal {
 }
 
 #[derive(Clone, Copy)]
-enum JsonFmt {
+pub(crate) enum JsonFmt {
     Default,
     Pretty,
 }
@@ -569,6 +558,7 @@ fn format_py_float(v: f64) -> String {
 fn write_py_json(val: &JsonVal, fmt: JsonFmt, depth: usize, out: &mut String) {
     match val {
         JsonVal::Null => out.push_str("null"),
+        JsonVal::Bool(v) => out.push_str(if *v { "true" } else { "false" }),
         JsonVal::Int(i) => {
             let _ = write!(out, "{i}");
         }
@@ -647,7 +637,7 @@ fn write_py_json(val: &JsonVal, fmt: JsonFmt, depth: usize, out: &mut String) {
     }
 }
 
-fn format_py_json(val: &JsonVal, fmt: JsonFmt) -> String {
+pub(crate) fn format_py_json(val: &JsonVal, fmt: JsonFmt) -> String {
     let mut out = String::new();
     write_py_json(val, fmt, 0, &mut out);
     out
@@ -672,20 +662,20 @@ fn days_in_month(year: i64, month: i64) -> i64 {
     }
 }
 
-fn date_to_jdn(s: &str) -> Option<i64> {
+pub(crate) fn date_to_jdn(s: &str) -> Option<i64> {
     let b = s.as_bytes();
     if b.len() != 10 || b[4] != b'-' || b[7] != b'-' {
         return None;
     }
-    let year: i64 = s[0..4].parse().ok()?;
-    let month: i64 = s[5..7].parse().ok()?;
-    let day: i64 = s[8..10].parse().ok()?;
     if !s[0..4].bytes().all(|c| c.is_ascii_digit())
         || !s[5..7].bytes().all(|c| c.is_ascii_digit())
         || !s[8..10].bytes().all(|c| c.is_ascii_digit())
     {
         return None;
     }
+    let year: i64 = s[0..4].parse().ok()?;
+    let month: i64 = s[5..7].parse().ok()?;
+    let day: i64 = s[8..10].parse().ok()?;
     if !(1..=9999).contains(&year) || !(1..=12).contains(&month) {
         return None;
     }
@@ -736,7 +726,7 @@ fn resolve_best_effort(path: &Path) -> PathBuf {
     lex
 }
 
-fn relative_target(root: &Path, base: &Path, raw: &str) -> Result<String, String> {
+pub(crate) fn relative_target(root: &Path, base: &Path, raw: &str) -> Result<String, String> {
     let canon_root = resolve_best_effort(root);
     let resolved = resolve_best_effort(&base.join(raw));
     let rel = resolved
@@ -746,11 +736,11 @@ fn relative_target(root: &Path, base: &Path, raw: &str) -> Result<String, String
     Ok(if s == "." { String::new() } else { s })
 }
 
-fn read_text_at(base: &Path, rel: &str) -> Result<String, String> {
+pub(crate) fn read_text_at(base: &Path, rel: &str) -> Result<String, String> {
     fs::read_to_string(base.join(rel)).map_err(|e| format!("{rel}: cannot read: {e}"))
 }
 
-fn read_lines(base: &Path, rel: &str) -> Result<Vec<String>, String> {
+pub(crate) fn read_lines(base: &Path, rel: &str) -> Result<Vec<String>, String> {
     let text = read_text_at(base, rel)?;
     Ok(text
         .lines()
@@ -760,7 +750,7 @@ fn read_lines(base: &Path, rel: &str) -> Result<Vec<String>, String> {
         .collect())
 }
 
-fn read_json_at(base: &Path, rel: &str) -> Result<serde_json::Value, String> {
+pub(crate) fn read_json_at(base: &Path, rel: &str) -> Result<serde_json::Value, String> {
     let text = fs::read_to_string(base.join(rel))
         .map_err(|e| format!("{rel}: cannot read as JSON: {e}"))?;
     serde_json::from_str(&text).map_err(|e| format!("{rel}: cannot read as JSON: {e}"))
@@ -768,6 +758,17 @@ fn read_json_at(base: &Path, rel: &str) -> Result<serde_json::Value, String> {
 
 fn read_changed_targets(
     root: &Path,
+    base: &Path,
+    raw_changed: Option<&[String]>,
+    changed_file: Option<&str>,
+) -> Result<Vec<String>, String> {
+    read_changed_paths(base, raw_changed, changed_file)?
+        .iter()
+        .map(|path| relative_target(root, base, path))
+        .collect()
+}
+
+fn read_changed_paths(
     base: &Path,
     raw_changed: Option<&[String]>,
     changed_file: Option<&str>,
@@ -783,10 +784,7 @@ fn read_changed_targets(
                 .map(str::to_string),
         );
     }
-    collected
-        .iter()
-        .map(|p| relative_target(root, base, p))
-        .collect()
+    Ok(collected)
 }
 
 fn rpartition_slash(s: &str) -> (&str, &str) {
@@ -975,7 +973,7 @@ fn salvage_cache_passes(db_path: &Path, max_bytes: u64) -> Vec<(String, String, 
         return Vec::new();
     };
     let Ok(mut stmt) =
-        conn.prepare("SELECT k, v FROM scan_cache WHERE k >= 'pass:' AND k < 'pass;' LIMIT 50000")
+        conn.prepare("SELECT k, v FROM scan_cache WHERE (k >= 'pass:' AND k < 'pass;') OR (k >= 'test-pass:' AND k < 'test-pass;') LIMIT 50000")
     else {
         return Vec::new();
     };
@@ -1107,7 +1105,7 @@ fn put_cache_entries(
     }
 }
 
-fn cache_get_many(universe: &Universe, keys: &[String]) -> BTreeMap<String, String> {
+pub(crate) fn cache_get_many(universe: &Universe, keys: &[String]) -> BTreeMap<String, String> {
     let mut seen = FxHashSet::default();
     let unique: Vec<&str> = keys
         .iter()
@@ -1176,7 +1174,7 @@ fn cache_get_many(universe: &Universe, keys: &[String]) -> BTreeMap<String, Stri
     }
 }
 
-fn cache_put_many(universe: &Universe, entries: &BTreeMap<String, String>) {
+pub(crate) fn cache_put_many(universe: &Universe, entries: &BTreeMap<String, String>) {
     if entries.is_empty() {
         return;
     }
@@ -1220,7 +1218,7 @@ fn cache_put_many(universe: &Universe, entries: &BTreeMap<String, String>) {
     }
 }
 
-fn cache_items(universe: &Universe, prefix: &str) -> BTreeMap<String, String> {
+pub(crate) fn cache_items(universe: &Universe, prefix: &str) -> BTreeMap<String, String> {
     let Some(common) = universe.git_common_dir() else {
         return BTreeMap::new();
     };
@@ -1249,7 +1247,7 @@ fn cache_items(universe: &Universe, prefix: &str) -> BTreeMap<String, String> {
     out
 }
 
-fn cache_delete_many(universe: &Universe, keys: &[String]) {
+pub(crate) fn cache_delete_many(universe: &Universe, keys: &[String]) {
     if keys.is_empty() {
         return;
     }
@@ -3228,6 +3226,121 @@ fn discover_collectable(
         .collect())
 }
 
+pub(crate) fn python_test_inputs(
+    universe: &Universe,
+    use_cache: bool,
+) -> Result<crate::test_dependencies::PythonTestInputs, String> {
+    use crate::test_dependencies::{PythonTestInputs, RunnerProfile};
+    let scanner = fallback_scanner_digest(&universe.root);
+    let mut state = load_test_graph_state(universe, &scanner, None, use_cache)?;
+    let checkout = &mut state.checkout;
+    let mut packages = BTreeSet::from([String::new()]);
+    for path in &universe.files_sorted {
+        let name = path.rsplit('/').next().unwrap_or(path);
+        if matches!(name, "pytest.ini" | "pyproject.toml" | "uv.lock")
+            || (name.starts_with("requirements") && name.ends_with(".txt"))
+        {
+            packages.insert(crate::model::parent_of(path).to_owned());
+        }
+    }
+    let mut grouped: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for path in &checkout.python_files {
+        let name = path.rsplit('/').next().unwrap_or(path);
+        if !is_test_basename(name) || starts_with_any(path, &checkout.graph.excluded_prefixes) {
+            continue;
+        }
+        let package = packages
+            .iter()
+            .filter(|package| {
+                package.is_empty()
+                    || path
+                        .strip_prefix(package.as_str())
+                        .is_some_and(|suffix| suffix.starts_with('/'))
+            })
+            .max_by_key(|package| package.len())
+            .map_or("", String::as_str);
+        if !package.is_empty() || checkout.collectable.contains(path) {
+            grouped
+                .entry(package.to_owned())
+                .or_default()
+                .push(path.clone());
+        }
+    }
+    let mut profiles = Vec::new();
+    let mut all_tests = BTreeSet::new();
+    for (package, mut files) in grouped {
+        let prefix = if package.is_empty() {
+            String::new()
+        } else {
+            format!("{package}/")
+        };
+        let ini = format!("{prefix}pytest.ini");
+        let toml = format!("{prefix}pyproject.toml");
+        let config = if universe.files.contains(&ini) {
+            Some(ini.clone())
+        } else {
+            universe.files.contains(&toml).then_some(toml)
+        };
+        if !package.is_empty() && config.as_ref() == Some(&ini) {
+            let text = universe
+                .load_text(&ini)
+                .map_err(|error| format!("{ini}: {error}"))?;
+            if let Some(patterns) = parse_pytest_ini_patterns(&text) {
+                files.retain(|path| {
+                    patterns.iter().any(|pattern| {
+                        matches_ini_pattern(path.strip_prefix(&prefix).unwrap_or(path), pattern)
+                    })
+                });
+            }
+        }
+        if files.is_empty() {
+            continue;
+        }
+        files.sort();
+        all_tests.extend(files.iter().cloned());
+        let inputs = config.iter().cloned().collect();
+        profiles.push(RunnerProfile {
+            runner: "pytest".into(),
+            package,
+            config,
+            files,
+            inputs,
+            incomplete_reason: None,
+            native_reasons: Vec::new(),
+        });
+    }
+    checkout.collectable = all_tests;
+    let lanes = derive_test_lanes(checkout, &state.facts);
+    let native_reasons: BTreeMap<_, _> = lanes.reasons.into_iter().collect();
+    let mut forbidden = BTreeMap::new();
+    let text = universe.load_text(POLICY_FILE).ok();
+    let markers = CachePolicy::from_policy_text(text.as_deref()).uncacheable_markers;
+    for test in checkout.collectable.difference(&lanes.native_tests) {
+        if let Some(facts) = state.facts.get(test)
+            && let Some(marker) = facts
+                .markers
+                .iter()
+                .filter(|marker| markers.contains(*marker))
+                .min()
+        {
+            forbidden.insert(test.clone(), format!("marker:{marker}"));
+        }
+    }
+    let closures = input_closures(checkout, &state.facts);
+    Ok(PythonTestInputs {
+        profiles,
+        native_reasons,
+        forbidden,
+        closures,
+        unanchored_sites: state
+            .facts
+            .iter()
+            .filter(|(_, facts)| !facts.unanchored_sites.is_empty())
+            .map(|(path, facts)| (path.clone(), facts.unanchored_sites.clone()))
+            .collect(),
+    })
+}
+
 fn tests_directories(path: &str) -> Vec<String> {
     let parts: Vec<&str> = path.split('/').collect();
     parts[..parts.len().saturating_sub(1)]
@@ -4371,9 +4484,9 @@ fn select_impacted_tests(
 }
 
 #[derive(Clone)]
-struct InputClosure {
-    files: std::sync::Arc<BTreeSet<String>>,
-    unbounded: Option<String>,
+pub(crate) struct InputClosure {
+    pub(crate) files: std::sync::Arc<BTreeSet<String>>,
+    pub(crate) unbounded: Option<String>,
 }
 
 fn global_imports<'a>(
@@ -4527,13 +4640,7 @@ fn input_closures(
         })
         .collect()
 }
-
-// ---------------------------------------------------------------------------
-// Test cache key, store, plan, outcomes, and subcommands
-// ---------------------------------------------------------------------------
-
 struct CachePolicy {
-    env: Vec<String>,
     uncacheable_markers: BTreeSet<String>,
     unknown_external_unsafe: bool,
     external_effects: BTreeMap<String, bool>,
@@ -4545,7 +4652,6 @@ impl CachePolicy {
         uncacheable_markers.insert("flaky".to_string());
         let Ok(doc) = toml::from_str::<toml::Value>(policy_text.unwrap_or("")) else {
             return Self {
-                env: Vec::new(),
                 uncacheable_markers,
                 unknown_external_unsafe: false,
                 external_effects: BTreeMap::new(),
@@ -4553,23 +4659,11 @@ impl CachePolicy {
         };
         let Some(table) = doc.get("test-cache").and_then(toml::Value::as_table) else {
             return Self {
-                env: Vec::new(),
                 uncacheable_markers,
                 unknown_external_unsafe: false,
                 external_effects: BTreeMap::new(),
             };
         };
-        let mut env: Vec<String> = table
-            .get("env")
-            .and_then(toml::Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(toml::Value::as_str)
-                    .map(str::to_string)
-                    .collect()
-            })
-            .unwrap_or_default();
-        env.sort();
         if let Some(arr) = table
             .get("uncacheable-markers")
             .and_then(toml::Value::as_array)
@@ -4594,7 +4688,6 @@ impl CachePolicy {
             })
             .unwrap_or_default();
         Self {
-            env,
             uncacheable_markers,
             unknown_external_unsafe,
             external_effects,
@@ -4621,840 +4714,4 @@ impl CachePolicy {
         }
         self.unknown_external_unsafe
     }
-}
-
-fn is_test_path_arg(arg: &str) -> bool {
-    arg.contains('/') || arg.contains("::") || arg.ends_with(".py")
-}
-
-fn normalize_pytest_args(args: &[String]) -> Vec<String> {
-    let noise_re = Regex::new(r"^-(?:q+|v+|r[a-zA-Z]+|n\d+)$").unwrap();
-    let mut kept = Vec::new();
-    let mut index = 0;
-    while index < args.len() {
-        let arg = &args[index];
-        index += 1;
-        let name = arg.split_once('=').map_or(arg.as_str(), |(n, _)| n);
-        let mut value: Option<&str> = None;
-        if !arg.contains('=')
-            && (NOISE_WITH_VALUE.contains(&name) || TAKES_VALUE.contains(&name))
-            && index < args.len()
-        {
-            value = Some(&args[index]);
-            index += 1;
-        }
-        if NOISE_WITH_VALUE.contains(&name) || noise_re.is_match(arg) {
-            continue;
-        }
-        let eq_val = arg.split_once('=').map_or("", |(_, v)| v);
-        let effective_val = value.filter(|v| !v.is_empty()).unwrap_or(eq_val);
-        if name == "-o" && effective_val.starts_with("junit_family") {
-            continue;
-        }
-        if !arg.starts_with('-') && is_test_path_arg(arg) {
-            continue;
-        }
-        kept.push(arg.clone());
-        if let Some(v) = value {
-            kept.push(v.to_string());
-        }
-    }
-    kept
-}
-
-fn closure_digest(files: &BTreeSet<String>, digests: &BTreeMap<String, String>) -> String {
-    let mut hasher = Sha256::new();
-    for path in files {
-        hasher.update(path.as_bytes());
-        hasher.update(b"\0");
-        hasher.update(
-            digests
-                .get(path)
-                .map_or("absent", String::as_str)
-                .as_bytes(),
-        );
-        hasher.update(b"\0");
-    }
-    let mut out = String::with_capacity(64);
-    for b in hasher.finalize() {
-        let _ = write!(out, "{b:02x}");
-    }
-    out
-}
-
-/// Exact key-order compact Python JSON matching `meizel/test_graph/cache_key.py::result_key`.
-fn result_key(
-    test: &str,
-    lane: &str,
-    normalized_args: &[String],
-    environment: &BTreeMap<String, String>,
-    tool: &str,
-    files_digest: &str,
-) -> String {
-    let mut material = String::from("{\"schema\":");
-    material.push_str(&py_json_str(SCHEMA));
-    material.push_str(",\"tool\":");
-    material.push_str(&py_json_str(tool));
-    material.push_str(",\"test\":");
-    material.push_str(&py_json_str(test));
-    material.push_str(",\"lane\":");
-    material.push_str(&py_json_str(lane));
-    material.push_str(",\"args\":[");
-    for (i, arg) in normalized_args.iter().enumerate() {
-        if i > 0 {
-            material.push(',');
-        }
-        material.push_str(&py_json_str(arg));
-    }
-    material.push_str("],\"environment\":[");
-    for (i, (k, v)) in environment.iter().enumerate() {
-        if i > 0 {
-            material.push(',');
-        }
-        material.push('[');
-        material.push_str(&py_json_str(k));
-        material.push(',');
-        material.push_str(&py_json_str(v));
-        material.push(']');
-    }
-    material.push_str("],\"files\":");
-    material.push_str(&py_json_str(files_digest));
-    material.push('}');
-    sha256_hex(material.as_bytes())
-}
-
-fn pass_key(key: &str) -> String {
-    format!("{PASS_PREFIX}{key}")
-}
-
-fn encode_pass(day: &str, run: &str) -> String {
-    format!(
-        "{{\"day\":{},\"run\":{}}}",
-        py_json_str(day),
-        py_json_str(run)
-    )
-}
-
-fn decode_pass(value: &str) -> Option<serde_json::Map<String, serde_json::Value>> {
-    let val: serde_json::Value = serde_json::from_str(value).ok()?;
-    match val {
-        serde_json::Value::Object(map) => Some(map),
-        _ => None,
-    }
-}
-
-fn is_fresh(value: &str, today: &str, ttl_days: i64) -> bool {
-    let Some(record) = decode_pass(value) else {
-        return false;
-    };
-    let Some(day) = record.get("day").and_then(serde_json::Value::as_str) else {
-        return false;
-    };
-    let (Some(today_jdn), Some(day_jdn)) = (date_to_jdn(today), date_to_jdn(day)) else {
-        return false;
-    };
-    today_jdn - day_jdn <= ttl_days
-}
-
-struct TestPlan {
-    keys: BTreeMap<String, String>,
-    skippable: Vec<String>,
-    run: Vec<String>,
-    uncacheable: BTreeMap<String, String>,
-    unbounded: BTreeMap<String, String>,
-    unanchored_sites: BTreeMap<String, Vec<(usize, String)>>,
-}
-
-impl TestPlan {
-    fn as_json(&self) -> String {
-        let mut obj = BTreeMap::new();
-        obj.insert(
-            "keys".to_string(),
-            JsonVal::Obj(
-                self.keys
-                    .iter()
-                    .map(|(k, v)| (k.clone(), JsonVal::Str(v.clone())))
-                    .collect(),
-            ),
-        );
-        obj.insert(
-            "run".to_string(),
-            JsonVal::Arr(self.run.iter().cloned().map(JsonVal::Str).collect()),
-        );
-        obj.insert("schema".to_string(), JsonVal::Str(SCHEMA.to_string()));
-        obj.insert(
-            "skippable".to_string(),
-            JsonVal::Arr(self.skippable.iter().cloned().map(JsonVal::Str).collect()),
-        );
-        obj.insert(
-            "unbounded".to_string(),
-            JsonVal::Obj(
-                self.unbounded
-                    .iter()
-                    .map(|(k, v)| (k.clone(), JsonVal::Str(v.clone())))
-                    .collect(),
-            ),
-        );
-        obj.insert(
-            "uncacheable".to_string(),
-            JsonVal::Obj(
-                self.uncacheable
-                    .iter()
-                    .map(|(k, v)| (k.clone(), JsonVal::Str(v.clone())))
-                    .collect(),
-            ),
-        );
-        obj.insert(
-            "unanchored_sites".to_string(),
-            JsonVal::Obj(
-                self.unanchored_sites
-                    .iter()
-                    .map(|(path, sites)| {
-                        (
-                            path.clone(),
-                            JsonVal::Arr(
-                                sites
-                                    .iter()
-                                    .map(|(line, reason)| {
-                                        JsonVal::Arr(vec![
-                                            JsonVal::Int(i64::try_from(*line).unwrap_or(i64::MAX)),
-                                            JsonVal::Str(reason.clone()),
-                                        ])
-                                    })
-                                    .collect(),
-                            ),
-                        )
-                    })
-                    .collect(),
-            ),
-        );
-        format_py_json(&JsonVal::Obj(obj), JsonFmt::Pretty)
-    }
-}
-
-fn host_closures(
-    base: &Path,
-    rel: &str,
-    tree: &std::sync::Arc<BTreeSet<String>>,
-) -> Result<BTreeMap<String, InputClosure>, String> {
-    let doc = read_json_at(base, rel)?;
-    let obj = doc
-        .as_object()
-        .ok_or_else(|| format!("{rel}: closures must be a JSON object"))?;
-    let all_arc = std::sync::Arc::clone(tree);
-    let mut closures = BTreeMap::new();
-    for (test, entry) in obj {
-        let entry_obj = entry.as_object();
-        let reason = entry_obj
-            .and_then(|m| m.get("unbounded"))
-            .and_then(serde_json::Value::as_str);
-        let files = entry_obj
-            .and_then(|m| m.get("files"))
-            .and_then(serde_json::Value::as_array);
-        if let Some(r) = reason {
-            closures.insert(
-                test.clone(),
-                InputClosure {
-                    files: std::sync::Arc::clone(&all_arc),
-                    unbounded: Some(r.to_string()),
-                },
-            );
-        } else if let Some(arr) = files {
-            let set: BTreeSet<String> = arr
-                .iter()
-                .filter_map(serde_json::Value::as_str)
-                .map(str::to_string)
-                .collect();
-            closures.insert(
-                test.clone(),
-                InputClosure {
-                    files: std::sync::Arc::new(set),
-                    unbounded: None,
-                },
-            );
-        } else {
-            return Err(format!(
-                "{rel}: {test}: expected {{files: [...]}} or {{unbounded: reason}}"
-            ));
-        }
-    }
-    Ok(closures)
-}
-
-fn build_environment(
-    host_env: &BTreeMap<String, String>,
-    policy: &CachePolicy,
-    extra: &[String],
-) -> Result<BTreeMap<String, String>, String> {
-    let mut env = host_env.clone();
-    for name in &policy.env {
-        env.entry(format!("env:{name}"))
-            .or_insert_with(|| std::env::var(name).unwrap_or_default());
-    }
-    for item in extra {
-        let Some((name, value)) = item.split_once('=') else {
-            return Err(format!("--env {item}: expected NAME=VALUE"));
-        };
-        if name.is_empty() {
-            return Err(format!("--env {item}: expected NAME=VALUE"));
-        }
-        env.insert(format!("extra:{name}"), value.to_string());
-    }
-    Ok(env)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn run_cache_plan(
-    universe: &Universe,
-    base: &Path,
-    lane: &str,
-    tests_file: Option<&str>,
-    closures_file: Option<&str>,
-    pytest_arg: &[String],
-    extra_env: &[String],
-    ttl_days: i64,
-    today: &str,
-    host_env: &BTreeMap<String, String>,
-    scanner_digest: &str,
-) -> Result<(i32, Vec<String>, Vec<String>), String> {
-    if lane != "static" && lane != "native" {
-        return Err(format!(
-            "invalid --lane {lane:?} (expected static or native)"
-        ));
-    }
-    if universe.git_common_dir().is_none() {
-        return Err(format!(
-            "{}: the test cache needs a git checkout",
-            universe.root.display()
-        ));
-    }
-    let state = load_test_graph_state(universe, scanner_digest, None, true)?;
-    let lanes = load_lanes_with_state(universe, scanner_digest, &state, true)?;
-    let in_lane = if lane == "static" {
-        &lanes.static_tests
-    } else {
-        &lanes.native_tests
-    };
-    let tests: BTreeSet<String> = match tests_file {
-        Some(tf) => read_lines(base, tf)?
-            .into_iter()
-            .filter(|line| state.checkout.collectable.contains(line))
-            .collect(),
-        None => in_lane.clone(),
-    };
-    let closures = match closures_file {
-        Some(cf) => host_closures(base, cf, &state.checkout.all_files)?,
-        None => input_closures(&state.checkout, &state.facts),
-    };
-    let policy_text = universe.load_text(POLICY_FILE).ok();
-    let policy = CachePolicy::from_policy_text(policy_text.as_deref());
-    let passes: FxHashSet<String> = cache_items(universe, PASS_PREFIX)
-        .into_iter()
-        .filter(|(_, value)| is_fresh(value, today, ttl_days))
-        .filter_map(|(key, _)| key.strip_prefix(PASS_PREFIX).map(str::to_string))
-        .collect();
-    let environment = build_environment(host_env, &policy, extra_env)?;
-    let norm_args = normalize_pytest_args(pytest_arg);
-    let native_reasons: FxHashMap<&str, &str> = lanes
-        .reasons
-        .iter()
-        .map(|(t, r)| (t.as_str(), r.as_str()))
-        .collect();
-
-    let mut keys = BTreeMap::new();
-    let mut uncacheable = BTreeMap::new();
-    let mut unbounded = BTreeMap::new();
-    let mut skippable = Vec::new();
-    let mut memo: FxHashMap<BTreeSet<String>, String> = FxHashMap::default();
-    let mut all_digest: Option<String> = None;
-
-    for test in &tests {
-        let reason = if lanes.native_tests.contains(test) {
-            Some(format!(
-                "native-lane:{}",
-                native_reasons.get(test.as_str()).copied().unwrap_or("")
-            ))
-        } else if let Some(test_facts) = state.facts.get(test) {
-            test_facts
-                .markers
-                .iter()
-                .find(|m| policy.uncacheable_markers.contains(*m))
-                .map(|m| format!("marker:{m}"))
-        } else {
-            Some("no-facts".to_string())
-        };
-        let closure = closures.get(test);
-        if reason.is_some() || closure.is_none() {
-            uncacheable.insert(
-                test.clone(),
-                reason.unwrap_or_else(|| "no-closure".to_string()),
-            );
-            continue;
-        }
-        let closure = closure.unwrap();
-        if let Some(ref ub) = closure.unbounded {
-            unbounded.insert(test.clone(), ub.clone());
-        }
-        let files_digest = if std::sync::Arc::ptr_eq(&closure.files, &state.checkout.all_files)
-            || closure.files.as_ref() == state.checkout.all_files.as_ref()
-        {
-            all_digest
-                .get_or_insert_with(|| closure_digest(&state.checkout.all_files, &state.digests))
-                .clone()
-        } else if let Some(hit) = memo.get(closure.files.as_ref()) {
-            hit.clone()
-        } else {
-            let d = closure_digest(closure.files.as_ref(), &state.digests);
-            memo.insert(closure.files.as_ref().clone(), d.clone());
-            d
-        };
-        let key = result_key(
-            test,
-            lane,
-            &norm_args,
-            &environment,
-            scanner_digest,
-            &files_digest,
-        );
-        if passes.contains(&key) {
-            skippable.push(test.clone());
-        }
-        keys.insert(test.clone(), key);
-    }
-
-    let skipped_set: FxHashSet<&str> = skippable.iter().map(String::as_str).collect();
-    let run = tests
-        .iter()
-        .filter(|t| !skipped_set.contains(t.as_str()))
-        .cloned()
-        .collect();
-    let unanchored_sites = unbounded
-        .values()
-        .filter_map(|reason| {
-            let path = reason.strip_prefix("unanchored-read:")?;
-            let sites = &state.facts.get(path)?.unanchored_sites;
-            (!sites.is_empty()).then(|| (path.to_string(), sites.clone()))
-        })
-        .collect();
-    let plan = TestPlan {
-        keys,
-        skippable,
-        run,
-        uncacheable,
-        unbounded,
-        unanchored_sites,
-    };
-    Ok((0, vec![plan.as_json()], Vec::new()))
-}
-
-fn read_plan(base: &Path, rel: &str) -> Result<TestPlan, String> {
-    let doc = read_json_at(base, rel)?;
-    let obj = doc
-        .as_object()
-        .ok_or_else(|| format!("{rel}: a plan is a JSON object"))?;
-    let keys_obj = obj
-        .get("keys")
-        .and_then(serde_json::Value::as_object)
-        .ok_or_else(|| format!("{rel}: the plan has no keys"))?;
-    let str_val = |v: &serde_json::Value| -> String {
-        match v {
-            serde_json::Value::String(s) => s.clone(),
-            other => other.to_string(),
-        }
-    };
-    let keys = keys_obj
-        .iter()
-        .map(|(k, v)| (k.clone(), str_val(v)))
-        .collect();
-    let skippable = obj
-        .get("skippable")
-        .and_then(serde_json::Value::as_array)
-        .map(|a| a.iter().map(str_val).collect())
-        .unwrap_or_default();
-    let run = obj
-        .get("run")
-        .and_then(serde_json::Value::as_array)
-        .map(|a| a.iter().map(str_val).collect())
-        .unwrap_or_default();
-    let uncacheable = obj
-        .get("uncacheable")
-        .and_then(serde_json::Value::as_object)
-        .map(|m| m.iter().map(|(k, v)| (k.clone(), str_val(v))).collect())
-        .unwrap_or_default();
-    let unbounded = obj
-        .get("unbounded")
-        .and_then(serde_json::Value::as_object)
-        .map(|m| m.iter().map(|(k, v)| (k.clone(), str_val(v))).collect())
-        .unwrap_or_default();
-    Ok(TestPlan {
-        keys,
-        skippable,
-        run,
-        uncacheable,
-        unbounded,
-        unanchored_sites: BTreeMap::new(),
-    })
-}
-
-fn attr_value(
-    tag: &BytesStart<'_>,
-    key: &[u8],
-    decoder: quick_xml::encoding::Decoder,
-) -> Option<String> {
-    for attr in tag.attributes().flatten() {
-        if attr.key.as_ref() == key {
-            return attr
-                .decode_and_unescape_value(decoder)
-                .ok()
-                .map(|c| c.into_owned());
-        }
-    }
-    None
-}
-
-fn case_file(
-    tag: &BytesStart<'_>,
-    decoder: quick_xml::encoding::Decoder,
-    tests: &BTreeSet<String>,
-    by_module: &FxHashMap<String, String>,
-) -> Option<String> {
-    let named = attr_value(tag, b"file", decoder).unwrap_or_default();
-    let named = named.strip_prefix("./").unwrap_or(&named);
-    if tests.contains(named) {
-        return Some(named.to_string());
-    }
-    let classname = attr_value(tag, b"classname", decoder).unwrap_or_default();
-    if classname.is_empty()
-        && let Some(name) = attr_value(tag, b"name", decoder)
-        && tests.contains(&name)
-    {
-        return Some(name);
-    }
-    let parts: Vec<&str> = classname.split('.').collect();
-    for end in (1..=parts.len()).rev() {
-        let prefix = parts[..end].join(".");
-        if let Some(owner) = by_module.get(&prefix) {
-            return Some(owner.clone());
-        }
-    }
-    None
-}
-
-fn outcomes_from_junit(
-    texts: &[String],
-    tests: &BTreeSet<String>,
-) -> Result<BTreeMap<String, String>, String> {
-    let by_module: FxHashMap<String, String> = tests
-        .iter()
-        .map(|t| {
-            (
-                t.strip_suffix(".py").unwrap_or(t).replace('/', "."),
-                t.clone(),
-            )
-        })
-        .collect();
-    let mut seen: BTreeMap<String, BTreeSet<&'static str>> = BTreeMap::new();
-    for text in texts {
-        let mut reader = Reader::from_str(text);
-        let decoder = reader.decoder();
-        let mut current_owner: Option<String> = None;
-        let mut current_verdict: &'static str = "passed";
-        let mut in_testcase = false;
-        let mut child_depth: usize = 0;
-
-        loop {
-            match reader.read_event() {
-                Ok(Event::Start(e)) => {
-                    let name = e.name();
-                    if !in_testcase {
-                        if name.as_ref() == b"testcase" {
-                            in_testcase = true;
-                            child_depth = 0;
-                            current_owner = case_file(&e, decoder, tests, &by_module);
-                            current_verdict = "passed";
-                        }
-                    } else {
-                        child_depth += 1;
-                        if child_depth == 1 {
-                            match name.as_ref() {
-                                b"failure" | b"error" => current_verdict = "failed",
-                                b"skipped" if current_verdict != "failed" => {
-                                    current_verdict = "skipped";
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
-                }
-                Ok(Event::Empty(e)) => {
-                    let name = e.name();
-                    if !in_testcase {
-                        if name.as_ref() == b"testcase"
-                            && let Some(owner) = case_file(&e, decoder, tests, &by_module)
-                        {
-                            seen.entry(owner).or_default().insert("passed");
-                        }
-                    } else if child_depth == 0 {
-                        match name.as_ref() {
-                            b"failure" | b"error" => current_verdict = "failed",
-                            b"skipped" if current_verdict != "failed" => {
-                                current_verdict = "skipped";
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-                Ok(Event::End(e)) => {
-                    if in_testcase {
-                        if child_depth == 0 && e.name().as_ref() == b"testcase" {
-                            if let Some(owner) = current_owner.take() {
-                                seen.entry(owner).or_default().insert(current_verdict);
-                            }
-                            in_testcase = false;
-                        } else {
-                            child_depth = child_depth.saturating_sub(1);
-                        }
-                    }
-                }
-                Ok(Event::Eof) => break,
-                Ok(_) => {}
-                Err(err) => return Err(format!("invalid junit XML: {err}")),
-            }
-        }
-    }
-    Ok(seen
-        .into_iter()
-        .map(|(owner, verdicts)| {
-            let v = if verdicts.contains("failed") {
-                "failed"
-            } else if verdicts.contains("passed") {
-                "passed"
-            } else {
-                "skipped"
-            };
-            (owner, v.to_string())
-        })
-        .collect())
-}
-
-fn read_outcomes(
-    base: &Path,
-    plan: &TestPlan,
-    junit: &[String],
-) -> Result<BTreeMap<String, String>, String> {
-    let mut known: BTreeSet<String> = plan.keys.keys().cloned().collect();
-    known.extend(plan.uncacheable.keys().cloned());
-    let mut texts = Vec::with_capacity(junit.len());
-    for path in junit {
-        texts.push(read_text_at(base, path)?);
-    }
-    outcomes_from_junit(&texts, &known)
-}
-
-fn run_cache_record(
-    universe: &Universe,
-    base: &Path,
-    plan_path: &str,
-    junit: &[String],
-    run: &str,
-    today: &str,
-) -> Result<(i32, Vec<String>, Vec<String>), String> {
-    let plan = read_plan(base, plan_path)?;
-    let outcomes = read_outcomes(base, &plan, junit)?;
-    let recorded: Vec<String> = plan
-        .keys
-        .keys()
-        .filter(|t| outcomes.get(*t).map(String::as_str) == Some("passed"))
-        .cloned()
-        .collect();
-    let mut entries = BTreeMap::new();
-    let payload = encode_pass(today, run);
-    for test in &recorded {
-        entries.insert(pass_key(&plan.keys[test]), payload.clone());
-    }
-    cache_put_many(universe, &entries);
-    let mut obj = BTreeMap::new();
-    obj.insert("recorded".to_string(), JsonVal::Int(recorded.len() as i64));
-    obj.insert(
-        "tests".to_string(),
-        JsonVal::Arr(recorded.into_iter().map(JsonVal::Str).collect()),
-    );
-    Ok((
-        0,
-        vec![format_py_json(&JsonVal::Obj(obj), JsonFmt::Default)],
-        Vec::new(),
-    ))
-}
-
-fn by_reason<'a, I: IntoIterator<Item = &'a str>>(reasons: I) -> BTreeMap<String, JsonVal> {
-    let mut counts: BTreeMap<String, i64> = BTreeMap::new();
-    for reason in reasons {
-        let head = reason.split_once(':').map_or(reason, |(h, _)| h);
-        *counts.entry(head.to_string()).or_insert(0) += 1;
-    }
-    counts
-        .into_iter()
-        .map(|(k, v)| (k, JsonVal::Int(v)))
-        .collect()
-}
-
-fn read_durations(base: &Path, path: Option<&str>) -> Result<BTreeMap<String, f64>, String> {
-    let Some(rel) = path else {
-        return Ok(BTreeMap::new());
-    };
-    let doc = read_json_at(base, rel)?;
-    let obj = doc
-        .as_object()
-        .ok_or_else(|| format!("{rel}: durations are a JSON object of seconds by test file"))?;
-    let mut out = BTreeMap::new();
-    for (k, v) in obj {
-        if let Some(secs) = v.as_f64() {
-            out.insert(k.clone(), secs);
-        }
-    }
-    Ok(out)
-}
-
-fn run_cache_report(
-    base: &Path,
-    plan_path: &str,
-    junit: &[String],
-    durations_path: Option<&str>,
-    strict: bool,
-) -> Result<(i32, Vec<String>, Vec<String>), String> {
-    let plan = read_plan(base, plan_path)?;
-    let outcomes = read_outcomes(base, &plan, junit)?;
-    let durations = read_durations(base, durations_path)?;
-    let passed: Vec<&String> = plan
-        .skippable
-        .iter()
-        .filter(|t| outcomes.get(*t).map(String::as_str) == Some("passed"))
-        .collect();
-    let would_skip_failed: Vec<String> = plan
-        .skippable
-        .iter()
-        .filter(|t| outcomes.get(*t).map(String::as_str) == Some("failed"))
-        .cloned()
-        .collect();
-    let would_skip_not_run: Vec<String> = plan
-        .skippable
-        .iter()
-        .filter(|t| !outcomes.contains_key(*t))
-        .cloned()
-        .collect();
-    let saved_seconds: f64 = passed
-        .iter()
-        .map(|t| durations.get(*t).copied().unwrap_or(0.0))
-        .sum();
-    let failed_non_empty = !would_skip_failed.is_empty();
-
-    let mut obj = BTreeMap::new();
-    obj.insert("saved_seconds".to_string(), JsonVal::Float(saved_seconds));
-    obj.insert(
-        "unbounded".to_string(),
-        JsonVal::Obj(by_reason(plan.unbounded.values().map(String::as_str))),
-    );
-    obj.insert(
-        "uncacheable".to_string(),
-        JsonVal::Obj(by_reason(plan.uncacheable.values().map(String::as_str))),
-    );
-    obj.insert(
-        "would_skip".to_string(),
-        JsonVal::Int(plan.skippable.len() as i64),
-    );
-    obj.insert(
-        "would_skip_failed".to_string(),
-        JsonVal::Arr(would_skip_failed.into_iter().map(JsonVal::Str).collect()),
-    );
-    obj.insert(
-        "would_skip_not_run".to_string(),
-        JsonVal::Arr(would_skip_not_run.into_iter().map(JsonVal::Str).collect()),
-    );
-    obj.insert(
-        "would_skip_passed".to_string(),
-        JsonVal::Int(passed.len() as i64),
-    );
-    let code = if strict && failed_non_empty { 1 } else { 0 };
-    Ok((
-        code,
-        vec![format_py_json(&JsonVal::Obj(obj), JsonFmt::Pretty)],
-        Vec::new(),
-    ))
-}
-
-fn run_cache_export(
-    universe: &Universe,
-    today: &str,
-    ttl_days: i64,
-) -> Result<(i32, Vec<String>, Vec<String>), String> {
-    let mut lines = Vec::new();
-    for (key, value) in cache_items(universe, PASS_PREFIX) {
-        if is_fresh(&value, today, ttl_days) {
-            let mut obj = BTreeMap::new();
-            obj.insert(
-                "k".to_string(),
-                JsonVal::Str(key.strip_prefix(PASS_PREFIX).unwrap_or(&key).to_string()),
-            );
-            obj.insert("v".to_string(), JsonVal::Str(value));
-            lines.push(format_py_json(&JsonVal::Obj(obj), JsonFmt::Default));
-        }
-    }
-    Ok((0, lines, Vec::new()))
-}
-
-fn run_cache_import(
-    universe: &Universe,
-    base: &Path,
-    file: &str,
-    today: &str,
-    ttl_days: i64,
-) -> Result<(i32, Vec<String>, Vec<String>), String> {
-    let mut entries = BTreeMap::new();
-    for line in read_lines(base, file)? {
-        let Ok(item) = serde_json::from_str::<serde_json::Value>(&line) else {
-            continue;
-        };
-        let Some(obj) = item.as_object() else {
-            continue;
-        };
-        let (Some(k), Some(v)) = (
-            obj.get("k").and_then(serde_json::Value::as_str),
-            obj.get("v").and_then(serde_json::Value::as_str),
-        ) else {
-            continue;
-        };
-        if decode_pass(v).is_some() && is_fresh(v, today, ttl_days) {
-            entries.insert(pass_key(k), v.to_string());
-        }
-    }
-    let count = entries.len() as i64;
-    cache_put_many(universe, &entries);
-    let mut obj = BTreeMap::new();
-    obj.insert("imported".to_string(), JsonVal::Int(count));
-    Ok((
-        0,
-        vec![format_py_json(&JsonVal::Obj(obj), JsonFmt::Default)],
-        Vec::new(),
-    ))
-}
-
-fn run_cache_prune(
-    universe: &Universe,
-    today: &str,
-    ttl_days: i64,
-) -> Result<(i32, Vec<String>, Vec<String>), String> {
-    let stale: Vec<String> = cache_items(universe, PASS_PREFIX)
-        .into_iter()
-        .filter(|(_, value)| !is_fresh(value, today, ttl_days))
-        .map(|(key, _)| key)
-        .collect();
-    let count = stale.len() as i64;
-    cache_delete_many(universe, &stale);
-    let mut obj = BTreeMap::new();
-    obj.insert("pruned".to_string(), JsonVal::Int(count));
-    Ok((
-        0,
-        vec![format_py_json(&JsonVal::Obj(obj), JsonFmt::Default)],
-        Vec::new(),
-    ))
 }

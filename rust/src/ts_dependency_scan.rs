@@ -11,6 +11,13 @@ use crate::ts_config::is_project;
 use crate::ts_config::load_ts_config;
 use crate::universe::path_glob;
 
+#[path = "ts_test_discovery.rs"]
+mod ts_test_discovery;
+#[path = "ts_test_facts.rs"]
+mod ts_test_facts;
+pub(crate) use ts_test_discovery::discover_typescript_tests;
+use ts_test_facts::SourceTestFacts;
+
 pub(crate) struct ModuleImport {
     pub specifier: String,
     pub targets: BTreeSet<String>,
@@ -34,6 +41,7 @@ pub(crate) struct TypeScriptDependencies {
     pub sources: BTreeMap<String, SourceDependencies>,
     pub projects: BTreeMap<String, CompilerProject>,
     pub problems: Vec<(String, &'static str)>,
+    pub runner_facts: BTreeMap<String, SourceTestFacts>,
 }
 
 fn project_patterns(patterns: &[PathBuf]) -> Vec<Regex> {
@@ -99,6 +107,7 @@ pub(crate) fn scan_dependencies(
     universe: &Universe,
     paths: &[String],
     policy: &Policy,
+    include_tests: bool,
 ) -> TypeScriptDependencies {
     let mut result = TypeScriptDependencies::default();
     let Ok(config) = load_ts_config(policy) else {
@@ -183,13 +192,16 @@ pub(crate) fn scan_dependencies(
             let facts = universe
                 .load_text(path)
                 .ok()
-                .and_then(|text| scan_source(path, &text, &resolver));
+                .and_then(|text| scan_source(path, &text, &resolver, include_tests));
             (path, facts)
         })
         .collect();
     for (path, source) in parsed {
-        if let Some(source) = source {
+        if let Some((source, runner_facts)) = source {
             result.sources.insert(path.clone(), source);
+            if let Some(runner_facts) = runner_facts {
+                result.runner_facts.insert(path.clone(), runner_facts);
+            }
         } else {
             result
                 .problems
@@ -327,7 +339,8 @@ fn scan_source(
     path: &str,
     source: &str,
     resolver: &TsResolverCtx<'_>,
-) -> Option<SourceDependencies> {
+    include_tests: bool,
+) -> Option<(SourceDependencies, Option<SourceTestFacts>)> {
     let alloc = Allocator::default();
     let language = SourceType::from_path(path).ok()?;
     let parsed = Parser::new(&alloc, source, language).parse();
@@ -415,7 +428,7 @@ fn scan_source(
                 resolver.resolver_for_config(Some(config.clone()), ModuleConditions::Types)
             }))
             .collect();
-    let imports = imports
+    let mut imports: Vec<_> = imports
         .into_iter()
         .map(|specifier| {
             let clean = clean_specifier(&specifier);
@@ -462,9 +475,35 @@ fn scan_source(
         .ok()
         .flatten()
         .and_then(|project| resolver.relative(project.path()));
-    Some(SourceDependencies {
-        imports,
-        config,
-        dynamic,
-    })
+    let runner_facts = include_tests.then(|| {
+        let mut facts = ts_test_facts::scan_test_facts(&parsed.program, &semantic);
+        for value in &facts.source_inputs {
+            let target =
+                resolver.relative(&normalize_join(&resolver.root.join(parent_of(path)), value));
+            if let Some(target) = target.filter(|target| resolver.universe.files.contains(target)) {
+                imports.push(ModuleImport {
+                    specifier: format!("./{value}"),
+                    targets: BTreeSet::from([target]),
+                    local: true,
+                });
+            } else if !facts
+                .opaque_inputs
+                .contains(&"typescript-unavailable-file-input")
+            {
+                facts
+                    .opaque_inputs
+                    .push("typescript-unavailable-file-input");
+            }
+        }
+        facts.opaque_inputs.sort_unstable();
+        facts
+    });
+    Some((
+        SourceDependencies {
+            imports,
+            config,
+            dynamic,
+        },
+        runner_facts,
+    ))
 }

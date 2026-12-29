@@ -6,6 +6,7 @@ import {project} from './project.mjs';
 import {imports} from './imports.mjs';
 import {restricted} from './restricted.mjs';
 import {semantics} from './semantics.mjs';
+import {testFacts} from './test-facts.mjs';
 
 function main() {
   const input = JSON.parse(fs.readFileSync(0, 'utf8'));
@@ -55,6 +56,7 @@ function produceDependencies(input, context) {
     }
     const config = context.owningConfig(absolute);
     sources[name] = {
+      ...(input.include_tests ? {runner_facts: testFacts(ts, tree, context.checker)} : {}),
       imports: [...facts.specifiers].map(spec => [spec, context.dependencyTargets(spec, absolute), context.localSpecifier(spec, absolute)]),
       dynamic: facts.dynamic,
       config: config ? context.relative(config) : null,

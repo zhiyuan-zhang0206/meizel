@@ -172,56 +172,61 @@ Rules a repository runs from its own gates, rather than through `meizel check`, 
 repository. They use this package as a library and keep their exemptions in the same policy file,
 declared under `[sections]` ([the policy file](checker/policy/policy.md)).
 
-## Test result cache
+## Test selection and result cache
 
-`meizel test-cache` lets a run skip a test file whose result was recorded as a pass and whose inputs
-have not changed, the way Bazel reuses a test result. It plans and records; skipping is the caller's
-choice, so a repository can run it in shadow first: plan, run everything, then `report` how the plan
-would have fared.
+Use `meizel tests --lang typescript --changed ... --json` to select Vitest and
+Playwright files. Python remains the default. `--lang all` selects both
+languages, and `--lane` filters the result. Supply both names of a rename and a
+comparison ref when an old import or contract can still identify a consumer.
+Runtime contract edges can connect any repository inputs to those consumers.
 
-- **The unit** is a test file, as in test selection and `--dist=loadfile`.
-- **The key** is the hash of the test's path, lane and normalized pytest arguments (the options that
-  only spread or print a run are dropped), the interpreter, platform and the environment variables the
-  policy declares, the meizel version, and the content digest of every file in the test's *closure*.
-- **The closure** is the inverse of test selection: a file is in it exactly when changing that file
-  alone selects the test, so the cache never reuses a result where selection would run the test. A
-  host whose selection knows more passes its own closures (`plan --closures-file`, a JSON object of
-  `{test: {"files": [...]}}`, or `{test: {"unbounded": reason}}` for a test keyed by the whole tree).
-- **Inputs the graph cannot bound** make the closure the whole tree. The path scan records visible
-  origins such as the working directory, relative paths used by file operations, unresolved
-  `__file__` paths and SQLite extension loading or `ATTACH`. A helper that consumes a path parameter
-  takes its input from the caller. Projects must model path-producing callers and opaque operations
-  for the dependency graph to give a sound closure. A statically resolved `__file__` operand adds a
-  resource edge when the operand is used by a read or filesystem probe. Inline anchors can also
-  select a sibling with a literal filename.
-- **External effects** live in `[test-cache.external-effects]`. A named module or its most specific
-  dotted member can be `"clean"` or `"unsafe"`. An unsafe import downgrades its consumers to whole-tree
-  keys, including consumers of project modules or pytest setup that import it.
-  `unknown-external = "unsafe"` applies this treatment to undeclared third-party imports as well.
-  The startup default, `"assume-clean"`, leaves undeclared third-party inputs to the project.
-  A module import includes initialization and is judged at the module name. A named `from` import is
-  judged at the imported name, and qualified uses can add member effects.
-- **Diagnostics** appear in the plan. `unbounded` keeps the reason per test, and
-  `unanchored_sites` lists the source lines and reasons for the path-origin files it cites.
-- **Never cached**: a test in the native lane, a test with a marker named by `[test-cache]
-  uncacheable-markers` (`flaky` always), and any result that was not a pass. A recorded pass expires
-  after `--ttl-days` (14), so every file runs again at least that often.
-- **Not covered** by a key: environment variables the policy does not declare, the clock, randomness,
-  the network, and state shared between test files. A test that depends on one is not a cache
-  candidate; list its marker under `uncacheable-markers` or its variable under `env`.
-- **Storage** is the scan cache's sqlite file in the git directory; `export` and `import` move the
-  passes as JSON lines (a CI cache is one such file), `prune` deletes the expired.
+A v2 cache plan describes one pytest or Vitest invocation. A runner's collected
+file inventory is the authority on membership. Run collection with the same
+package, config, profile, arguments and environment as execution. Supply the
+normalized repository-relative file list in sorted order. Keep plans, reports
+and receipts outside the input snapshot. Run the planner and the runner on the
+same read-only snapshot so the receipt can bind the result to the inputs.
 
-```toml
-[test-cache]
-env = ["TZ"]
-uncacheable-markers = ["network"]
-unknown-external = "unsafe"
+The two host inputs to `test-cache plan` are JSON objects. Both use
+`schema = "v2"` and identify the `runner`, `package` (use `"."` for the repository
+root), `config` (a repository-relative path or null) and `profile`. Inventory adds
+`files`. Execution adds the actual `runtime` version map
+(`python` and `pytest`, or `node`, `vitest` and `vite`), `platform`,
+`architecture`, a frozen `dependency_identity`, and the sorted `lockfiles`.
+Proof of file isolation and deterministic execution is supplied by
+`isolated` and `deterministic`. Provide the declared `environment` values as
+strings or null for unset. Environment values participate in the hash.
 
-[test-cache.external-effects]
-"vendor_parser" = "clean"
-"vendor_parser.load_from_environment" = "unsafe"
-```
+Plans without complete evidence still list known candidates and give reasons.
+`FULL` calls for the original runner invocation. `SELECTED` lists
+`run` and `skippable`; an empty `run` means the host can omit the selected
+invocation. `SKIP` represents a proven empty invocation. A file key includes
+the normalized invocation and the digest of the files it consumes. A host can
+add inputs with `--closures-file`; graph inputs remain part of the result.
+
+For shadow validation, run the complete inventory and use `test-cache report
+--strict`. For recording, supply the original plan and the run's JUnit or
+Vitest v5 JSON report. A v2 receipt carries `plan_id`, `snapshot`,
+`invocation`, a non-empty `nonce`, `read_only`, `mode` (`selected` or
+`shadow`), the repository-relative `attempted` file list, the actual runner
+`exit_code`, and `reports` containing the SHA-256 digests of the raw report
+files in argument order. Use `run` from the plan as the expected selected
+inventory and `collected` for shadow. Enable `addFileAttribute` for Vitest
+JUnit. An incomplete report or unsuccessful execution makes the batch
+ineligible for recording. A reusable Vitest file has at least one passing
+assertion and all of its reported cases pass.
+
+Native tests and tests with a configured uncacheable marker keep running.
+Opaque inputs appear in `unbounded`; `unanchored_sites` identifies the Python
+path reads that could not be anchored. `[test-cache.external-effects]` gives a
+third-party module or dotted member an effect of `"clean"` or `"unsafe"`.
+Unsafe imports flow through project modules and pytest setup to their consumers.
+Set `unknown-external = "unsafe"` to require declarations for otherwise unknown
+Python imports. The default is `"assume-clean"`.
+
+Passes expire after `--ttl-days` (14 by default). `export` and `import` exchange
+JSON lines; `prune` clears expired entries from the SQLite store. Older pass
+imports remain in their original namespace.
 
 ## Type-only guards
 

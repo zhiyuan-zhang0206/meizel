@@ -4,7 +4,6 @@
 # names). Everything below it takes those values.
 from __future__ import annotations
 
-import json
 import os
 import platform
 import shutil
@@ -67,11 +66,6 @@ def host_environment(declared: Sequence[str]) -> dict[str, str]:
 # The two namespace fields the entry reads. `parse_args` returns an `argparse.Namespace`, whose
 # attributes are `Any`, so they are read once into typed values through the checker's own reader
 # (`contracts.cli.read_args`, which also refuses a value of the wrong type).
-@dataclass(frozen=True)
-class _CommandName:
-    command: str
-
-
 @dataclass(frozen=True)
 class _EntryOptions:
     jobs: int | None
@@ -138,22 +132,13 @@ def _find_rust_binary() -> Path | None:
     )
 
 
-def _rust_env(command: str, options: _EntryOptions) -> dict[str, str]:
+def _rust_env() -> dict[str, str]:
     env = dict(os.environ)
     env.setdefault("MEIZEL_TODAY", datetime.now(UTC).date().isoformat())
-    if command == "test-cache":
-        env.setdefault("MEIZEL_HOST_ENV_JSON", json.dumps(host_environment(())))
-        base = options.repo if options.repo is not None else Path.cwd()
-        try:
-            root = options.repo if options.repo is not None else toplevel(base)
-            env.setdefault("MEIZEL_SCANNER_DIGEST", open_repository(root).scanner_digest())
-        except MeizelError:
-            # Let meizel-rs report invalid repository paths with its own exit status.
-            return env
     return env
 
 
-def _dispatch_rust(argv: Sequence[str], command: str, options: _EntryOptions) -> int | None:
+def _dispatch_rust(argv: Sequence[str]) -> int | None:
     engine = os.environ.get("MEIZEL_ENGINE", "auto").strip().lower()
     if engine == "python":
         return None
@@ -174,7 +159,7 @@ def _dispatch_rust(argv: Sequence[str], command: str, options: _EntryOptions) ->
         return None
     result = subprocess.run(  # noqa: S603
         [str(binary), *argv],
-        env=_rust_env(command, options),
+        env=_rust_env(),
         capture_output=True,
         text=True,
         check=False,
@@ -192,9 +177,8 @@ def main(argv: list[str]) -> int:
     if (refused := unsupported_python(sys.version_info[:2])) is not None:
         print(f"meizel: {refused}", file=sys.stderr)
         return 2
-    command = cli.read_args(args, _CommandName).command
     options = cli.read_args(args, _EntryOptions)
-    if (rust_status := _dispatch_rust(argv, command, options)) is not None:
+    if (rust_status := _dispatch_rust(argv)) is not None:
         return rust_status
     # The one place the processor count is read: below the entry, `jobs=None` is serial.
     jobs = options.jobs if options.jobs is not None else min(os.cpu_count() or 1, 8)
@@ -213,7 +197,7 @@ def main(argv: list[str]) -> int:
             changed_target=relative_targets(root, base, lexical=True),
             source_tree=source_tree,
             today=datetime.now(UTC).date().isoformat(),
-            environment=host_environment,
+            cache_package_target=relative_targets(root, root),
             budget_report=lambda call_base, paths, dirs, changed, as_json: limits.run_budgets_check(
                 call_base, paths, root, dirs, changed=changed, as_json=as_json
             ),
