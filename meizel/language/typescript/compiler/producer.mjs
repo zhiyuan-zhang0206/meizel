@@ -14,6 +14,7 @@ function main() {
   const context = project(ts, input);
   if (input.dependencies) return produceDependencies(input, context);
   const tests = new Set(input.tests);
+  const inScope = name => input.config.scopes.some(prefix => prefix === '.' || name === prefix || name.startsWith(prefix + '/'));
   const sources = [];
   for (const name of Object.keys(input.sources)) {
     const tree = context.program.getSourceFile(context.absolute(name));
@@ -23,12 +24,12 @@ function main() {
     }
     const result = {path: name, facts: [], external: [], patches: [], purity: [], problems: [], exports: [], defined: [], ambient: [], casts: [], any: [], subsets: [], symbols: [], restricted: []};
     const index = imports(ts, context, tree, result);
-    const full = !input.config.scopes.length || input.config.scopes.some(prefix => name === prefix || name.startsWith(prefix + '/'));
+    const full = !input.config.scopes.length || inScope(name);
     if (full) {
       semantics(ts, context, tree, result, index, input.config, tests.has(name), input.ambient);
       restricted(ts, context, tree, result, index);
     }
-    if (input.config.scopes.length) result.facts = result.facts.filter(fact => input.config.scopes.some(prefix => fact[0] === prefix || fact[0].startsWith(prefix + '/')));
+    if (input.config.scopes.length) result.facts = result.facts.filter(fact => inScope(fact[0]));
     if (tests.has(name)) result.exports = null;
     for (const key of ['facts', 'external', 'patches', 'purity', 'problems', 'defined', 'ambient', 'casts', 'any', 'subsets', 'symbols', 'restricted']) {
       result[key] = [...new Map(result[key].map(value => [JSON.stringify(value), value])).values()];

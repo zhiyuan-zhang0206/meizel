@@ -24,6 +24,7 @@ __all__ = [
     "TestSelection",
     "decode_raw_facts",
     "encode_raw_facts",
+    "matches_native_path",
 ]
 
 FACT_DYNAMIC_FIXTURE = 1
@@ -128,6 +129,13 @@ class FileTestFacts:
     unsafe_external_packages: tuple[str, ...] = ()
 
 
+def matches_native_path(path: str, prefixes: tuple[str, ...]) -> bool:
+    return any(
+        path == prefix.rstrip("/") or path.startswith(prefix.rstrip("/") + "/")
+        for prefix in prefixes
+    )
+
+
 # What a repository says about its own tests under `[test-graph]` in `meizel.policy.toml`: the
 # fixtures, markers and modules that need native services, the tests that read the whole tree, the
 # paths whose change reaches every test or none, and where its documentation lives. Every field is
@@ -146,6 +154,7 @@ class TestGraphPolicy:
     doc_dirs: frozenset[str] = frozenset()
     doc_excluded_roots: frozenset[str] = frozenset()
     doc_excluded_names: frozenset[str] = frozenset()
+    native_paths: tuple[str, ...] = ()
 
     # The `[test-graph]` table of a policy text as a value; a policy with no such table, or none at
     # all, declares nothing. The table's shape is the policy reader's to refuse, so a value of the wrong
@@ -179,6 +188,7 @@ class TestGraphPolicy:
             doc_dirs=frozenset(names("doc-dirs")),
             doc_excluded_roots=frozenset(names("doc-excluded-roots")),
             doc_excluded_names=frozenset(names("doc-excluded-names")),
+            native_paths=names("native-paths"),
         )
 
 

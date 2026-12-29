@@ -14,12 +14,16 @@ __all__ = [
 ]
 
 
-# Every tracked TypeScript source file, declarations excluded, whatever the policy scopes.
+_OUTPUT_DIRECTORIES = frozenset({"node_modules", ".next", "dist", ".builds"})
+
+
+# Tracked TypeScript source files that can receive rules, before policy scope selection.
 def typescript_candidates(universe: Universe) -> tuple[str, ...]:
     return tuple(
         path
         for path in universe.files_ending((".ts", ".tsx", ".mts", ".cts"))
         if not path.endswith((".d.ts", ".d.mts", ".d.cts"))
+        and _OUTPUT_DIRECTORIES.isdisjoint(path.split("/")[:-1])
     )
 
 
@@ -30,7 +34,7 @@ def typescript_files(universe: Universe, policy: Policy) -> tuple[str, ...]:
         path
         for path in typescript_candidates(universe)
         if path.endswith(config.extensions)
-        and (not active or any(path == p or path.startswith(f"{p}/") for p in active))
+        and (not active or any(p in (".", path) or path.startswith(f"{p}/") for p in active))
     )
 
 

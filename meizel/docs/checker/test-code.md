@@ -18,8 +18,8 @@ entries in a list:
   recorded again. A file production reaches is never test support, however it is named.
 
 The checker reads the run's own import graph, so the exemption is exactly as wide as the analysis:
-every Python file, and every TypeScript file under a `[typescript]` `scopes` or `import-sources`
-path. A `--changed` run knows only the files it scanned, so an import it did not scan cannot clear
+every Python file and the TypeScript files selected by the active scopes and `import-sources`.
+A `--changed` run knows only the files it scanned, so an import it did not scan cannot clear
 the exemption; the full `check` sees the whole graph. It is a rule of the check, not of the tree's
 inventory: `debt sites` still lists every patch site in the source, a patch of test code included,
 because it reports what the tree holds rather than what the ledger counts.

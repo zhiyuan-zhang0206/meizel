@@ -97,6 +97,8 @@ def test_policy_entries_nothing_uses_do_no_harm(make_repo: RepoFactory) -> None:
         '[clock-lattice.family-modules]\n"a.py" = "a list is expected"\n',
         '[single-owner]\npostgres-dial = ["a.py"]\n',
         "[mystery.files]\n",
+        '[test-graph]\nguarded-globals = ["unknown"]\n',
+        '[test-graph]\n native-paths = ["../outside"]\n',
     ],
 )
 def test_a_malformed_policy_fails_at_its_own_path(make_repo: RepoFactory, policy: str) -> None:

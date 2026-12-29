@@ -16,7 +16,7 @@ from meizel.graph.model import MeizelError
 from meizel.graph.universe import Universe, parent_of
 from meizel.source_text import is_mapping, is_object_list, object_mapping, object_of
 from meizel.test_graph.dependency_paths import file_at, local_path, path_owner, scope_node, within
-from meizel.test_graph.model import FileTestFacts
+from meizel.test_graph.model import FileTestFacts, matches_native_path
 from meizel.test_graph.ts_context import (
     CandidateInputs,
     ResolveContext,
@@ -594,7 +594,7 @@ def _add_typescript(
         if urls:
             public_urls[path] = urls
             public_missing.update((path, url) for url in missing)
-    profiles = _add_typescript_tests(universe, graph, layout, scan, query)
+    profiles = _add_typescript_tests(universe, graph, layout, scan, query, policy)
     inputs = CandidateInputs(scan.sources, styles, public_urls, universe.files, public_missing)
     resolved = _add_ts_resolution_contexts(graph, scan, layout, profiles, inputs, query)
     for path, _url in public_missing - resolved:
@@ -629,6 +629,7 @@ def _add_typescript_tests(
     layout: TypeScriptLayout,
     scan: TypeScriptDependencies,
     query: ImpactQuery,
+    policy: Policy,
 ) -> tuple[RunnerProfile, ...]:
     explicit = ()
     if query.config is not None:
@@ -641,11 +642,21 @@ def _add_typescript_tests(
     catalog = discover_typescript_tests(universe, layout.roots, scan, explicit_configs=explicit)
     if not query.include_tests:
         return catalog.profiles
-    graph.ts_facts.update(scan.runner_facts)
     _add_profiles(graph, catalog.profiles)
+    native_paths = policy.names("test-graph", "native-paths")
+    for profile in catalog.profiles:
+        for path in profile.files:
+            if matches_native_path(path, native_paths):
+                graph.native_reasons[path].add("native-path")
     for path, reasons in catalog.native_reasons.items():
         graph.native_reasons[path].update(reasons)
+    guarded = set(policy.names("test-graph", "guarded-globals"))
     for path, facts in scan.runner_facts.items():
+        graph.ts_facts[path] = (
+            replace(facts, native_reasons=(*facts.native_reasons, "network-input"))
+            if not guarded.issuperset(facts.network_globals)
+            else facts
+        )
         targets = [local_path(parent_of(path), value) for value in facts.source_inputs]
         graph.consumes_bytes(path, (target for target in targets if target in universe.files))
         if facts.opaque_inputs:

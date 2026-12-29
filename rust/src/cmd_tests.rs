@@ -1522,6 +1522,7 @@ struct FileTestFacts {
 #[derive(Default, Clone)]
 struct TestGraphPolicy {
     native_fixtures: BTreeSet<String>,
+    native_paths: Vec<String>,
     native_markers: BTreeSet<String>,
     native_modules: BTreeSet<String>,
     pytester_native_tokens: Vec<String>,
@@ -1557,6 +1558,7 @@ impl TestGraphPolicy {
         };
         Self {
             native_fixtures: names("native-fixtures").into_iter().collect(),
+            native_paths: names("native-paths"),
             native_markers: names("native-markers").into_iter().collect(),
             native_modules: names("native-modules").into_iter().collect(),
             pytester_native_tokens: names("pytester-native-tokens"),
@@ -3899,6 +3901,9 @@ fn classify_one_test(
     holder_fixtures: &FxHashMap<String, FxHashMap<String, FixtureDef>>,
     ps_holders: &[String],
 ) -> Option<String> {
+    if crate::policy::native_path(test_path, &checkout.graph.native_paths) {
+        return Some("native-path".to_owned());
+    }
     let t_facts = facts_by_file.get(test_path)?;
     if (t_facts.flags & FACT_SYNTAX_ERROR) != 0 {
         return Some("syntax_error".to_string());

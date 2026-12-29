@@ -413,10 +413,40 @@ def test_runner_cli_bytes_match_the_native_engine(
     binary = os.environ.get("MEIZEL_RS_BIN")
     if not binary or os.environ.get("MEIZEL_ENGINE") != "python":
         pytest.skip("comparison requires the Python engine and MEIZEL_RS_BIN")
-    root = make_repo(FILES)
+    static_test = "apps/b/closed.test.ts"
+    dynamic_test = "apps/b/random.test.ts"
+    root = make_repo(
+        FILES
+        | {
+            static_test: """
+                import { describe, test } from "vitest";
+                const rows = ["one", "two"] as const;
+                describe.each(rows)("row %s", () => {
+                    test("fixed case", () => {});
+                });
+                for (const name of rows) {
+                    test(`loop case ${name}`, () => {});
+                }
+                function register(name: string) {
+                    test(`helper case ${name}`, () => {});
+                }
+                register("one");
+            """,
+            dynamic_test: """
+                import { test } from "vitest";
+                export function register() { test("external helper", () => {}); }
+                if (Math.random() < 0.5) test("random case", () => {});
+            """,
+        }
+    )
     commit(root)
     evidence = plan_evidence(
-        tmp_path, "vitest", "apps/b", None, ["apps/b/value.test.ts"], ["apps/b/pnpm-lock.yaml"]
+        tmp_path,
+        "vitest",
+        "apps/b",
+        None,
+        ["apps/b/value.test.ts", static_test, dynamic_test],
+        ["apps/b/pnpm-lock.yaml"],
     )
     for args in (
         ("tests", "--lang", "all", "--json", "--changed", "db/001.sql"),
@@ -730,3 +760,88 @@ test("theme", () => {});
     write(root, {"apps/a/public/fonts/theme.woff": "different font"})
     assert plan("a") != old_a
     assert plan("b") == old_b
+
+
+def test_guarded_network_globals_preserve_other_native_boundaries(
+    make_repo: RepoFactory, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    importer = 'import { test } from "vitest";\n'
+    guarded = "app/guarded.test.ts"
+    browser = "app/browser.test.ts"
+    node = "app/node.test.ts"
+    native_path = "app/boundary/local.test.ts"
+    similar_path = "app/boundary-other/local.test.ts"
+    python = "tests/boundary/test_local.py"
+    tests = [guarded, browser, node, native_path, similar_path]
+    setup = 'globalThis.fetch = () => { throw new Error("network disabled"); };'
+    policy = '[test-graph]\nnative-paths = ["app/boundary/", "tests/boundary"]\n'
+    root = make_repo(
+        {
+            "meizel.policy.toml": policy,
+            "app/package.json": '{"devDependencies":{"vitest":"5.0.0"}}',
+            "app/pnpm-lock.yaml": 'lockfileVersion: "9.0"\n',
+            "app/vitest.config.ts": 'export default {test: {setupFiles: ["./setup.ts"]}};',
+            "app/setup.ts": setup,
+            "app/transport.ts": (
+                "export function request() { return globalThis.fetch('/api'); }\n"
+                "export function stream() { return new EventSource('/events'); }\n"
+            ),
+            guarded: importer + 'import { request } from "./transport"; test("read", request);',
+            browser: importer + 'test("socket", () => new WebSocket("ws://localhost"));',
+            node: importer + 'import "node:http"; test("socket", () => fetch("/api"));',
+            native_path: importer + 'test.skip("boundary", () => {});',
+            similar_path: importer + 'test("isolated", () => {});',
+            python: "def test_local():\n    assert True\n",
+        }
+    )
+    evidence = plan_evidence(
+        tmp_path, "vitest", "app", "app/vitest.config.ts", tests, ["app/pnpm-lock.yaml"]
+    )
+    plan_args = (
+        "test-cache",
+        "plan",
+        "--runner",
+        "vitest",
+        "--package",
+        "app",
+        "--lane",
+        "all",
+        "--runner-arg=run",
+    )
+    without = output(root, capsys, *plan_args, *evidence)
+    assert set(without["keys"]) == {similar_path}, without
+    assert without["uncacheable"][guarded] == "native-lane:network-input"
+
+    write(root, {"meizel.policy.toml": policy + 'guarded-globals = ["fetch"]\n'})
+    partial = output(root, capsys, *plan_args, *evidence)
+    assert partial["uncacheable"][guarded] == "native-lane:network-input"
+
+    write(
+        root,
+        {
+            "meizel.policy.toml": policy
+            + 'guarded-globals = ["fetch", "EventSource", "XMLHttpRequest"]\n'
+        },
+    )
+    planned = output(root, capsys, *plan_args, *evidence)
+    assert set(planned["keys"]) == {guarded, similar_path}
+    assert planned["keys"][similar_path] != without["keys"][similar_path]
+    assert planned["uncacheable"] == {
+        browser: "native-lane:network-input",
+        native_path: "native-lane:native-path",
+        node: "native-lane:network-input",
+    }
+    native = output(root, capsys, "tests", "--lang", "all", "--lane", "native", "--json")
+    assert native["reasons"] == {
+        browser: "network-input",
+        native_path: "native-path",
+        node: "network-input",
+        python: "native-path",
+    }
+    assert output(root, capsys, "tests", "--lane", "native", "--json")["reasons"] == {
+        python: "native-path"
+    }
+
+    write(root, {"app/setup.ts": setup.replace("network disabled", "isolated runtime")})
+    rebuilt = output(root, capsys, *plan_args, *evidence)
+    assert rebuilt["keys"][guarded] != planned["keys"][guarded]

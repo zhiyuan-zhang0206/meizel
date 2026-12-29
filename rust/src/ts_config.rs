@@ -174,10 +174,31 @@ pub fn load_ts_config(policy: &Policy) -> Result<TsConfig, String> {
     } else {
         exts_raw
     };
+    let package_dirs = policy.names("typescript", "package-dir");
+    let explicit_scopes = policy.names("typescript", "scopes");
+    let scopes = if explicit_scopes.is_empty() {
+        package_dirs
+            .iter()
+            .map(|path| {
+                let scope = path
+                    .strip_prefix("./")
+                    .unwrap_or(path)
+                    .trim_end_matches('/');
+                if scope.is_empty() { "." } else { scope }.to_owned()
+            })
+            .collect()
+    } else {
+        explicit_scopes
+    };
+    let import_sources = policy
+        .named
+        .get(&("typescript".to_owned(), "import-sources".to_owned()))
+        .cloned()
+        .unwrap_or_else(|| scopes.clone());
     Ok(TsConfig {
-        package_dirs: policy.names("typescript", "package-dir"),
-        scopes: policy.names("typescript", "scopes"),
-        import_sources: policy.names("typescript", "import-sources"),
+        package_dirs,
+        scopes,
+        import_sources,
         aliases: parse_aliases(&policy.names("typescript", "aliases"))?,
         extensions,
         impure_calls,
@@ -188,6 +209,10 @@ pub fn load_ts_config(policy: &Policy) -> Result<TsConfig, String> {
         inlined_env_prefix: INLINED_ENV_PREFIX.to_string(),
         inlined_env_roots: policy.names("typescript", "inlined-env-roots"),
     })
+}
+
+pub(crate) fn in_scope(path: &str, scope: &str) -> bool {
+    scope == "." || crate::model::within(path, scope)
 }
 
 pub fn typescript_files(universe: &Universe, config: &TsConfig) -> Vec<String> {
@@ -209,8 +234,11 @@ pub fn typescript_files(universe: &Universe, config: &TsConfig) -> Vec<String> {
                 && !p.ends_with(".d.mts")
                 && !p.ends_with(".d.cts");
             is_ts_cand
+                && !crate::model::parent_of(p)
+                    .split('/')
+                    .any(|name| matches!(name, "node_modules" | ".next" | "dist" | ".builds"))
                 && config.extensions.iter().any(|ext| p.ends_with(ext))
-                && (active.is_empty() || active.iter().any(|a| crate::model::within(p, a)))
+                && (active.is_empty() || active.iter().any(|a| in_scope(p, a)))
         })
         .cloned()
         .collect()

@@ -1002,7 +1002,10 @@ fn analyze_with_cache(
         let sd = stale_sites(&scans, &owners, Some(DYNAMIC_ATTR_FORMS));
         diagnostics.extend(stale_diagnostics(&manifests, &se, &sl, &sx, &sd));
         diagnostics.extend(stale_roots(&scans, &manifests));
-        inert = inert_roots(&manifests, &scans, &universe.files, &policy, &enabled);
+        let ts_scopes = ts_cfg_opt
+            .as_ref()
+            .map_or(&[][..], |cfg| cfg.scopes.as_slice());
+        inert = inert_roots(&manifests, &scans, &universe.files, ts_scopes, &enabled);
         if let Some(ref mods) = py_modules {
             diagnostics.extend(stale_readers(mods, &policy));
         }

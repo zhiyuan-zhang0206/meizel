@@ -15,6 +15,7 @@ class SourceTestFacts:
     opaque_inputs: tuple[str, ...] = ()
     config_runner: str | None = None
     config_options: Mapping[str, object] | None = None
+    network_globals: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)

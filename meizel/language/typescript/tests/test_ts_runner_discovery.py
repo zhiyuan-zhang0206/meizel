@@ -364,3 +364,198 @@ def test_vitest_coverage_is_an_invocation_effect(
     (profile,) = _discover(universe, "")
     assert profile.incomplete_reason == reason
     assert profile.native_reasons == native
+
+
+def test_finite_parameterized_registration_keeps_the_static_lane(tmp_path: Path) -> None:
+    universe = _fixture(
+        tmp_path,
+        {
+            "app/finite.test.ts": """
+                import { describe, test as check } from 'vitest';
+                const shared = { expected: true };
+                const rows = [{ label: 'first', ...shared }, { label: 'second', ...shared }] as const;
+                const group = 'bounded';
+                export const first = rows[0].label;
+                describe.each(['one', 'two'] as const)(`group ${group}`, () => {
+                    (check.each(rows.map((row, index) => [index, row] as const)))('row %i', () => {});
+                    check.for([['one'], ['two']])('row %s', () => {});
+                    check('case ' + group, () => {});
+                });
+            """,
+        },
+    )
+    scan = scan_dependencies(universe, tuple(universe.files), Policy(), include_tests=True)
+    assert scan.runner_facts["app/finite.test.ts"].native_reasons == ()
+
+
+@pytest.mark.parametrize(
+    "registration",
+    [
+        "check.each(choices())('unknown', () => {});",
+        "check.each([])('empty', () => {});",
+        "check.each([1, , 2])('sparse', () => {});",
+        "const rows = [1]; rows.push(2); check.each(rows)('mutated', () => {});",
+        "const rows = [1]; rows[0] = 2; check.each(rows)('mutated', () => {});",
+        "const rows = [1]; [rows[0]] = [2]; check.each(rows)('mutated', () => {});",
+        "const rows = [1]; keep(rows); check.each(rows)('escaping', () => {});",
+        "const rows = [1]; export { rows }; check.each(rows)('exported', () => {});",
+        "export const rows = [1]; check.each(rows)('exported', () => {});",
+        "const rows = [1]; export default rows; check.each(rows)('exported', () => {});",
+        "const rows = [1]; keep({ rows }); check.each(rows)('stored', () => {});",
+        "let rows = [1]; check.each(rows)('mutable', () => {});",
+        "const rows = [1]; check.each(rows.map(row => choose(row)))('dynamic row', () => {});",
+        "const register = check.each([1]); register('escaping registrar', () => {});",
+        "if (condition) check.each([1])('conditional', () => {});",
+        "for (const row of choices()) check('loop', () => {});",
+        "check(chooseTitle(), () => {});",
+    ],
+)
+def test_uncertain_registration_stays_native(tmp_path: Path, registration: str) -> None:
+    path = "app/uncertain.test.ts"
+    universe = _fixture(
+        tmp_path,
+        {path: "import { test as check } from 'vitest';\n" + registration},
+    )
+    scan = scan_dependencies(universe, (path,), Policy(), include_tests=True)
+    assert "dynamic-test-registration" in scan.runner_facts[path].native_reasons
+
+
+def test_browser_network_calls_have_distinct_facts_from_network_modules(tmp_path: Path) -> None:
+    universe = _fixture(
+        tmp_path,
+        {
+            "app/browser.ts": """
+                export function read() {
+                    fetch('/items');
+                    globalThis.fetch('/items');
+                    new window.WebSocket('ws://localhost');
+                    new self['XMLHttpRequest']();
+                    new EventSource('/events');
+                }
+                export function local(fetch: () => void, window: { WebSocket: () => void }) {
+                    fetch();
+                    window.WebSocket();
+                }
+            """,
+            "app/node.ts": """
+                import { fetch } from 'undici';
+                import { get } from 'node:https';
+                export function read() { fetch('https://example.test'); get('https://example.test'); }
+            """,
+            "app/local.ts": """
+                export function local(fetch: () => void, globalThis: { EventSource: () => void }) {
+                    fetch();
+                    globalThis.EventSource();
+                }
+            """,
+        },
+    )
+    scan = scan_dependencies(universe, tuple(sorted(universe.files)), Policy(), include_tests=True)
+    browser = scan.runner_facts["app/browser.ts"]
+    assert browser.network_globals == ("EventSource", "WebSocket", "XMLHttpRequest", "fetch")
+    assert "network-input" not in browser.native_reasons
+    node = scan.runner_facts["app/node.ts"]
+    assert node.network_globals == ()
+    assert node.native_reasons == ("network-input",)
+    assert scan.runner_facts["app/local.ts"].network_globals == ()
+
+
+def test_closed_for_of_and_local_helpers_register_static_tests(tmp_path: Path) -> None:
+    path = "app/bounded.test.ts"
+    universe = _fixture(
+        tmp_path,
+        {
+            path: """
+                import { describe, test } from 'vitest';
+                const rows = ['one', 'two'] as const;
+                function add(name: string) { test(name, () => {}); }
+                const addGroup = (name: string) => {
+                    const title = `group ${name}`;
+                    test(title, () => {});
+                };
+                add('top level');
+                describe('group', () => {
+                    addGroup('nested');
+                    add('second call');
+                    for (const row of rows) {
+                        const label = 'row ' + row;
+                        for (const index of [0, 1]) test(`${label} ${index}`, () => {});
+                    }
+                });
+            """,
+        },
+    )
+    scan = scan_dependencies(universe, (path,), Policy(), include_tests=True)
+    assert scan.runner_facts[path].native_reasons == ()
+
+
+@pytest.mark.parametrize(
+    "registration",
+    [
+        "for (const row of ['one']) { mutate(); check(row, () => {}); }",
+        "for (const row of ['one']) { if (choose()) break; check(row, () => {}); }",
+        "const rows = ['one']; pass(rows); for (const row of rows) check(row, () => {});",
+        "function add(name) { check(name, () => {}); } add(Date.now());",
+        "const add = () => check('one', () => {}); callLater(add);",
+        "const add = () => check('one', () => {}); add(); export { add };",
+        "function add() { check('one', () => {}); } add(); export default add;",
+        "function add() { check('one', () => {}); } add(); type R = typeof add;",
+        "const add = () => check('one', chooseCallback()); add();",
+        "for (const name of ['one']) check(name, chooseCallback());",
+        "function add() { check('one', () => {}); add(); } add();",
+        "const add = () => check('one', () => {}); if (choose()) add();",
+        "check(`case ${Math.random()}`, () => {});",
+    ],
+)
+def test_dynamic_loop_and_helper_inputs_stay_native(tmp_path: Path, registration: str) -> None:
+    path = "app/dynamic.test.ts"
+    universe = _fixture(
+        tmp_path, {path: "import { test as check } from 'vitest';\n" + registration}
+    )
+    scan = scan_dependencies(universe, (path,), Policy(), include_tests=True)
+    assert "dynamic-test-registration" in scan.runner_facts[path].native_reasons
+
+
+@pytest.mark.parametrize("assignment", ["name = value()", "({ name } = values())"])
+def test_helper_with_reassigned_parameter_stays_native(tmp_path: Path, assignment: str) -> None:
+    path = "app/dynamic.test.ts"
+    universe = _fixture(
+        tmp_path,
+        {
+            path: f"""
+              import {{ describe, test }} from 'vitest';
+              function add(name: string) {{
+                describe('group', () => {{
+                  {assignment};
+                  test(name, () => {{}});
+                }});
+              }}
+              add('known');
+            """,
+        },
+    )
+    scan = scan_dependencies(universe, (path,), Policy(), include_tests=True)
+    assert "dynamic-test-registration" in scan.runner_facts[path].native_reasons
+
+
+def test_runtime_network_imports_retain_module_facts(tmp_path: Path) -> None:
+    universe = _fixture(
+        tmp_path,
+        {
+            "app/bare.ts": "import 'node:http';",
+            "app/named.ts": "import { createServer } from 'node:http'; export { createServer };",
+            "app/reexport.ts": "export * from 'axios';",
+            "app/equals.cts": "import http = require('node:http'); export { http };",
+            "app/type.ts": """
+                import type { IncomingMessage } from 'node:http';
+                import { type AxiosError } from 'axios';
+                export type { Server } from 'node:http';
+                export type { IncomingMessage, AxiosError };
+            """,
+        },
+    )
+    scan = scan_dependencies(universe, tuple(sorted(universe.files)), Policy(), include_tests=True)
+    for path in ("app/bare.ts", "app/named.ts", "app/reexport.ts", "app/equals.cts"):
+        assert scan.runner_facts[path].native_reasons == ("network-input",)
+        assert scan.runner_facts[path].network_globals == ()
+    assert scan.runner_facts["app/type.ts"].native_reasons == ()

@@ -134,10 +134,14 @@ def load_ts_config(policy: Policy) -> TsConfig:
     calls = frozenset(policy.names("typescript", "impure-calls")) or DEFAULT_TS_IMPURE_CALLS
     hooks = frozenset(policy.names("typescript", "impure-hooks")) or DEFAULT_TS_IMPURE_HOOKS
     exts = policy.names("typescript", "extensions") or (".ts", ".tsx", ".mts", ".cts")
+    package_dirs = policy.names("typescript", "package-dir")
+    scopes = policy.names("typescript", "scopes") or tuple(
+        path.removeprefix("./").rstrip("/") or "." for path in package_dirs
+    )
     return TsConfig(
-        package_dirs=policy.names("typescript", "package-dir"),
-        scopes=policy.names("typescript", "scopes"),
-        import_sources=policy.names("typescript", "import-sources"),
+        package_dirs=package_dirs,
+        scopes=scopes,
+        import_sources=policy.named.get(("typescript", "import-sources"), scopes),
         aliases=_parse_aliases(policy.names("typescript", "aliases")),
         extensions=exts,
         impure_calls=calls,

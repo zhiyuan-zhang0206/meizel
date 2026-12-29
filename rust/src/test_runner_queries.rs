@@ -198,6 +198,10 @@ fn config_issue(profile: &RunnerProfile) -> Option<(&str, &str)> {
     ))
 }
 
+fn native_reason<'a>(reasons: impl Iterator<Item = &'a str>) -> Option<&'a str> {
+    reasons.min_by_key(|reason| (*reason != "native-path", *reason))
+}
+
 pub(crate) fn query_runner_tests(
     tracked: &Universe,
     changed: &[String],
@@ -277,14 +281,14 @@ pub(crate) fn query_runner_tests(
     let mut native = BTreeMap::new();
     let mut selected = Vec::new();
     for test in tests {
-        let reason = head
-            .native_reasons
-            .get(&test)
-            .and_then(BTreeSet::first)
-            .map(String::as_str)
-            .into_iter()
-            .chain(inherited.get(test.as_str()).copied())
-            .min();
+        let reason = native_reason(
+            head.native_reasons
+                .get(&test)
+                .into_iter()
+                .flatten()
+                .map(String::as_str)
+                .chain(inherited.get(test.as_str()).copied()),
+        );
         if let Some(reason) = reason {
             native.insert(test.clone(), reason.to_owned());
         }
@@ -443,15 +447,12 @@ fn run_closures(
             direct.insert(profile_node(profile));
             let paths = inputs(&forward, test, Some(direct));
             let mut reasons: BTreeSet<_> = profile.native_reasons.iter().cloned().collect();
-            if profile.runner == "pytest" {
-                reasons.extend(
-                    graph
-                        .native_reasons
-                        .get(test)
-                        .into_iter()
-                        .flatten()
-                        .cloned(),
-                );
+            if let Some(direct) = graph.native_reasons.get(test) {
+                if profile.runner == "pytest" {
+                    reasons.extend(direct.iter().cloned());
+                } else if direct.contains("native-path") {
+                    reasons.insert("native-path".to_owned());
+                }
             }
             reasons.extend(
                 paths
@@ -481,7 +482,10 @@ fn run_closures(
                 .filter(|path| digests.contains_key(path))
                 .chain(pins.iter().cloned())
                 .collect();
-            tests.insert(test.clone(), reasons.into_iter().next());
+            tests.insert(
+                test.clone(),
+                native_reason(reasons.iter().map(String::as_str)).map(str::to_owned),
+            );
             closures.insert(
                 test.clone(),
                 InputClosure {

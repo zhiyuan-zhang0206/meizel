@@ -145,6 +145,10 @@ def _is_profile_enabled(profile: RunnerProfile, languages: set[str]) -> bool:
     return ("python" if profile.runner == "pytest" else "typescript") in languages
 
 
+def _native_reason(reasons: set[str]) -> str | None:
+    return "native-path" if "native-path" in reasons else min(reasons, default=None)
+
+
 def _inherited_native_reasons(graph: Consumption, view: Consumption) -> dict[str, str]:
     sources: dict[str, list[str]] = defaultdict(list)
     for source, facts in view.ts_facts.items():
@@ -205,8 +209,8 @@ def query_tests(
         reasons = set(head_view.native_reasons.get(test, ()))
         if test in inherited:
             reasons.add(inherited[test])
-        if reasons:
-            native[test] = min(reasons)
+        if (native_reason := _native_reason(reasons)) is not None:
+            native[test] = native_reason
         if (
             listing
             or global_change
@@ -271,14 +275,17 @@ def _run_closures(
             direct = {path for path in forward.get(test, ()) if not path.startswith("\0runner:")}
             paths = input_paths(forward, test, direct | {runner_profile_node(profile)})
             sources = set(profile.native_reasons)
+            path_reasons = graph.native_reasons.get(test, set())
             if profile.runner == "pytest":
-                sources.update(graph.native_reasons.get(test, ()))
+                sources.update(path_reasons)
+            elif "native-path" in path_reasons:
+                sources.add("native-path")
             for path in paths:
                 if (facts := graph.ts_facts.get(path)) is not None:
                     sources.update(facts.native_reasons)
             if test in tests:
                 sources.add("overlapping-runner-profiles")
-            tests[test] = min(sources) if sources else None
+            tests[test] = _native_reason(sources)
             if profile.runner == "pytest":
                 reason = graph.pytest_unbounded.get(test)
             else:

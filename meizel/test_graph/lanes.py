@@ -13,6 +13,7 @@ from meizel.test_graph.model import (
     ModuleTable,
     TestCheckout,
     TestLanes,
+    matches_native_path,
 )
 
 __all__ = ["derive_test_lanes"]
@@ -265,13 +266,17 @@ def derive_test_lanes(
     native_files: set[str] = set()
     reasons: list[tuple[str, str]] = []
     for test_path in sorted(checkout.collectable):
-        reason = _classify_one_test(
-            test_path,
-            checkout,
-            facts_by_file,
-            table,
-            holder_fixtures,
-            ps_by_test.get(test_path, []),
+        reason = (
+            "native-path"
+            if matches_native_path(test_path, checkout.graph.native_paths)
+            else _classify_one_test(
+                test_path,
+                checkout,
+                facts_by_file,
+                table,
+                holder_fixtures,
+                ps_by_test.get(test_path, []),
+            )
         )
         if reason is None:
             static_files.add(test_path)

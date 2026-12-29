@@ -25,14 +25,28 @@ every allowance, and the only hard-coded one.
 
 ## Narrowing a language's scope
 
-`[typescript].scopes` is the one table that narrows a rule's reach: with no
-scopes every TypeScript source is judged, and listing directories judges only
-those (`import-sources` keeps callers' edges, not their behavior — see
-[the TypeScript node](../typescript.md)). Widening is
-the deliberate direction: a directory that joins the list becomes judged with a
-new manifest of its own, its existing reads turn into recorded debt, and the
-recorded-debt gate reports the growth as the rules' doing rather than the
-change's. Narrowing again is a decision review must see.
+TypeScript checks use `[typescript].package-dir` as their default scope.
+Explicit `scopes` can narrow the set. A directory that comes into scope needs
+a manifest for its existing reads. Recorded debt can capture those reads as
+the rules' coverage grows. See [TypeScript source selection](../typescript.md).
+
+## Test runner isolation
+
+Use `[test-graph].guarded-globals` to declare which browser network globals the
+TypeScript unit test setup blocks for the entire execution. Each declaration is
+a guarantee made by the repository. Keep real-I/O tests in paths explicitly
+assigned to the native lane.
+
+```toml
+[test-graph]
+guarded-globals = ["fetch", "XMLHttpRequest", "EventSource"]
+native-paths = ["apps/web/tests/network/"]
+```
+
+The supported globals are `fetch`, `XMLHttpRequest`, `EventSource` and
+`WebSocket`. Node network modules and clients still require the native lane.
+Native path prefixes apply to test files in both languages at path boundaries.
+Both lists default to empty.
 
 ## Rule tables
 
@@ -52,7 +66,7 @@ section name is `policy-syntax`, not an exemption that silently allows nothing.
 | `purity` | mechanical purity rules (`strict` / `ratchet`) | `pure-third-party`, `impure-imports`, `impure-calls`, `impure-fixtures`, `max-uses`, `max-exports`, `max-public-symbols`, `max-params`, `max-attr-hops` (lists) |
 | `public-surface` | module-level names, besides `__all__`, whose list value names what a module exports. The selection cutoff that read it was removed, so a repository declares no names; the table stays known so an earlier tree still parses | `names` (list) |
 | `lint` | the code of the repository's own lints | `tooling` (list of path prefixes): a change under one widens every `--only` run of a lint built on `lint_common` to the full scan, as a change to the policy or `uv.lock` does |
-| `test-graph` | what test selection knows about the repository's tests (`meizel/test_graph/`) | `native-fixtures`, `native-markers`, `native-modules` (a test that reaches one runs in the native lane); `pytester-native-tokens`; `tree-scan-pins` (tests that read the whole tree and always run); `global-files`, `global-prefixes` (a change runs every test); `frontend-prefixes` (a change outside Python runs none); `excluded-prefixes` (never scanned or selected); `doc-dirs`, `doc-excluded-roots`, `doc-excluded-names` (which Markdown is documentation only) — all lists |
+| `test-graph` | what test selection knows about the repository's tests (`meizel/test_graph/`) | `native-fixtures`, `native-markers`, `native-modules` (a test that reaches one runs in the native lane); `native-paths`, `guarded-globals`; `pytester-native-tokens`; `tree-scan-pins` (tests that read the whole tree and always run); `global-files`, `global-prefixes` (a change runs every test); `frontend-prefixes` (a change outside Python runs none); `excluded-prefixes` (never scanned or selected); `doc-dirs`, `doc-excluded-roots`, `doc-excluded-names` (which Markdown is documentation only) — all lists |
 | `test-cache` | what the test result cache (`meizel test-cache`, [docs](../../meizel.md#test-result-cache)) may reuse | `env` (variables whose values join a key), `uncacheable-markers` (tests holding one are never cached; `flaky` always is) — lists |
 | `type-checking` | `if TYPE_CHECKING:` | `files` |
 | `languages` | which language frontends a run uses (`meizel/language/frontends.py`, [language frontends](../../meizel.md#language-frontends)) | `enabled` (list of frontend names, `python` and `typescript`; absent means every built-in frontend; an unknown name is refused) |
