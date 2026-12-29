@@ -100,21 +100,10 @@ def _package_path(
 
 def project_markers(files: frozenset[str], root_manifest: str) -> dict[str, str]:
     roots = _standalone_roots(root_manifest)
-    markers: dict[str, str] = {}
-    for path in sorted(files):
-        directory, _, name = path.rpartition("/")
-        if not any(path.startswith(root + "/") for root in roots):
-            continue
-        if name == "pyproject.toml":
-            markers[directory] = path
-        elif name.startswith("requirements") and name.endswith(".txt"):
-            markers.setdefault(directory, path)
-    # Requirement lists inside a project often describe several environments of that project.
     return {
-        project: path
-        for project, path in markers.items()
-        if path.endswith("/pyproject.toml")
-        or not any(project.startswith(other + "/") for other in markers)
+        path.rpartition("/")[0]: path
+        for path in sorted(files)
+        if path.endswith("/pyproject.toml") and any(path.startswith(root + "/") for root in roots)
     }
 
 
@@ -184,7 +173,7 @@ def standalone_projects(
     found: list[StandaloneProject] = []
     for project in projects:
         marker = markers[project]
-        wheel = _wheel_packages(marker, texts[marker]) if marker in texts else None
+        wheel = _wheel_packages(marker, texts[marker])
         packages = _source_packages(project, files) if wheel is None else wheel
         owned = _owned_packages(project, marker, packages, files, aliases)
         found.append(StandaloneProject(project, owned))

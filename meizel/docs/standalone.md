@@ -5,9 +5,8 @@ putting them in the root wheel or environment. `meizel roles projects` provides 
 validated directory inventory to CI. Each repository chooses how to install
 dependencies, type-check and test those projects.
 
-A project can declare its boundaries with `pyproject.toml` or a
-`requirements*.txt` file. Requirement lists beneath an existing project can
-describe separate environments of that project. Explicit Hatch wheel packages
+Each project declares its boundary in `pyproject.toml` and uses `uv.lock`
+for dependency pins. Explicit Hatch wheel packages
 define that project's import names. Otherwise the checker reads conventional
 packages under `src/` or in the project directory. These names resolve to the
 same physical paths as relative imports within the project. Different projects

@@ -372,29 +372,13 @@ fn is_valid_py_ident(name: &str) -> bool {
 }
 
 fn project_markers<'a>(files: &'a [String], roots: &[&str]) -> BTreeMap<&'a str, &'a str> {
-    let mut markers = BTreeMap::new();
-    for path in files {
-        let Some((dir, name)) = path.rsplit_once('/') else {
-            continue;
-        };
-        if !roots.iter().any(|root| within(dir, root)) {
-            continue;
-        }
-        if name == "pyproject.toml" {
-            markers.insert(dir, path.as_str());
-        } else if name.starts_with("requirements") && name.ends_with(".txt") {
-            markers.entry(dir).or_insert(path.as_str());
-        }
-    }
-    markers
+    files
         .iter()
-        .filter(|(project, marker)| {
-            marker.ends_with("/pyproject.toml")
-                || !markers
-                    .keys()
-                    .any(|other| other != *project && within(project, other))
+        .filter_map(|path| {
+            let (dir, name) = path.rsplit_once('/')?;
+            (name == "pyproject.toml" && roots.iter().any(|root| within(dir, root)))
+                .then_some((dir, path.as_str()))
         })
-        .map(|(&project, &marker)| (project, marker))
         .collect()
 }
 
@@ -509,14 +493,10 @@ fn load_standalone_projects(
     let mut found = Vec::new();
     let mut aliases = FxHashSet::default();
     for (project, marker) in projects {
-        let wheel = if marker.ends_with("/pyproject.toml") {
-            let text = universe
-                .load_text(marker)
-                .map_err(|e| format!("{marker}: {e}"))?;
-            wheel_packages(marker, &text)?
-        } else {
-            None
-        };
+        let text = universe
+            .load_text(marker)
+            .map_err(|e| format!("{marker}: {e}"))?;
+        let wheel = wheel_packages(marker, &text)?;
         let mut owned = Vec::new();
         for pkg in wheel.unwrap_or_else(|| source_packages(project, files)) {
             let name = pkg.rsplit('/').next().unwrap_or(&pkg);

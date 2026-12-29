@@ -17,7 +17,7 @@ package-dir = ["apps/browser", "apps/desktop", "packages/api", "packages/ts-sett
 
 SOURCES = {
     "apps/browser/package.json": '{"name": "browser"}',
-    "apps/browser/package-lock.json": "{}",
+    "apps/browser/pnpm-lock.yaml": "lockfileVersion: '9.0'",
     "apps/browser/tsconfig.json": '{"files": [], "references": [{"path": "./tsconfig.client.json"}]}',
     "apps/browser/tsconfig.client.json": """
         {
@@ -64,10 +64,12 @@ SOURCES = {
         }
     """,
     "services/job/pyproject.toml": '[project]\nname = "job"\nversion = "1"\n',
+    "services/job/uv.lock": "version = 1\n",
     "services/job/src/worker/__init__.py": "",
     "services/job/src/worker/entry.py": "from .task import run\n\nresult = run()\n",
     "services/job/src/worker/task.py": "def run():\n    return 1\n",
-    "services/metrics/requirements-dev.txt": "-e ../job\n",
+    "services/metrics/pyproject.toml": '[project]\nname = "metrics"\nversion = "1"\n',
+    "services/metrics/uv.lock": "version = 1\n",
     "services/metrics/metrics/__init__.py": "",
     "services/metrics/metrics/entry.py": "from .count import total\n\nresult = total\n",
     "services/metrics/metrics/count.py": "total = 1\n",
@@ -101,7 +103,10 @@ def test_bootstrap_a_polyglot_workspace(
     output = tmp_path / "generated"
     assert run(root, "bootstrap", "--out", str(output)) == 0
     assert not (root / "node_modules").exists()
-    assert not list(root.rglob("uv.lock"))
+    assert not (root / ".venv").exists()
+    for directory in ("services/job", "services/metrics"):
+        lock = f"{directory}/uv.lock"
+        assert (root / lock).read_text(encoding="utf-8") == SOURCES[lock]
     if not adopted:
         assert not list(root.rglob("meizel.toml"))
 

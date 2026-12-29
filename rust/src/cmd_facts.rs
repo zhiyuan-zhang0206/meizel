@@ -54,12 +54,7 @@ pub fn hash_policy_and_manifests(universe: &Universe) -> (String, String) {
 pub fn hash_py_layout(universe: &Universe) -> String {
     let mut buf = Vec::new();
     for p in &universe.files_sorted {
-        let name = basename(p);
-        if p.ends_with(".py")
-            || p.ends_with("/pyproject.toml")
-            || p == "meizel.toml"
-            || (name.starts_with("requirements") && name.ends_with(".txt"))
-        {
+        if p.ends_with(".py") || p.ends_with("/pyproject.toml") || p == "meizel.toml" {
             buf.extend_from_slice(p.as_bytes());
             buf.push(0);
             if p.ends_with("/pyproject.toml") {

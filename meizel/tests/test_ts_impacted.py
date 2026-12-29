@@ -38,10 +38,10 @@ FIXTURE = {
     "apps/a/src/api.ts": 'import "./icon.svg?url"; export const api = 1;',
     "apps/a/src/icon.svg": "<svg/>",
     "apps/b/package.json": '{"name":"b"}',
-    "apps/b/package-lock.json": "{}",
+    "apps/b/pnpm-lock.yaml": 'lockfileVersion: "9.0"\n',
     "apps/b/tsconfig.json": "{}",
     "apps/b/index.ts": "export const b = 1;",
-    "apps/c/package.json": '{"name":"c","dependencies":{"@demo/a":"workspace:*","vitest":"^4"}}',
+    "apps/c/package.json": '{"name":"c","dependencies":{"@demo/a":"link:../a","vitest":"^4"}}',
     "apps/c/tsconfig.json": '{"files":[],"references":[{"path":"./tsconfig.app.json"}]}',
     "apps/c/tsconfig.app.json": '{"include":["src"],"references":[{"path":"../a"}]}',
     "apps/c/src/index.ts": 'import {api} from "@demo/a"; export {api};',
@@ -55,9 +55,8 @@ FIXTURE = {
     "services/client/uv.lock": "version = 1",
     "services/client/tests/test_api.py": "def test_api():\n    assert True\n",
     "services/other/pytest.ini": "[pytest]\n",
-    "services/other/requirements-dev.txt": "-r deps/base.txt",
-    "services/other/deps/base.txt": "-c ../requirements.txt",
-    "services/other/requirements.txt": "pytest",
+    "services/other/pyproject.toml": '[project]\nname="other"\nversion="1"\n',
+    "services/other/uv.lock": "version = 1\n",
     "services/other/test_other.py": "def test_other():\n    assert True\n",
     ".github/workflows/ci.yml": "name: CI",
 }
@@ -87,7 +86,7 @@ def test_lock_domains_and_project_references(
         "diagnostics": [],
         "full_scopes": [],
     }
-    assert query(root, capsys, "--lang", "typescript", "apps/b/package-lock.json")["files"] == [
+    assert query(root, capsys, "--lang", "typescript", "apps/b/pnpm-lock.yaml")["files"] == [
         "apps/b/index.ts"
     ]
     assert query(root, capsys, "--lang", "typescript", "pnpm-lock.yaml")["files"] == [
@@ -96,13 +95,38 @@ def test_lock_domains_and_project_references(
         "packages/two/index.ts",
         "playwright.config.ts",
     ]
-    assert query(root, capsys, "--lang", "all", "services/other/requirements.txt")["files"] == [
+    assert query(root, capsys, "--lang", "all", "services/other/uv.lock")["files"] == [
         "services/other/test_other.py"
     ]
     assert (
         "apps/b/index.ts"
         in query(root, capsys, "--lang", "all", ".github/workflows/ci.yml")["files"]
     )
+
+
+@pytest.mark.parametrize(
+    "changed", ["package-lock.json", "tools/requirements.txt", "tools/pytest.ini"]
+)
+def test_only_supported_files_define_dependency_domains(
+    make_repo: RepoFactory, capsys: pytest.CaptureFixture[str], changed: str
+) -> None:
+    root = make_repo(
+        {
+            "package.json": '{"private":true,"workspaces":42}',
+            "pnpm-workspace.yaml": "packages: ['apps/*']\n",
+            "pnpm-lock.yaml": "lockfileVersion: '9.0'\nimporters:\n  apps/a: {}\n",
+            "package-lock.json": "invalid json",
+            "apps/a/package.json": '{"name":"a"}',
+            "apps/a/index.ts": "export const a = 1;",
+            "tools/requirements.txt": "-r missing.txt\n",
+            "tools/pytest.ini": "[pytest]\n",
+            "tools/tool.py": "VALUE = 1\n",
+        }
+    )
+    result = query(root, capsys, "--lang", "all", changed)
+    assert result["decision"] == "SELECTED"
+    assert result["files"] == []
+    assert result["diagnostics"] == []
 
 
 @pytest.mark.parametrize(
@@ -290,7 +314,7 @@ def test_polyglot_query_stdout_and_exit_status_match_engines(
     for args in (
         ("--lang", "typescript", "--json", "apps/a/pnpm-lock.yaml"),
         ("--lang", "all", "--json", "db/migrations/001.sql"),
-        ("--lang", "all", "--json", "services/other/requirements.txt"),
+        ("--lang", "all", "--json", "services/other/uv.lock"),
         ("--lang", "typescript", "--base-ref", "HEAD", "--json", "apps/a/src/api.ts"),
         ("--lang", "typescript", "--base-ref", "missing-base", "--json", "apps/a/src/index.ts"),
         ("--lang", "all", "--json"),
@@ -349,10 +373,25 @@ def test_inferred_external_modules_are_covered_by_the_installation_lock(
     root = make_repo(
         {
             "web/package.json": '{"dependencies":{"renderer":"1.0.0"}}',
-            "web/package-lock.json": """
-            {"lockfileVersion":3,"packages":{"node_modules/renderer":{"version":"1.0.0",
-               "dependencies":{"transitive":"1.0.0","styling":"1.0.0"}},
-               "node_modules/transitive":{"version":"1.0.0"},"node_modules/styling":{"version":"1.0.0"}}}
+            "web/pnpm-lock.yaml": """
+            lockfileVersion: '9.0'
+            importers:
+              .:
+                dependencies:
+                  renderer:
+                    specifier: 1.0.0
+                    version: 1.0.0
+            packages:
+              renderer@1.0.0: {}
+              transitive@1.0.0: {}
+              styling@1.0.0: {}
+            snapshots:
+              renderer@1.0.0:
+                dependencies:
+                  transitive: 1.0.0
+                  styling: 1.0.0
+              transitive@1.0.0: {}
+              styling@1.0.0: {}
         """,
             "web/tsconfig.json": "{}",
             "web/index.ts": 'import type {Tree} from "transitive"; import "./site.css"; export type {Tree};',
@@ -360,7 +399,7 @@ def test_inferred_external_modules_are_covered_by_the_installation_lock(
         }
     )
     assert not (root / "web/node_modules").exists()
-    result = query(root, capsys, "--lang", "typescript", "web/package-lock.json")
+    result = query(root, capsys, "--lang", "typescript", "web/pnpm-lock.yaml")
     assert result["decision"] == "SELECTED"
     assert result["files"] == ["web/index.ts"]
     assert result["diagnostics"] == []
@@ -381,7 +420,7 @@ def test_missing_first_party_import_expands_only_its_package(
             "web/index.ts": f'import "{specifier}";',
             "web/local/known.ts": "export const known = 1;",
             "other/package.json": '{"name":"other"}',
-            "other/package-lock.json": "{}",
+            "other/pnpm-lock.yaml": 'lockfileVersion: "9.0"\n',
             "other/index.ts": "export const other = 1;",
         }
     )
