@@ -550,12 +550,17 @@ def test_workspace_stylesheets_and_resource_queries(
 ) -> None:
     root = make_repo(
         {
-            "packages/ui/package.json": '{"name":"@example/ui","exports":{"./styles/*":{"style":"./css/*"}}}',
+            "packages/ui/package.json": (
+                '{"name":"@example/ui","exports":{"./styles/*":{"style":"./css/*"},'
+                '"./icons/*":"./icons/*"}}'
+            ),
             "packages/ui/css/fonts.css": "@font-face {}",
+            "packages/ui/icons/icon.svg": "<svg/>",
             "web/package.json": '{"name":"web","dependencies":{"@example/ui":"link:../packages/ui"}}',
             "web/index.ts": (
                 'import "./base.css";\n'
                 'import "./icon.svg?inline"; import "./icon.svg?react";\n'
+                'import "@example/ui/icons/icon.svg?raw";\n'
                 'import "./job.ts?worker"; import "./job.ts?sharedworker";\n'
                 'import "./job.ts?worker&url"; import "./job.ts?worker&inline";\n'
             ),
@@ -564,8 +569,51 @@ def test_workspace_stylesheets_and_resource_queries(
             "web/job.ts": "export const job = 1;",
         }
     )
-    for changed in ("packages/ui/css/fonts.css", "web/icon.svg", "web/job.ts"):
+    for changed in (
+        "packages/ui/css/fonts.css",
+        "packages/ui/icons/icon.svg",
+        "web/icon.svg",
+        "web/job.ts",
+    ):
         result = query(root, capsys, "--lang", "typescript", changed)
         assert result["decision"] == "SELECTED"
         assert "web/index.ts" in result["files"]
         assert result["diagnostics"] == []
+
+
+def test_consuming_project_resolves_shared_sources_and_public_urls(
+    make_repo: RepoFactory, capsys: pytest.CaptureFixture[str]
+) -> None:
+    root = make_repo(
+        {
+            "apps/site/package.json": '{"name":"site"}',
+            "apps/site/tsconfig.json": """
+                {"include":["src"],"compilerOptions":{"paths":{"site/*":["./src/*"]}}}
+            """,
+            "apps/site/src/index.ts": 'import "../../../modules/shared/render";',
+            "apps/site/src/theme.ts": "export const theme = 'dark';",
+            "apps/site/src/generated.d.ts": 'import "./.build/types";',
+            "apps/site/src/build.ts": 'export const build = new URL("../build/", import.meta.url);',
+            "apps/site/public/fonts/font.woff": "font",
+            "modules/shared/package.json": '{"name":"shared"}',
+            "modules/shared/tsconfig.json": """
+                {"include":["scripts"],"compilerOptions":{"paths":{"site/*":["./unknown/*"]}}}
+            """,
+            "modules/shared/render.ts": 'import "site/theme"; import "./style.css";',
+            "modules/shared/style.css": '@font-face { src: url("/fonts/font.woff"); }',
+            "modules/other/package.json": '{"name":"other"}',
+            "modules/other/value.ts": "export const value = 1;",
+        }
+    )
+    for source in ("apps/site/src/theme.ts", "apps/site/public/fonts/font.woff"):
+        result = query(root, capsys, "--lang", "typescript", source)
+        assert result["decision"] == "SELECTED", result["diagnostics"]
+        assert {"apps/site/src/index.ts", "modules/shared/render.ts"} <= set(result["files"])
+        assert result["projects"] == ["apps/site/tsconfig.json"]
+    ambient = query(root, capsys, "--lang", "typescript", "apps/site/src/generated.d.ts")
+    assert ambient["decision"] == "SELECTED"
+    assert ambient["diagnostics"] == []
+
+    directory = query(root, capsys, "--lang", "typescript", "apps/site/src/build.ts")
+    assert directory["decision"] == "SELECTED"
+    assert directory["diagnostics"] == []

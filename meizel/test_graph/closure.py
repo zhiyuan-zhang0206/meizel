@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from meizel.test_graph.impact import path_impacts
 from meizel.test_graph.model import FileTestFacts, TestCheckout
 
-__all__ = ["InputClosure", "input_closures"]
+__all__ = ["InputClosure", "input_closure_groups", "input_closures"]
 
 
 # The files whose content can change what one test file does. `unbounded` is why the graph could not
@@ -39,3 +39,17 @@ def input_closures(
         )
         for test, files in sorted(bounded.items())
     }
+
+
+def input_closure_groups(
+    checkout: TestCheckout, facts_by_file: Mapping[str, FileTestFacts]
+) -> tuple[tuple[tuple[tuple[str, ...], tuple[str, ...]], ...], dict[str, str]]:
+    """Group byte inputs with identical bounded consumers before adding graph edges."""
+    impacts = path_impacts(checkout, facts_by_file)
+    groups: dict[tuple[str, ...], list[str]] = {}
+    unbounded = impacts.unbounded
+    for file, selected in sorted(impacts.by_path.items()):
+        tests = tuple(sorted(selected - unbounded.keys()))
+        if tests:
+            groups.setdefault(tests, []).append(file)
+    return tuple((tuple(files), tests) for tests, files in sorted(groups.items())), unbounded

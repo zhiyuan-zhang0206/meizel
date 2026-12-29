@@ -1,6 +1,6 @@
 [package]
 name = "meizel-rs"
-version = "0.17.1"
+version = "0.17.2"
 edition = "2024"
 default-run = "meizel-rs"
 rust-version = "1.95"
@@ -38,6 +38,9 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 toml = "0.9"
+
+[target.'cfg(target_arch = "aarch64")'.dependencies]
+sha2 = { version = "0.10", features = ["asm"] }
 
 [profile.release]
 lto = "thin"

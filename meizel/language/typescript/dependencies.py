@@ -75,6 +75,17 @@ def _runner_facts(raw: object, path: str, tracked: frozenset[str]) -> SourceTest
     )
 
 
+def _project_aliases(value: object) -> tuple[tuple[str, tuple[str, ...]], ...]:
+    if not is_object_list(value):
+        raise MeizelError("invalid TypeScript project aliases")
+    result: list[tuple[str, tuple[str, ...]]] = []
+    for entry in value:
+        if not is_object_list(entry) or len(entry) != 2 or not isinstance(entry[0], str):
+            raise MeizelError("invalid TypeScript project alias")
+        result.append((entry[0], _strings(entry[1])))
+    return tuple(result)
+
+
 def _read_batch(
     raw: Mapping[str, object],
     paths: Iterable[str],
@@ -104,6 +115,7 @@ def _read_batch(
             _strings(row.get("sources")),
             _strings(row.get("references")),
             _strings(row.get("inputs")),
+            _project_aliases(row.get("aliases")),
         )
     result.problems.extend(
         (path, "invalid-tsconfig") for path in _strings(raw.get("invalid_projects"))

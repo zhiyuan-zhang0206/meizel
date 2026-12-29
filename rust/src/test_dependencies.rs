@@ -12,16 +12,21 @@ use crate::policy::{Policy, parse_policy_text};
 use crate::scan_cache::ScanCacheContext;
 use crate::ts_config::is_project;
 use crate::ts_dependency_cache::scan_dependencies_cached;
-use crate::ts_scanner::discover_typescript_tests;
+use crate::ts_scanner::{TypeScriptDependencies, discover_typescript_tests};
 use crate::ts_workspace::package_name;
 use crate::universe::{Universe, path_glob};
 
 #[path = "test_runner_queries.rs"]
 mod runner_queries;
+#[path = "ts_context.rs"]
+mod ts_context;
+
+use runner_queries::profile_node;
 pub(crate) use runner_queries::{
-    PreparedRun, PythonSourceInputs, PythonTestInputs, RunnerProfile, TestQuery, prepare_run,
-    query_runner_tests, snapshot_digests,
+    PreparedRun, PythonClosureGroups, PythonSourceInputs, PythonTestInputs, RunnerProfile,
+    TestQuery, prepare_run, query_runner_tests, regular_digests, snapshot_digests,
 };
+use ts_context::{CandidateInputs, ResolveContext, contextual_source, resolve_context};
 
 struct GraphQuery<'a> {
     changed: &'a [String],
@@ -334,6 +339,8 @@ impl Consumption {
                 .iter()
                 .find_map(|prefix| path.strip_prefix(prefix))
             {
+                scopes.extend(self.local_scopes(source));
+            } else if let Some(source) = contextual_source(path) {
                 scopes.extend(self.local_scopes(source));
             } else if !path.starts_with('\0') {
                 scopes.extend(self.local_scopes(path));
@@ -745,76 +752,9 @@ fn add_typescript(
 ) {
     let layout = typescript_layout(universe, graph, policy);
     let paths = universe.files_ending(SOURCE_EXTENSIONS);
-    let scan = scan_dependencies_cached(
-        universe,
-        &paths,
-        policy,
-        query.include_tests,
-        digests,
-        use_cache,
-    );
-    if query.include_tests {
-        let explicit_configs = query
-            .config
-            .and_then(|config| {
-                let package = query
-                    .package
-                    .unwrap_or_else(|| owner(config, &layout.roots));
-                local_path(if package == "." { "" } else { package }, config)
-                    .filter(|target| universe.files.contains(target))
-            })
-            .into_iter()
-            .collect::<Vec<_>>();
-        let roots = layout.roots.iter().cloned().collect::<Vec<_>>();
-        let catalog = discover_typescript_tests(universe, &roots, &scan, &explicit_configs);
-        graph.add_profiles(catalog.profiles.into_iter().map(|profile| {
-            runner_queries::RunnerProfile {
-                runner: profile.runner.to_string(),
-                package: profile.package,
-                config: profile.config,
-                files: profile.files,
-                inputs: profile.inputs,
-                incomplete_reason: profile.incomplete_reason.map(str::to_owned),
-                native_reasons: profile
-                    .native_reasons
-                    .into_iter()
-                    .map(str::to_owned)
-                    .collect(),
-            }
-        }));
-        for (path, reasons) in catalog.native_reasons {
-            graph
-                .native_reasons
-                .entry(path)
-                .or_default()
-                .extend(reasons.into_iter().map(str::to_owned));
-        }
-        for (path, facts) in &scan.runner_facts {
-            graph.consumes_bytes(
-                path,
-                facts
-                    .source_inputs
-                    .iter()
-                    .filter_map(|value| local_path(parent_of(path), value))
-                    .filter(|target| universe.files.contains(target)),
-            );
-            if let Some(reason) = facts.opaque_inputs.iter().min() {
-                graph
-                    .opaque
-                    .entry(path.clone())
-                    .or_insert_with(|| (*reason).to_owned());
-            }
-            graph.native_source.entry(path.clone()).or_default().extend(
-                facts
-                    .native_reasons
-                    .iter()
-                    .map(|reason| (*reason).to_owned()),
-            );
-            graph
-                .cwd_inputs
-                .insert(path.clone(), facts.cwd_inputs.clone());
-        }
-    }
+    let mut scan = scan_dependencies_cached(universe, &paths, policy, true, digests, use_cache);
+    admit_workspace_assets(universe, &layout, &mut scan);
+    let profiles = ts_profiles(universe, graph, &layout, &scan, query);
     let owners: BTreeMap<_, _> = paths
         .iter()
         .map(|path| (path.as_str(), owner(path, &layout.roots)))
@@ -836,11 +776,39 @@ fn add_typescript(
         graph.consumes(path, [node("ts-pins", package)]);
         graph.consumes_bytes(&node("ts-contents", package), [path]);
     }
-    for (path, code) in scan.problems {
-        graph.problem(&path, code, owner(&path, &layout.roots));
+    for (path, code) in &scan.problems {
+        graph.problem(path, code, owner(path, &layout.roots));
     }
+    let mut styles = BTreeMap::new();
+    let mut public_urls = BTreeMap::new();
+    let mut public_missing = BTreeSet::new();
     for path in universe.files_ending(&[".css"]) {
-        add_css(universe, graph, &path, &layout);
+        let stylesheet = add_css(universe, graph, &path, &layout);
+        styles.insert(path.clone(), stylesheet.targets);
+        if !stylesheet.public_urls.is_empty() {
+            public_missing.extend(
+                stylesheet
+                    .public_missing
+                    .into_iter()
+                    .map(|url| (path.clone(), url)),
+            );
+            public_urls.insert(path, stylesheet.public_urls);
+        }
+    }
+    let inputs = CandidateInputs {
+        sources: &scan.sources,
+        styles: &styles,
+        public_urls: &public_urls,
+        files: &universe.files,
+        missing_public_urls: &public_missing,
+    };
+    let resolved = add_ts_resolution_contexts(graph, &scan, &layout, &profiles, &inputs, query);
+    for (path, _) in public_missing.difference(&resolved) {
+        graph.problem(
+            path,
+            "unresolved-stylesheet-input",
+            owner(path, &layout.roots),
+        );
     }
     let mut providers_by_package = BTreeMap::<String, BTreeSet<String>>::new();
     let mut dynamic = BTreeSet::new();
@@ -890,6 +858,8 @@ fn add_typescript(
                 .any(|builtin| builtin == name)
                 && !import.specifier.starts_with("node:")
                 && (import.local || layout.providers.contains_key(name))
+                && !src.ends_with(".d.ts")
+                && !resolved.contains(&(src.clone(), import.specifier.clone()))
             {
                 let providers = layout.providers.get(name);
                 graph.problem(&src, "unresolved-typescript-import", package);
@@ -988,6 +958,219 @@ fn add_typescript(
     }
 }
 
+fn ts_profiles(
+    universe: &Universe,
+    graph: &mut Consumption,
+    layout: &TypeScriptLayout,
+    scan: &TypeScriptDependencies,
+    query: &GraphQuery<'_>,
+) -> Vec<RunnerProfile> {
+    let explicit_configs = query
+        .config
+        .and_then(|config| {
+            let package = query
+                .package
+                .unwrap_or_else(|| owner(config, &layout.roots));
+            local_path(if package == "." { "" } else { package }, config)
+                .filter(|target| universe.files.contains(target))
+        })
+        .into_iter()
+        .collect::<Vec<_>>();
+    let roots = layout.roots.iter().cloned().collect::<Vec<_>>();
+    let catalog = discover_typescript_tests(universe, &roots, scan, &explicit_configs);
+    let profiles: Vec<_> = catalog
+        .profiles
+        .into_iter()
+        .map(|profile| RunnerProfile {
+            runner: profile.runner.to_owned(),
+            package: profile.package,
+            config: profile.config,
+            files: profile.files,
+            inputs: profile.inputs,
+            incomplete_reason: profile.incomplete_reason.map(str::to_owned),
+            native_reasons: profile
+                .native_reasons
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+            aliases: profile.aliases,
+            config_sources: profile.config_sources,
+        })
+        .collect();
+    if !query.include_tests {
+        return profiles;
+    }
+    graph.add_profiles(profiles.iter().cloned());
+    for (path, reasons) in catalog.native_reasons {
+        graph
+            .native_reasons
+            .entry(path)
+            .or_default()
+            .extend(reasons.into_iter().map(str::to_owned));
+    }
+    for (path, facts) in &scan.runner_facts {
+        graph.consumes_bytes(
+            path,
+            facts
+                .source_inputs
+                .iter()
+                .filter_map(|value| local_path(parent_of(path), value))
+                .filter(|target| universe.files.contains(target)),
+        );
+        if let Some(reason) = facts.opaque_inputs.iter().min() {
+            graph
+                .opaque
+                .entry(path.clone())
+                .or_insert_with(|| (*reason).to_owned());
+        }
+        graph.native_source.entry(path.clone()).or_default().extend(
+            facts
+                .native_reasons
+                .iter()
+                .map(|reason| (*reason).to_owned()),
+        );
+        graph
+            .cwd_inputs
+            .insert(path.clone(), facts.cwd_inputs.clone());
+    }
+    profiles
+}
+
+fn add_ts_resolution_contexts(
+    graph: &mut Consumption,
+    scan: &TypeScriptDependencies,
+    layout: &TypeScriptLayout,
+    profiles: &[RunnerProfile],
+    inputs: &CandidateInputs<'_>,
+    query: &GraphQuery<'_>,
+) -> BTreeSet<(String, String)> {
+    let mut resolved = BTreeSet::new();
+    let mut unresolved = BTreeMap::<String, BTreeSet<(String, String)>>::new();
+    let runtime_aliases = profiles.iter().any(|profile| !profile.aliases.is_empty())
+        || scan
+            .projects
+            .values()
+            .any(|project| !project.aliases.is_empty());
+    let mut record = |context: ResolveContext<'_>, is_runner: bool| {
+        let view = resolve_context(inputs, &context);
+        for (source, paths) in view.inputs {
+            graph.consumes(&source, paths);
+        }
+        for (path, _) in view.missing {
+            graph.problem(&path, "unresolved-typescript-import", context.package);
+        }
+        if is_runner {
+            unresolved
+                .entry(context.package.to_owned())
+                .or_default()
+                .extend(view.unresolved.difference(&view.resolved).cloned());
+        }
+        resolved.extend(view.resolved);
+    };
+    for (config, project) in &scan.projects {
+        if project.sources.is_empty()
+            || (project.aliases.is_empty() && inputs.public_urls.is_empty())
+        {
+            continue;
+        }
+        let project_node = node("project", config);
+        let roots = project
+            .sources
+            .iter()
+            .map(|source| {
+                let mut consumers = BTreeSet::from([project_node.clone()]);
+                if !query.include_tests {
+                    consumers.insert(source.clone());
+                }
+                (source.clone(), consumers)
+            })
+            .collect();
+        record(
+            ResolveContext {
+                identity: config,
+                package: owner(config, &layout.roots),
+                roots,
+                aliases: &[],
+                project_aliases: &project.aliases,
+            },
+            false,
+        );
+    }
+    for profile in profiles {
+        if profile.incomplete_reason.is_some()
+            || (!runtime_aliases && inputs.public_urls.is_empty())
+        {
+            continue;
+        }
+        let marker = profile_node(profile);
+        let default = file(&profile.package, "tsconfig.json");
+        let roots = profile
+            .files
+            .iter()
+            .chain(scan.sources.keys().filter(|path| {
+                !query.include_tests
+                    && !profile.aliases.is_empty()
+                    && owner(path, &layout.roots) == profile.package
+            }));
+        let mut groups = BTreeMap::<&str, BTreeMap<String, BTreeSet<String>>>::new();
+        for source in roots {
+            let config = scan
+                .sources
+                .get(source)
+                .and_then(|source| source.config.as_deref())
+                .filter(|config| scan.projects.contains_key(*config))
+                .unwrap_or(&default);
+            groups
+                .entry(config)
+                .or_default()
+                .insert(source.clone(), BTreeSet::from([source.clone()]));
+        }
+        if groups.is_empty() {
+            groups.insert(&default, BTreeMap::new());
+        }
+        for (config, mut roots) in groups {
+            for setup in profile
+                .inputs
+                .iter()
+                .filter(|path| !profile.config_sources.contains(path))
+            {
+                roots
+                    .entry(setup.clone())
+                    .or_default()
+                    .insert(marker.clone());
+            }
+            let identity = format!("{marker}\0{config}");
+            record(
+                ResolveContext {
+                    identity: &identity,
+                    package: &profile.package,
+                    roots,
+                    aliases: &profile.aliases,
+                    project_aliases: scan
+                        .projects
+                        .get(config)
+                        .map_or(&[][..], |project| &project.aliases),
+                },
+                true,
+            );
+        }
+    }
+    for (package, problems) in unresolved {
+        for (path, specifier) in problems.intersection(&resolved) {
+            let code = if inputs
+                .missing_public_urls
+                .contains(&(path.clone(), specifier.clone()))
+            {
+                "unresolved-stylesheet-input"
+            } else {
+                "unresolved-typescript-import"
+            };
+            graph.problem(path, code, &package);
+        }
+    }
+    resolved
+}
+
 fn add_dynamic_imports(
     universe: &Universe,
     graph: &mut Consumption,
@@ -1061,7 +1244,7 @@ fn css_export_targets(value: &Value, targets: &mut Vec<String>) {
     }
 }
 
-fn workspace_css_targets(
+fn workspace_resource_targets(
     universe: &Universe,
     layout: &TypeScriptLayout,
     spec: &str,
@@ -1121,11 +1304,49 @@ fn workspace_css_targets(
     targets
 }
 
-fn add_css(universe: &Universe, graph: &mut Consumption, path: &str, layout: &TypeScriptLayout) {
+fn admit_workspace_assets(
+    universe: &Universe,
+    layout: &TypeScriptLayout,
+    scan: &mut TypeScriptDependencies,
+) {
+    for source in scan.sources.values_mut() {
+        for dependency in &mut source.imports {
+            let clean = crate::ts_scanner::clean_specifier(&dependency.specifier);
+            if dependency.targets.is_empty()
+                && let Some(name) = package_name(clean)
+                && layout.providers.contains_key(name)
+                && let Some(subpath) = clean
+                    .strip_prefix(name)
+                    .and_then(|part| part.strip_prefix('/'))
+                && basename(subpath).contains('.')
+                && !SOURCE_EXTENSIONS
+                    .iter()
+                    .any(|suffix| subpath.ends_with(suffix))
+            {
+                dependency.targets = workspace_resource_targets(universe, layout, clean);
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct StylesheetInputs {
+    targets: BTreeSet<String>,
+    public_urls: BTreeSet<String>,
+    public_missing: BTreeSet<String>,
+}
+
+fn add_css(
+    universe: &Universe,
+    graph: &mut Consumption,
+    path: &str,
+    layout: &TypeScriptLayout,
+) -> StylesheetInputs {
     let package = owner(path, &layout.roots);
+    let mut stylesheet = StylesheetInputs::default();
     let Ok(text) = universe.load_text(path) else {
         graph.problem(path, "invalid-stylesheet", package);
-        return;
+        return stylesheet;
     };
     for import in CSS_IMPORT.captures_iter(&CSS_COMMENT.replace_all(&text, "")) {
         let Some(spec) = import.get(1).or_else(|| import.get(2)) else {
@@ -1138,14 +1359,30 @@ fn add_css(universe: &Universe, graph: &mut Consumption, path: &str, layout: &Ty
         {
             continue;
         }
-        let clean = spec.split(['?', '#']).next().unwrap_or(spec);
-        let workspace = workspace_css_targets(universe, layout, clean);
+        let clean = crate::ts_scanner::clean_specifier(spec);
+        if let Some(relative) = clean.strip_prefix('/')
+            && import.get(2).is_some()
+        {
+            let Some(url) = local_path("", relative).filter(|url| !url.is_empty()) else {
+                graph.problem(path, "unresolved-stylesheet-input", package);
+                continue;
+            };
+            let target = file(package, &format!("public/{url}"));
+            stylesheet.public_urls.insert(url.clone());
+            if universe.files.contains(&target) {
+                graph.consumes_bytes(path, [target]);
+            } else {
+                stylesheet.public_missing.insert(url);
+            }
+            continue;
+        }
+        let workspace = workspace_resource_targets(universe, layout, clean);
         if let Some(target) =
             local_path(parent_of(path), clean).filter(|name| universe.files.contains(name))
         {
-            graph.consumes(path, [target]);
+            stylesheet.targets.insert(target);
         } else if !workspace.is_empty() {
-            graph.consumes(path, &workspace);
+            stylesheet.targets.extend(workspace);
         } else if import.get(2).is_some()
             || clean.starts_with(['.', '/'])
             || package_name(clean).is_some_and(|name| layout.providers.contains_key(name))
@@ -1153,6 +1390,8 @@ fn add_css(universe: &Universe, graph: &mut Consumption, path: &str, layout: &Ty
             graph.problem(path, "unresolved-stylesheet-input", package);
         }
     }
+    graph.consumes(path, &stylesheet.targets);
+    stylesheet
 }
 
 fn add_uv_workspace(
@@ -1347,12 +1586,27 @@ fn record_snapshot(
     graph
         .global_prefixes
         .extend(policy.names("test-graph", "global-prefixes"));
+    let scan_typescript =
+        languages.contains("typescript") && enabled.iter().any(|lang| lang == "typescript");
+    let use_cache = query.cache.enabled && !snapshot.base;
+    let scan_digests = if scan_typescript && use_cache && query.digests.is_none() {
+        runner_queries::hash_snapshot(snapshot, query.cache).ok()
+    } else {
+        None
+    };
+    let digests = if snapshot.base {
+        None
+    } else {
+        query.digests.or(scan_digests.as_ref())
+    };
     if languages.contains("python") && enabled.iter().any(|lang| lang == "python") {
         add_python(universe, graph, query.changed);
         if query.include_tests {
             let inventory = crate::cmd_tests::python_test_inputs(
                 universe,
-                query.cache.enabled && !snapshot.base,
+                use_cache,
+                digests,
+                &snapshot.tracked,
             )?;
             graph.add_profiles(inventory.profiles);
             for (path, facts) in inventory.sources {
@@ -1377,27 +1631,18 @@ fn record_snapshot(
             for (test, reason) in inventory.native_reasons {
                 graph.native_reasons.entry(test).or_default().insert(reason);
             }
-            for (test, closure) in inventory.closures {
-                if let Some(reason) = closure.unbounded {
-                    graph.pytest_unbounded.insert(test, reason);
-                } else {
-                    graph.consumes_bytes(&test, closure.files.iter());
+            graph.pytest_unbounded.extend(inventory.unbounded);
+            let snapshot_name = if snapshot.base { "base" } else { "head" };
+            for (index, (files, tests)) in inventory.closure_groups.into_iter().enumerate() {
+                let group = node("pytest-inputs", &format!("{snapshot_name}:{index}"));
+                graph.consumes_bytes(&group, files);
+                for test in tests {
+                    graph.consumes(&test, [&group]);
                 }
             }
         }
     }
-    if languages.contains("typescript") && enabled.iter().any(|lang| lang == "typescript") {
-        let use_cache = query.cache.enabled && !snapshot.base;
-        let scan_digests = if use_cache && query.digests.is_none() {
-            runner_queries::hash_snapshot(snapshot, query.cache).ok()
-        } else {
-            None
-        };
-        let digests = if snapshot.base {
-            None
-        } else {
-            query.digests.or(scan_digests.as_ref())
-        };
+    if scan_typescript {
         add_typescript(universe, graph, policy, query, digests, use_cache);
     }
     add_contracts(snapshot, graph, policy);
@@ -1439,7 +1684,7 @@ pub(crate) fn impacted_files(
         &GraphQuery::impact(changed, language, base_ref, cache),
     )?;
     let (mut affected, scopes, global, diagnostics) =
-        affected_paths(&mut graph, changed, BTreeSet::new());
+        affected_paths(&mut graph, changed, BTreeSet::new(), true);
     if global {
         affected.extend(head_graph.output.keys().cloned());
         affected.extend(
@@ -1449,10 +1694,14 @@ pub(crate) fn impacted_files(
                 .map(|config| node("project", config)),
         );
     }
+    let physical: BTreeSet<_> = affected
+        .iter()
+        .map(|path| contextual_source(path).unwrap_or(path))
+        .collect();
     let files: Vec<_> = head_graph
         .output
         .into_iter()
-        .filter(|(path, lang)| selected.contains(*lang) && affected.contains(path))
+        .filter(|(path, lang)| selected.contains(*lang) && physical.contains(path.as_str()))
         .map(|(path, _)| path)
         .collect();
     let projects: Vec<_> = head_graph
@@ -1547,6 +1796,7 @@ fn affected_paths(
     graph: &mut Consumption,
     changed: &[String],
     listing: BTreeSet<String>,
+    include_affected: bool,
 ) -> (BTreeSet<String>, Vec<String>, bool, Vec<Issue>) {
     let mut seeds: BTreeSet<_> = changed.iter().cloned().collect();
     for target in changed {
@@ -1574,7 +1824,11 @@ fn affected_paths(
                 .iter()
                 .any(|prefix| path.starts_with(prefix))
     });
-    let mut affected = graph.reachable(seeds.clone(), true);
+    let mut affected = if include_affected {
+        graph.reachable(seeds.clone(), true)
+    } else {
+        BTreeSet::new()
+    };
     // Speculative reachability selects unbounded consumers without widening structural fallback.
     let requested = if global {
         graph.available.clone()
@@ -1592,8 +1846,10 @@ fn affected_paths(
     let mut scopes: BTreeSet<_> = problems.values().flatten().cloned().collect();
     if scopes.contains(".") {
         scopes = BTreeSet::from([".".to_owned()]);
-        affected.extend(graph.reachable(graph.available.clone(), true));
-    } else if !scopes.is_empty() {
+        if include_affected {
+            affected.extend(graph.reachable(graph.available.clone(), true));
+        }
+    } else if !scopes.is_empty() && include_affected {
         let scope_paths = graph
             .available
             .iter()

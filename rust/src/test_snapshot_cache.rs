@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::fs::{File, Metadata};
-use std::io::Read;
+use std::io;
 use std::path::Path;
 
 use rayon::prelude::*;
@@ -22,12 +22,12 @@ fn raw_digest(file: &mut File, meta: &Metadata) -> std::io::Result<String> {
         let _ = meta;
         0
     };
-    let mut data = Vec::new();
-    file.read_to_end(&mut data)?;
-    Ok(format!("raw:{:x}:{mode:o}", Sha256::digest(data)))
+    let mut digest = Sha256::new();
+    io::copy(file, &mut digest)?;
+    Ok(format!("raw:{:x}:{mode:o}", digest.finalize()))
 }
 
-pub(super) fn regular_digests(
+pub(crate) fn regular_digests(
     root: &Path,
     paths: &[String],
     cache: &ScanCacheContext,
@@ -133,7 +133,7 @@ mod unix {
             return Ok((entry.digest.clone(), Some(fingerprint)));
         }
         let result = raw_digest(&mut file, &meta)?;
-        if cacheable && Fingerprint::from_metadata(&file.metadata()?)? != fingerprint {
+        if Fingerprint::from_metadata(&file.metadata()?)? != fingerprint {
             return Err(io::Error::new(
                 ErrorKind::InvalidData,
                 "snapshot input changed during read",

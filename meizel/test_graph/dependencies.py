@@ -7,6 +7,7 @@ import re
 import tomllib
 from collections import defaultdict, deque
 from collections.abc import Callable, Iterable, Mapping, Sequence
+from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from typing import Protocol
 
@@ -14,9 +15,15 @@ from meizel.allowances import POLICY, Policy, parse, parse_snapshot
 from meizel.graph.model import MeizelError
 from meizel.graph.universe import Universe, parent_of
 from meizel.source_text import is_mapping, is_object_list, object_mapping, object_of
-from meizel.test_graph.closure import InputClosure
 from meizel.test_graph.dependency_paths import file_at, local_path, path_owner, scope_node, within
 from meizel.test_graph.model import FileTestFacts
+from meizel.test_graph.ts_context import (
+    CandidateInputs,
+    ResolveContext,
+    clean_specifier,
+    contextual_source,
+    resolve_context,
+)
 from meizel.test_graph.ts_runner import discover_typescript_tests
 from meizel.test_graph.ts_runner_model import (
     CompilerProject,
@@ -116,7 +123,8 @@ class PythonTestInputs:
     profiles: tuple[RunnerProfile, ...]
     native_reasons: Mapping[str, str]
     forbidden: Mapping[str, str]
-    closures: Mapping[str, InputClosure]
+    closure_groups: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...]
+    unbounded: Mapping[str, str]
     sources: Mapping[str, FileTestFacts]
 
 
@@ -138,7 +146,10 @@ class DependencyReaders:
     enabled: Callable[[Policy], set[str]]
     python_edges: Callable[[Universe, Sequence[str], int | None], dict[str, set[str]] | None]
     typescript: _TypeScriptReader
-    python_tests: Callable[[Universe], PythonTestInputs] | None = None
+    python_tests: (
+        Callable[[DependencySnapshot, Mapping[str, str] | None], PythonTestInputs] | None
+    ) = None
+    snapshot_digests: Callable[[DependencySnapshot], Mapping[str, str]] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -267,6 +278,8 @@ class Consumption:
                 )
             elif path.startswith(("\0py-pins:", "\0ts-pins:", "\0project:")):
                 physical.add(path.split(":", 1)[1])
+            elif source := contextual_source(path):
+                physical.add(source)
             elif not path.startswith("\0"):
                 physical.add(path)
         scopes = {"."}
@@ -300,7 +313,9 @@ def runner_profile_node(profile: RunnerProfile) -> str:
 def _add_profiles(graph: Consumption, profiles: Iterable[RunnerProfile]) -> None:
     for profile in profiles:
         graph.profiles.append(profile)
-        graph.consumes(runner_profile_node(profile), profile.inputs)
+        marker = runner_profile_node(profile)
+        graph.consumes_bytes(marker, profile.config_sources)
+        graph.consumes(marker, set(profile.inputs) - set(profile.config_sources))
         pin_kind = "py-pins" if profile.runner == "pytest" else "ts-pins"
         graph.consumes(runner_profile_node(profile), [scope_node(pin_kind, profile.package)])
         for path in profile.files:
@@ -554,10 +569,11 @@ def _add_typescript(
         universe,
         paths,
         policy,
-        include_tests=query.include_tests,
+        include_tests=True,
         digests=query.digests,
         use_cache=query.use_cache,
     )
+    _admit_workspace_assets(universe, layout, scan)
     owners = {path: path_owner(path, layout.roots) for path in paths}
     packages = set(owners.values()) | layout.roots
     graph.execution_roots.update(packages)
@@ -569,12 +585,21 @@ def _add_typescript(
         graph.consumes_bytes(scope_node("ts-contents", owner), [path])
     for path, code in scan.problems:
         graph.problem(path, code, path_owner(path, layout.roots))
+    styles: dict[str, set[str]] = {}
+    public_urls: dict[str, set[str]] = {}
+    public_missing: set[tuple[str, str]] = set()
     for path in universe.files_ending((".css",)):
-        _add_css(universe, graph, path, layout)
-    if query.include_tests:
-        _add_typescript_tests(universe, graph, layout, scan, query)
-
-    providers = _add_ts_imports(graph, layout, owners, scan)
+        targets, urls, missing = _add_css(universe, graph, path, layout)
+        styles[path] = targets
+        if urls:
+            public_urls[path] = urls
+            public_missing.update((path, url) for url in missing)
+    profiles = _add_typescript_tests(universe, graph, layout, scan, query)
+    inputs = CandidateInputs(scan.sources, styles, public_urls, universe.files, public_missing)
+    resolved = _add_ts_resolution_contexts(graph, scan, layout, profiles, inputs, query)
+    for path, _url in public_missing - resolved:
+        graph.problem(path, "unresolved-stylesheet-input", path_owner(path, layout.roots))
+    providers = _add_ts_imports(graph, layout, owners, scan, resolved)
     _add_workspace_dependencies(graph, layout, packages, providers)
     for config, project in scan.projects.items():
         graph.projects.add(config)
@@ -604,7 +629,7 @@ def _add_typescript_tests(
     layout: TypeScriptLayout,
     scan: TypeScriptDependencies,
     query: ImpactQuery,
-) -> None:
+) -> tuple[RunnerProfile, ...]:
     explicit = ()
     if query.config is not None:
         package = (
@@ -614,6 +639,8 @@ def _add_typescript_tests(
         if target is not None and target in universe.files:
             explicit = (target,)
     catalog = discover_typescript_tests(universe, layout.roots, scan, explicit_configs=explicit)
+    if not query.include_tests:
+        return catalog.profiles
     graph.ts_facts.update(scan.runner_facts)
     _add_profiles(graph, catalog.profiles)
     for path, reasons in catalog.native_reasons.items():
@@ -623,6 +650,105 @@ def _add_typescript_tests(
         graph.consumes_bytes(path, (target for target in targets if target in universe.files))
         if facts.opaque_inputs:
             graph.opaque.setdefault(path, min(facts.opaque_inputs))
+    return catalog.profiles
+
+
+def _project_contexts(
+    scan: TypeScriptDependencies, layout: TypeScriptLayout, query: ImpactQuery
+) -> Iterable[ResolveContext]:
+    for config, project in sorted(scan.projects.items()):
+        if not project.sources:
+            continue
+        project_node = scope_node("project", config)
+        roots = {
+            source: {project_node} if query.include_tests else {source, project_node}
+            for source in project.sources
+        }
+        yield ResolveContext(config, path_owner(config, layout.roots), roots, {}, project.aliases)
+
+
+def _runner_contexts(
+    scan: TypeScriptDependencies,
+    layout: TypeScriptLayout,
+    profiles: Iterable[RunnerProfile],
+    query: ImpactQuery,
+) -> Iterable[ResolveContext]:
+    for profile in profiles:
+        if profile.incomplete_reason is not None:
+            continue
+        marker = runner_profile_node(profile)
+        roots = set(profile.files)
+        if not query.include_tests and profile.aliases:
+            roots.update(
+                source
+                for source in scan.sources
+                if path_owner(source, layout.roots) == profile.package
+            )
+        default = file_at(profile.package, "tsconfig.json")
+        groups: dict[str, dict[str, set[str]]] = defaultdict(dict)
+        for source in roots:
+            facts = scan.sources.get(source)
+            config = (
+                facts.config if facts is not None and facts.config in scan.projects else default
+            )
+            groups[config][source] = {source}
+        if not groups:
+            groups[default] = {}
+        setups = set(profile.inputs) - set(profile.config_sources)
+        for config, members in groups.items():
+            for setup in setups:
+                members.setdefault(setup, set()).add(marker)
+            project = scan.projects.get(config)
+            yield ResolveContext(
+                f"{marker}\0{config}",
+                profile.package,
+                members,
+                profile.aliases,
+                project.aliases if project is not None else (),
+            )
+
+
+def _add_ts_resolution_contexts(
+    graph: Consumption,
+    scan: TypeScriptDependencies,
+    layout: TypeScriptLayout,
+    profiles: tuple[RunnerProfile, ...],
+    inputs: CandidateInputs,
+    query: ImpactQuery,
+) -> set[tuple[str, str]]:
+    resolved: set[tuple[str, str]] = set()
+    unresolved: dict[str, set[tuple[str, str]]] = defaultdict(set)
+    project_aliases = any(project.aliases for project in scan.projects.values())
+    runner_aliases = any(profile.aliases for profile in profiles)
+    for context in (
+        *_project_contexts(scan, layout, query),
+        *_runner_contexts(scan, layout, profiles, query),
+    ):
+        runner = context.identity.startswith("\0runner:")
+        if not (
+            context.aliases
+            or context.project_aliases
+            or inputs.public_urls
+            or (runner and (project_aliases or runner_aliases))
+        ):
+            continue
+        view = resolve_context(inputs, context)
+        for source, paths in view.inputs.items():
+            graph.consumes(source, paths)
+        for path, _ in view.missing:
+            graph.problem(path, "unresolved-typescript-import", context.package)
+        resolved.update(view.resolved)
+        if runner:
+            unresolved[context.package].update(view.unresolved - view.resolved)
+    for package, problems in unresolved.items():
+        for path, specifier in problems & resolved:
+            code = (
+                "unresolved-stylesheet-input"
+                if (path, specifier) in inputs.missing_public_urls
+                else "unresolved-typescript-import"
+            )
+            graph.problem(path, code, package)
+    return resolved
 
 
 def _add_ts_imports(
@@ -630,6 +756,7 @@ def _add_ts_imports(
     layout: TypeScriptLayout,
     owners: Mapping[str, str],
     scan: TypeScriptDependencies,
+    resolved: set[tuple[str, str]],
 ) -> defaultdict[str, set[str]]:
     import_providers: defaultdict[str, set[str]] = defaultdict(set)
     for src, facts in scan.sources.items():
@@ -638,8 +765,7 @@ def _add_ts_imports(
             graph.consumes(src, [facts.config])
         for dependency in facts.imports:
             spec = dependency.specifier
-            clean = re.split(r"[?#]", spec[1:] if spec.startswith("#") else spec, maxsplit=1)[0]
-            clean = "#" + clean if spec.startswith("#") else clean
+            clean = clean_specifier(spec)
             name = _package_name(clean)
             suffix = spec[len(clean) :]
             if suffix and suffix not in _TS_LOADERS:
@@ -654,8 +780,12 @@ def _add_ts_imports(
                     if provider != owner:
                         import_providers[owner].add(provider)
                         graph.consumes(src, [scope_node("ts-pins", provider)])
-            elif (dependency.local or name in layout.providers) and not (
-                name in _NODE_BUILTINS or spec.startswith("node:")
+            elif (
+                (dependency.local or name in layout.providers)
+                and name not in _NODE_BUILTINS
+                and not spec.startswith("node:")
+                and not src.endswith(".d.ts")
+                and (src, spec) not in resolved
             ):
                 providers = layout.providers.get(name, set())
                 graph.problem(src, "unresolved-typescript-import", owner)
@@ -736,7 +866,9 @@ def _css_export_targets(exports: object) -> Iterable[str]:
             yield from _css_export_targets(exports.get(key))
 
 
-def _workspace_css_targets(universe: Universe, layout: TypeScriptLayout, spec: str) -> set[str]:
+def _workspace_resource_targets(
+    universe: Universe, layout: TypeScriptLayout, spec: str
+) -> set[str]:
     name = _package_name(spec)
     subpath = spec[len(name) :].lstrip("/")
     requested = "./" + subpath if subpath else "."
@@ -775,27 +907,70 @@ def _workspace_css_targets(universe: Universe, layout: TypeScriptLayout, spec: s
     return targets
 
 
-def _add_css(universe: Universe, graph: Consumption, path: str, layout: TypeScriptLayout) -> None:
+def _admit_workspace_assets(
+    universe: Universe, layout: TypeScriptLayout, scan: TypeScriptDependencies
+) -> None:
+    for path, source in scan.sources.items():
+        updated: list[ModuleImport] = []
+        for dependency in source.imports:
+            clean = clean_specifier(dependency.specifier)
+            name = _package_name(clean)
+            subpath = clean.removeprefix(name).lstrip("/")
+            if (
+                not dependency.targets
+                and name in layout.providers
+                and "." in subpath.rsplit("/", 1)[-1]
+                and not subpath.endswith(SOURCE_EXTENSIONS)
+                and (assets := _workspace_resource_targets(universe, layout, clean))
+            ):
+                updated.append(replace(dependency, targets=tuple(sorted(assets))))
+            else:
+                updated.append(dependency)
+        if tuple(updated) != source.imports:
+            scan.sources[path] = replace(source, imports=tuple(updated))
+
+
+def _add_css(
+    universe: Universe, graph: Consumption, path: str, layout: TypeScriptLayout
+) -> tuple[set[str], set[str], set[str]]:
+    targets: set[str] = set()
+    public_urls: set[str] = set()
+    public_missing: set[str] = set()
+    owner = path_owner(path, layout.roots)
     try:
         text = universe.repo.load_text(path)
         for match in _CSS_IMPORT.finditer(re.sub(r"/\*.*?\*/", "", text, flags=re.S)):
             spec = next(part for part in match.groups() if part)
             if spec.startswith(("data:", "http:", "https:", "//", "#")):
                 continue
-            clean = re.split(r"[?#]", spec, maxsplit=1)[0]
+            clean = clean_specifier(spec)
+            if clean.startswith("/") and match[2] is not None:
+                url = local_path("", clean[1:])
+                if url is None or url == ".":
+                    graph.problem(path, "unresolved-stylesheet-input", owner)
+                    continue
+                public_urls.add(url)
+                target = file_at(owner, f"public/{url}")
+                if target in universe.files:
+                    graph.consumes_bytes(path, [target])
+                else:
+                    public_missing.add(url)
+                continue
             target = local_path(parent_of(path), clean)
             if target is not None and target in universe.files:
-                graph.consumes(path, [target])
-            elif workspace := _workspace_css_targets(universe, layout, clean):
-                graph.consumes(path, workspace)
+                targets.add(target)
+            elif workspace := _workspace_resource_targets(universe, layout, clean):
+                targets.update(workspace)
             elif (
                 match[2] is not None
                 or clean.startswith((".", "/"))
                 or _package_name(clean) in layout.providers
             ):
-                graph.problem(path, "unresolved-stylesheet-input", path_owner(path, layout.roots))
+                graph.problem(path, "unresolved-stylesheet-input", owner)
     except (OSError, UnicodeError, MeizelError):
-        graph.problem(path, "invalid-stylesheet", path_owner(path, layout.roots))
+        graph.problem(path, "invalid-stylesheet", owner)
+    graph.consumes(path, targets)
+    return targets, public_urls, public_missing
 
 
 def _add_python(
@@ -842,10 +1017,13 @@ def _add_python(
             graph.reverse.setdefault(path, set()).update(consumers)
 
 
-def _add_python_tests(universe: Universe, graph: Consumption, readers: DependencyReaders) -> None:
+def _add_python_tests(
+    snapshot: DependencySnapshot, graph: Consumption, readers: DependencyReaders, query: ImpactQuery
+) -> None:
     if readers.python_tests is None:
         return
-    inventory = readers.python_tests(universe)
+    universe = snapshot.universe
+    inventory = readers.python_tests(snapshot, query.digests)
     _add_profiles(graph, inventory.profiles)
     for path, facts in inventory.sources.items():
         graph.consumes(path, facts.imports)
@@ -859,11 +1037,13 @@ def _add_python_tests(universe: Universe, graph: Consumption, readers: Dependenc
     graph.forbidden.update(inventory.forbidden)
     for test, reason in inventory.native_reasons.items():
         graph.native_reasons[test].add(reason)
-    for test, closure in inventory.closures.items():
-        if closure.unbounded is not None:
-            graph.pytest_unbounded[test] = closure.unbounded
-        else:
-            graph.consumes_bytes(test, closure.files)
+    graph.pytest_unbounded.update(inventory.unbounded)
+    scope = "base" if snapshot.base else "head"
+    for index, (files, tests) in enumerate(inventory.closure_groups):
+        group = scope_node("pytest-inputs", f"{scope}:{index}")
+        graph.consumes_bytes(group, files)
+        for test in tests:
+            graph.consumes(test, [group])
 
 
 def _workspace_patterns(workspace: Mapping[str, object]) -> tuple[tuple[str, ...], tuple[str, ...]]:
@@ -969,12 +1149,20 @@ def _record_snapshot(
     graph.available.update(universe.files | snapshot.directory_links)
     graph.global_files.update(policy.names("test-graph", "global-files"))
     graph.global_prefixes.update(policy.names("test-graph", "global-prefixes"))
+    scan_query = replace(query, digests=None, use_cache=False) if snapshot.base else query
+    if (
+        "typescript" in enabled
+        and scan_query.use_cache
+        and scan_query.digests is None
+        and readers.snapshot_digests is not None
+    ):
+        with suppress(OSError, UnicodeError, MeizelError):
+            scan_query = replace(scan_query, digests=readers.snapshot_digests(snapshot))
     if "python" in enabled:
         _add_python(universe, graph, query.changed, query.jobs, readers)
         if query.include_tests:
-            _add_python_tests(universe, graph, readers)
+            _add_python_tests(snapshot, graph, readers, scan_query)
     if "typescript" in enabled:
-        scan_query = replace(query, digests=None, use_cache=False) if snapshot.base else query
         _add_typescript(universe, graph, policy, readers, scan_query)
     _add_contracts(snapshot, graph, policy)
     for path in snapshot.unavailable | (snapshot.directory_links & set(query.changed)):
@@ -1031,7 +1219,11 @@ def _head_projection(graph: Consumption) -> Consumption:
 
 
 def affected_paths(
-    graph: Consumption, changed: Sequence[str], listing: Iterable[str] = ()
+    graph: Consumption,
+    changed: Sequence[str],
+    listing: Iterable[str] = (),
+    *,
+    include_affected: bool = True,
 ) -> tuple[set[str], tuple[str, ...], bool, tuple[Issue, ...]]:
     seeds: set[str] = set(changed)
     for target in changed:
@@ -1044,7 +1236,7 @@ def affected_paths(
         ):
             graph.problem(target, "unknown-changed-path", path_owner(target, graph.execution_roots))
 
-    affected = graph.reachable(seeds)
+    affected = graph.reachable(seeds) if include_affected else set()
     global_change = bool(seeds & graph.global_files) or any(
         path.startswith(tuple(graph.global_prefixes)) for path in seeds
     )
@@ -1061,8 +1253,9 @@ def affected_paths(
     scopes = {scope for relevant in problems.values() for scope in relevant}
     if "." in scopes:
         scopes = {"."}
-        affected |= graph.reachable(graph.available)
-    elif scopes:
+        if include_affected:
+            affected |= graph.reachable(graph.available)
+    elif scopes and include_affected:
         affected |= graph.reachable(
             {path for path in graph.available if not scopes.isdisjoint(graph.local_scopes(path))}
         )
@@ -1083,7 +1276,8 @@ def impacted_files(
         affected.update(head_graph.output)
         affected.update(scope_node("project", config) for config in head_graph.projects)
     head_output, head_projects = head_graph.output, head_graph.projects
-    files = tuple(sorted(path for path in affected if head_output.get(path) in selected))
+    physical = {contextual_source(path) or path for path in affected}
+    files = tuple(sorted(path for path in physical if head_output.get(path) in selected))
     projects = tuple(
         sorted(
             config

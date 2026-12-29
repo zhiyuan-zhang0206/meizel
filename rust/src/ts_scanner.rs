@@ -88,7 +88,8 @@ fn ts_call_kind(name: &str) -> Option<&'static str> {
 #[path = "ts_dependency_scan.rs"]
 mod dependency_scan;
 pub(crate) use dependency_scan::{
-    RawSources, TypeScriptDependencies, discover_typescript_tests, scan_dependencies, scan_source,
+    RawSources, SourceDependencies, TypeScriptDependencies, discover_typescript_tests,
+    scan_dependencies, scan_source,
 };
 
 #[derive(Clone, Copy, Eq, Hash, PartialEq)]

@@ -8,7 +8,8 @@ use sha2::{Digest, Sha256};
 
 use crate::cmd_tests::{cache_get_many, cache_put_many};
 use crate::policy::Policy;
-use crate::scan_cache::current_exe_sig;
+use crate::scan_cache::{ScanCacheContext, current_exe_sig};
+use crate::test_dependencies::regular_digests;
 use crate::ts_config::{is_project, load_ts_config};
 use crate::ts_scanner::{RawSources, TypeScriptDependencies, scan_dependencies, scan_source};
 use crate::universe::Universe;
@@ -24,7 +25,7 @@ fn cache_input(
     paths: &[String],
     policy: &Policy,
     include_tests: bool,
-    digests: Option<&BTreeMap<String, String>>,
+    digests: &BTreeMap<String, String>,
 ) -> Option<CacheInput> {
     let config = load_ts_config(policy).ok()?;
     let scanner = serde_json::to_string(&current_exe_sig()?).ok()?;
@@ -37,29 +38,15 @@ fn cache_input(
         paths,
     ))
     .ok()?;
-    let world: Option<Vec<_>> = universe
-        .files_sorted
-        .par_iter()
-        .map(|path| {
-            if let Some(content) = digests
-                .and_then(|digests| digests.get(path))
-                .and_then(|token| token.strip_prefix("raw:"))
-                .and_then(|token| token.split(':').next())
-            {
-                return Some(content.to_owned());
-            }
-            let data = fs::read(universe.root.join(path)).ok()?;
-            Some(format!("{:x}", Sha256::digest(data)))
-        })
-        .collect();
     let mut digest = Sha256::new_with_prefix(identity);
     let mut contents = BTreeMap::new();
-    for (path, content) in universe.files_sorted.iter().zip(world?) {
+    for path in &universe.files_sorted {
+        let (content, _) = digests.get(path)?.strip_prefix("raw:")?.split_once(':')?;
         digest.update(path.as_bytes());
         digest.update(b"\0");
         digest.update(content.as_bytes());
         digest.update(b"\0");
-        contents.insert(path.clone(), content);
+        contents.insert(path.clone(), content.to_owned());
     }
     Some(CacheInput {
         key: format!("tsdeps:rs:v1:{:x}", digest.finalize()),
@@ -125,6 +112,16 @@ pub(crate) fn scan_dependencies_cached(
     {
         return scan_dependencies(universe, paths, policy, include_tests, None);
     }
+    let cache = ScanCacheContext::open(&universe.root, false);
+    let current;
+    let digests = if let Some(digests) = digests {
+        digests
+    } else if let Ok(digests) = regular_digests(&universe.root, &universe.files_sorted, &cache) {
+        current = digests;
+        &current
+    } else {
+        return scan_dependencies(universe, paths, policy, include_tests, None);
+    };
     let Some(input) = cache_input(universe, paths, policy, include_tests, digests) else {
         return scan_dependencies(universe, paths, policy, include_tests, None);
     };
@@ -138,7 +135,9 @@ pub(crate) fn scan_dependencies_cached(
     let scan = scan_dependencies(universe, paths, policy, include_tests, Some(sources));
     // The planner normally provides a stable snapshot. Also guard ordinary, writable
     // queries from saving a record under contents that changed during the scan.
-    if cache_input(universe, paths, policy, include_tests, None).is_some_and(|next| next.key == key)
+    if let Ok(current) = regular_digests(&universe.root, &universe.files_sorted, &cache)
+        && cache_input(universe, paths, policy, include_tests, &current)
+            .is_some_and(|next| next.key == key)
         && let Ok(value) = serde_json::to_string(&scan)
     {
         cache_put_many(universe, &BTreeMap::from([(key, value)]));

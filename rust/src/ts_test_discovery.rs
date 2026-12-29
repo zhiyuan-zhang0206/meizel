@@ -4,6 +4,10 @@ use crate::{
     universe::{Universe, path_glob},
 };
 use regex::Regex;
+
+#[path = "ts_runner_config_values.rs"]
+mod config_values;
+use config_values::ConfigValues;
 use serde_json::{Map, Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -18,7 +22,24 @@ const DEPENDENCY_TABLES: &[&str] = &[
     "optionalDependencies",
     "peerDependencies",
 ];
-const VITEST_ROOT_KEYS: &[&str] = &["test", "root", "resolve", "envDir", "mode", "plugins"];
+const VITEST_ROOT_KEYS: &[&str] = &[
+    "test",
+    "root",
+    "resolve",
+    "envDir",
+    "mode",
+    "plugins",
+    "oxc",
+    "define",
+    "server",
+    "build",
+    "preview",
+    "base",
+    "esbuild",
+    "css",
+    "clearScreen",
+    "logLevel",
+];
 const VITEST_TEST_KEYS: &[&str] = &[
     "name",
     "dir",
@@ -44,21 +65,17 @@ const VITEST_TEST_KEYS: &[&str] = &[
     "dangerouslyIgnoreUnhandledErrors",
     "snapshotEnvironment",
     "snapshotSerializers",
-];
-const PLAYWRIGHT_KEYS: &[&str] = &[
-    "testDir",
-    "testMatch",
-    "testIgnore",
-    "globalSetup",
-    "globalTeardown",
-    "timeout",
-    "use",
-    "reporter",
-    "outputDir",
-    "fullyParallel",
-    "workers",
-    "forbidOnly",
-    "retries",
+    "restoreMocks",
+    "clearMocks",
+    "mockReset",
+    "unstubEnvs",
+    "unstubGlobals",
+    "css",
+    "sequence",
+    "deps",
+    "alias",
+    "coverage",
+    "teardownTimeout",
 ];
 const SAFE_ENVIRONMENTS: &[&str] = &["node", "jsdom", "happy-dom", "edge-runtime"];
 const SAFE_REPORTERS: &[&str] = &[
@@ -76,6 +93,8 @@ pub(crate) struct RunnerProfile {
     pub config: Option<String>,
     pub files: Vec<String>,
     pub inputs: Vec<String>,
+    pub config_sources: Vec<String>,
+    pub aliases: Vec<(String, String)>,
     pub incomplete_reason: Option<&'static str>,
     pub native_reasons: Vec<&'static str>,
 }
@@ -86,13 +105,18 @@ pub(crate) struct TypeScriptTestCatalog {
     pub native_reasons: BTreeMap<String, Vec<&'static str>>,
 }
 
-struct RunnerConfig {
+struct RunnerPattern {
     directory: String,
+    absolute_patterns: bool,
     include: Option<Vec<Regex>>,
     exclude: Vec<Regex>,
+}
+
+struct RunnerConfig {
+    patterns: Vec<RunnerPattern>,
     inputs: BTreeSet<String>,
     native_reasons: BTreeSet<&'static str>,
-    aliases: BTreeMap<String, Option<String>>,
+    aliases: Vec<(String, String)>,
 }
 
 type DiscoveryResult<T> = Result<T, &'static str>;
@@ -150,6 +174,9 @@ fn path(value: &Value, base: &str, config_dir: &str) -> DiscoveryResult<String> 
     if let Some(name) = value.as_str() {
         return join(base, name);
     }
+    if let Some(anchored) = value.get("$repoPath").and_then(Value::as_str) {
+        return Ok(anchored.to_owned());
+    }
     let anchored = value
         .get("$configPath")
         .and_then(Value::as_str)
@@ -165,7 +192,9 @@ fn list(value: &Value, scalar: bool) -> DiscoveryResult<&[Value]> {
     match value {
         Value::Array(values) => Ok(values),
         Value::String(_) if scalar => Ok(std::slice::from_ref(value)),
-        Value::Object(path) if scalar && path.contains_key("$configPath") => {
+        Value::Object(path)
+            if scalar && (path.contains_key("$repoPath") || path.contains_key("$regex")) =>
+        {
             Ok(std::slice::from_ref(value))
         }
         _ => Err(UNSUPPORTED),
@@ -223,6 +252,31 @@ fn glob(pattern: &str) -> DiscoveryResult<Vec<Regex>> {
 fn globs(value: &Value, scalar: bool, absolute: bool) -> DiscoveryResult<Vec<Regex>> {
     let mut result = Vec::new();
     for value in list(value, scalar)? {
+        if absolute && let Some(regex) = value.get("$regex").and_then(Value::as_array) {
+            let [pattern, flags] = regex.as_slice() else {
+                return Err("unsupported-runner-glob");
+            };
+            let pattern = pattern.as_str().ok_or("unsupported-runner-glob")?;
+            let flags = flags.as_str().ok_or("unsupported-runner-glob")?;
+            if !matches!(flags, "" | "i")
+                || pattern.is_empty()
+                || pattern.contains(['^', '\n', '\r'])
+                || pattern.replace("(?:", "").contains("(?")
+                || pattern
+                    .split('\\')
+                    .skip(1)
+                    .any(|tail| tail.starts_with(|ch: char| "123456789kpPuUwWsSdD".contains(ch)))
+            {
+                return Err("unsupported-runner-glob");
+            }
+            result.push(
+                regex::RegexBuilder::new(pattern)
+                    .case_insensitive(flags == "i")
+                    .build()
+                    .map_err(|_| "unsupported-runner-glob")?,
+            );
+            continue;
+        }
         let text = value.as_str().ok_or("unsupported-runner-glob")?;
         if absolute && !text.starts_with("**/") && !text.starts_with("./") {
             result.extend(glob(&format!("**/{text}"))?);
@@ -250,10 +304,54 @@ fn local_input(
 fn serialized(value: &Value) -> bool {
     match value {
         Value::Null => false,
+        Value::Object(options) if options.keys().any(|key| key.starts_with('$')) => {
+            options.len() == 1
+                && ["$regex", "$repoPath", "$null"]
+                    .iter()
+                    .any(|key| options.contains_key(*key))
+        }
         Value::Object(options) => options.values().all(serialized),
         Value::Array(values) => values.iter().all(serialized),
         _ => true,
     }
+}
+
+fn known_plugin(plugin: &Value) -> bool {
+    if plugin == &Value::Bool(false) || plugin.get("$null").is_some() {
+        return true;
+    }
+    let Some([module, arguments]) = plugin
+        .get("$plugin")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+    else {
+        return false;
+    };
+    let allowed: &[&str] = match module.as_str() {
+        Some("@vitejs/plugin-react") => &[
+            "include",
+            "exclude",
+            "jsxImportSource",
+            "jsxRuntime",
+            "reactRefreshHost",
+            "fastRefresh",
+        ],
+        Some("@vitejs/plugin-react-swc") => &["include", "exclude", "jsxImportSource", "devTarget"],
+        Some("vite-plugin-svgr") => &["include", "exclude"],
+        Some("@tailwindcss/vite" | "build-dev-html") => &[],
+        _ => return false,
+    };
+    arguments
+        .as_array()
+        .is_some_and(|arguments| match arguments.as_slice() {
+            [] => true,
+            [config] => config.as_object().is_some_and(|config| {
+                config
+                    .iter()
+                    .all(|(key, value)| allowed.contains(&key.as_str()) && serialized(value))
+            }),
+            _ => false,
+        })
 }
 
 fn known_reporters(value: &Value) -> DiscoveryResult<bool> {
@@ -306,9 +404,20 @@ fn vitest_config(
         || test
             .keys()
             .any(|key| !VITEST_TEST_KEYS.contains(&key.as_str()))
-        || options
-            .get("plugins")
-            .is_some_and(|p| !p.as_array().is_some_and(Vec::is_empty))
+        || options.get("plugins").is_some_and(|value| {
+            !value
+                .as_array()
+                .is_some_and(|plugins| plugins.iter().all(known_plugin))
+        })
+        || options.iter().any(|(key, value)| {
+            !matches!(
+                key.as_str(),
+                "server" | "build" | "preview" | "test" | "resolve" | "plugins"
+            ) && !serialized(value)
+        })
+        || test
+            .iter()
+            .any(|(key, value)| !matches!(key.as_str(), "sequence" | "alias") && !serialized(value))
     {
         return Err(UNSUPPORTED);
     }
@@ -354,28 +463,53 @@ fn vitest_config(
         }
         native_reasons.insert("custom-runner-environment");
     }
-    let mut aliases = BTreeMap::new();
-    if let Some(resolve) = options.get("resolve") {
-        let resolve = object(resolve)?;
-        if resolve.keys().any(|key| key != "alias") {
+    if let Some(coverage) = test.get("coverage") {
+        let coverage = object(coverage)?;
+        if coverage.contains_key("customProviderModule")
+            || coverage
+                .get("provider")
+                .is_some_and(|value| !matches!(value.as_str(), Some("v8" | "istanbul")))
+        {
             return Err(UNSUPPORTED);
         }
-        for (name, value) in resolve
-            .get("alias")
-            .map(object)
-            .transpose()?
-            .unwrap_or(&empty)
+        if coverage
+            .get("enabled")
+            .is_some_and(|value| value != &Value::Bool(false))
         {
-            let replacement = if value.is_object() {
-                Some(path(value, &root, config_dir)?)
-            } else if value.is_string() {
-                None
-            } else {
-                return Err(UNSUPPORTED);
-            };
-            aliases.insert(name.clone(), replacement);
+            native_reasons.insert("runner-coverage");
         }
     }
+    if let Some(sequence) = test.get("sequence") {
+        for (key, value) in object(sequence)? {
+            if key == "sequencer" {
+                let path = value
+                    .get("$localImport")
+                    .and_then(Value::as_str)
+                    .ok_or(UNSUPPORTED)?;
+                inputs.insert(path.to_owned());
+                native_reasons.insert("custom-runner-sequencer");
+            } else if !serialized(value) {
+                return Err(UNSUPPORTED);
+            }
+        }
+    }
+    let resolve = options
+        .get("resolve")
+        .map(object)
+        .transpose()?
+        .unwrap_or(&empty);
+    if resolve
+        .keys()
+        .any(|key| !matches!(key.as_str(), "alias" | "dedupe"))
+        || resolve.get("dedupe").is_some_and(|value| {
+            !value
+                .as_array()
+                .is_some_and(|values| values.iter().all(|item| item.is_string()))
+        })
+    {
+        return Err(UNSUPPORTED);
+    }
+    let aliases = merge_aliases(resolve.get("alias"), test.get("alias"))?;
     if !options
         .get("envDir")
         .is_some_and(|value| value == &Value::Bool(false))
@@ -431,17 +565,93 @@ fn vitest_config(
     {
         native_reasons.insert("custom-runner-reporter");
     }
-    if !options.values().all(serialized) {
-        native_reasons.insert("opaque-runner-options");
-    }
     Ok(RunnerConfig {
-        directory,
-        include,
-        exclude,
+        patterns: vec![RunnerPattern {
+            directory,
+            absolute_patterns: false,
+            include,
+            exclude,
+        }],
         inputs,
         native_reasons,
         aliases,
     })
+}
+
+fn alias_entries(value: &Value) -> DiscoveryResult<Vec<(String, String)>> {
+    let repo_path = |value: &Value| {
+        value
+            .get("$repoPath")
+            .and_then(Value::as_str)
+            .map(|name| {
+                if name.is_empty() {
+                    ".".to_owned()
+                } else {
+                    name.to_owned()
+                }
+            })
+            .ok_or(UNSUPPORTED)
+    };
+    if let Some(entries) = value.get("$aliasObject").and_then(Value::as_array) {
+        return entries
+            .iter()
+            .map(|entry| {
+                let [key, value] = entry.as_array().map(Vec::as_slice).ok_or(UNSUPPORTED)? else {
+                    return Err(UNSUPPORTED);
+                };
+                Ok((
+                    key.as_str()
+                        .filter(|key| !key.is_empty())
+                        .ok_or(UNSUPPORTED)?
+                        .to_owned(),
+                    repo_path(value)?,
+                ))
+            })
+            .collect();
+    }
+    list(value, false)?
+        .iter()
+        .map(|entry| {
+            let entry = object(entry)?;
+            if entry.len() != 2 {
+                return Err(UNSUPPORTED);
+            }
+            Ok((
+                entry
+                    .get("find")
+                    .and_then(Value::as_str)
+                    .filter(|key| !key.is_empty())
+                    .ok_or(UNSUPPORTED)?
+                    .to_owned(),
+                repo_path(entry.get("replacement").ok_or(UNSUPPORTED)?)?,
+            ))
+        })
+        .collect()
+}
+
+fn merge_aliases(
+    resolve: Option<&Value>,
+    test: Option<&Value>,
+) -> DiscoveryResult<Vec<(String, String)>> {
+    let mut resolve_entries = resolve.map(alias_entries).transpose()?.unwrap_or_default();
+    let mut test_entries = test.map(alias_entries).transpose()?.unwrap_or_default();
+    if resolve.is_some_and(|value| value.get("$aliasObject").is_some())
+        && test.is_some_and(|value| value.get("$aliasObject").is_some())
+    {
+        for (name, target) in test_entries {
+            if let Some((_, current)) = resolve_entries.iter_mut().find(|(key, _)| *key == name) {
+                *current = target;
+            } else {
+                resolve_entries.push((name, target));
+            }
+        }
+        Ok(resolve_entries)
+    } else {
+        test_entries.extend(resolve_entries);
+        let mut seen = BTreeSet::new();
+        test_entries.retain(|(name, _)| seen.insert(name.clone()));
+        Ok(test_entries)
+    }
 }
 
 fn playwright_config(
@@ -450,28 +660,15 @@ fn playwright_config(
     config: Option<&str>,
     options: &Map<String, Value>,
 ) -> DiscoveryResult<RunnerConfig> {
-    if options
-        .keys()
-        .any(|key| !PLAYWRIGHT_KEYS.contains(&key.as_str()))
-    {
-        return Err(UNSUPPORTED);
-    }
     let base = config.map_or(package, parent_of);
-    let directory = options
-        .get("testDir")
-        .map(|value| path(value, base, base))
-        .transpose()?
-        .unwrap_or_else(|| base.to_owned());
-    let include = options
-        .get("testMatch")
-        .map(|value| globs(value, true, true))
-        .transpose()?;
-    let mut exclude = options
-        .get("testIgnore")
-        .map(|value| globs(value, true, true))
-        .transpose()?
-        .unwrap_or_default();
-    exclude.extend(glob("**/node_modules/**")?);
+    let empty = Map::new();
+    let projects = match options.get("projects") {
+        Some(value) => list(value, false)?
+            .iter()
+            .map(object)
+            .collect::<DiscoveryResult<Vec<_>>>()?,
+        None => vec![&empty],
+    };
     let mut inputs = BTreeSet::new();
     add_local_inputs(
         universe,
@@ -481,91 +678,65 @@ fn playwright_config(
         base,
         &mut inputs,
     )?;
-    Ok(RunnerConfig {
-        directory,
-        include,
-        exclude,
-        inputs,
-        native_reasons: BTreeSet::from(["playwright"]),
-        aliases: BTreeMap::new(),
-    })
-}
-
-fn aliases_resolved<'a>(
-    universe: &Universe,
-    scan: &'a TypeScriptDependencies,
-    aliases: &BTreeMap<String, Option<String>>,
-    consumers: impl IntoIterator<Item = &'a str>,
-) -> bool {
-    // Runner aliases add a resolution condition. The graph must already contain the tracked
-    // candidates this condition can select before its file closure can be used.
-    let mut pending: Vec<_> = consumers.into_iter().collect();
-    let mut visited = BTreeSet::new();
-    while let Some(source) = pending.pop() {
-        if !visited.insert(source) {
-            continue;
+    let mut patterns = Vec::with_capacity(projects.len());
+    let names: BTreeSet<_> = projects
+        .iter()
+        .filter_map(|project| project.get("name").and_then(Value::as_str))
+        .collect();
+    for project in std::iter::once(options).chain(projects.iter().copied()) {
+        if project.get("name").is_some_and(|name| !name.is_string())
+            || project
+                .get("teardown")
+                .is_some_and(|name| name.as_str().is_none_or(|name| !names.contains(name)))
+        {
+            return Err(UNSUPPORTED);
         }
-        let Some(facts) = scan.sources.get(source) else {
-            continue;
-        };
-        for dependency in &facts.imports {
-            pending.extend(dependency.targets.iter().map(String::as_str));
-            let spec = dependency
-                .specifier
-                .split(['?', '#'])
-                .next()
-                .unwrap_or_default();
-            let mut matches = aliases.iter().filter(|(name, _)| {
-                spec == name.as_str()
-                    || spec
-                        .strip_prefix(name.as_str())
-                        .is_some_and(|tail| tail.starts_with('/'))
-            });
-            let Some((name, replacement)) = matches.next() else {
-                continue;
-            };
-            let Some(replacement) = replacement.as_ref().filter(|_| matches.next().is_none())
-            else {
-                return false;
-            };
-            let tail = spec[name.len()..]
-                .strip_prefix('/')
-                .unwrap_or(&spec[name.len()..]);
-            let path = if tail.is_empty() {
-                replacement.clone()
-            } else {
-                let Ok(path) = join(replacement, tail) else {
-                    return false;
-                };
-                path
-            };
-            if universe.files.contains(&path) {
-                if !dependency.targets.contains(&path) {
-                    return false;
-                }
-                continue;
-            }
-            if universe.files.contains(&file(&path, "package.json")) {
-                return false;
-            }
-            let mut found = false;
-            for stem in [&path, &file(&path, "index")] {
-                for extension in SOURCE_EXTENSIONS.iter().copied().chain([".json"]) {
-                    let candidate = format!("{stem}{extension}");
-                    if universe.files.contains(&candidate) {
-                        if !dependency.targets.contains(&candidate) {
-                            return false;
-                        }
-                        found = true;
-                    }
-                }
-            }
-            if !found {
-                return false;
-            }
+        if let Some(dependencies) = project.get("dependencies")
+            && list(dependencies, false)?
+                .iter()
+                .any(|entry| entry.as_str().is_none_or(|name| !names.contains(name)))
+        {
+            return Err(UNSUPPORTED);
         }
     }
-    true
+    for project in projects {
+        let get = |key| project.get(key).or_else(|| options.get(key));
+        if get("respectGitIgnore").is_some_and(|value| value != &Value::Bool(false)) {
+            return Err(UNSUPPORTED);
+        }
+        let directory = get("testDir")
+            .map(|value| path(value, base, base))
+            .transpose()?
+            .unwrap_or_else(|| base.to_owned());
+        let include = get("testMatch")
+            .map(|value| globs(value, true, true))
+            .transpose()?;
+        let mut exclude = get("testIgnore")
+            .map(|value| globs(value, true, true))
+            .transpose()?
+            .unwrap_or_default();
+        exclude.extend(glob("**/node_modules/**")?);
+        add_local_inputs(
+            universe,
+            project,
+            &["globalSetup", "globalTeardown"],
+            base,
+            base,
+            &mut inputs,
+        )?;
+        patterns.push(RunnerPattern {
+            directory,
+            absolute_patterns: true,
+            include,
+            exclude,
+        });
+    }
+    Ok(RunnerConfig {
+        patterns,
+        inputs,
+        native_reasons: BTreeSet::from(["playwright"]),
+        aliases: Vec::new(),
+    })
 }
 
 fn profile(
@@ -577,59 +748,70 @@ fn profile(
     roots: &BTreeSet<&str>,
 ) -> RunnerProfile {
     let config_input = config.filter(|path| universe.files.contains(*path));
-    let empty = Map::new();
+    let mut values = ConfigValues::new(universe, scan, package, runner == "playwright");
     let options = match (config, config_input) {
-        (Some(_), Some(path)) => scan
-            .runner_facts
-            .get(path)
-            .and_then(|facts| facts.config_options.as_ref())
-            .ok_or(UNSUPPORTED),
+        (Some(_), Some(path)) => values.load(path),
         (Some(_), None) => Err("missing-runner-config"),
-        (None, _) => Ok(&empty),
+        (None, _) => Ok(Map::new()),
     };
     let parsed = options.and_then(|options| match runner {
-        "vitest" => vitest_config(universe, package, config, options),
-        _ => playwright_config(universe, package, config, options),
+        "vitest" => vitest_config(universe, package, config, &options),
+        _ => playwright_config(universe, package, config, &options),
     });
+    let config_sources = if parsed.is_ok() {
+        values.sources
+    } else {
+        BTreeSet::new()
+    };
     let (mut parsed, mut incomplete_reason) = match parsed {
         Ok(config) => (config, None),
         Err(reason) => (
             RunnerConfig {
-                directory: package.to_owned(),
-                include: None,
-                exclude: VITEST_EXCLUDES
-                    .iter()
-                    .flat_map(|pattern| glob(pattern).expect("default exclude pattern"))
-                    .collect(),
+                patterns: vec![RunnerPattern {
+                    directory: package.to_owned(),
+                    absolute_patterns: false,
+                    include: None,
+                    exclude: VITEST_EXCLUDES
+                        .iter()
+                        .flat_map(|pattern| glob(pattern).expect("default exclude pattern"))
+                        .collect(),
+                }],
                 inputs: BTreeSet::new(),
                 native_reasons: if runner == "playwright" {
                     BTreeSet::from(["playwright"])
                 } else {
                     BTreeSet::new()
                 },
-                aliases: BTreeMap::new(),
+                aliases: Vec::new(),
             },
             Some(reason),
         ),
     };
     let mut files = Vec::new();
     for path in &universe.files_sorted {
-        let Some(relative) = relative_to(path, &parsed.directory) else {
-            continue;
-        };
-        if parsed.exclude.iter().any(|glob| glob.is_match(relative)) {
-            continue;
-        }
-        let included = if runner == "playwright" && config.is_none() {
-            scan.runner_facts
-                .get(path)
-                .is_some_and(|facts| facts.runner == Some(runner))
-                && owner(path, roots) == package
-        } else if let Some(include) = &parsed.include {
-            include.iter().any(|glob| glob.is_match(relative))
-        } else {
-            DEFAULT_TEST.is_match(relative)
-        };
+        let included = parsed.patterns.iter().any(|pattern| {
+            let Some(relative) = relative_to(path, &pattern.directory) else {
+                return false;
+            };
+            let subject = if pattern.absolute_patterns {
+                path
+            } else {
+                relative
+            };
+            if pattern.exclude.iter().any(|glob| glob.is_match(subject)) {
+                return false;
+            }
+            if runner == "playwright" && config.is_none() {
+                scan.runner_facts
+                    .get(path)
+                    .is_some_and(|facts| facts.runner == Some(runner))
+                    && owner(path, roots) == package
+            } else if let Some(include) = &pattern.include {
+                include.iter().any(|glob| glob.is_match(subject))
+            } else {
+                DEFAULT_TEST.is_match(relative)
+            }
+        });
         if included {
             files.push(path.clone());
             if !SOURCE_EXTENSIONS.iter().any(|ext| path.ends_with(ext)) {
@@ -639,17 +821,7 @@ fn profile(
             }
         }
     }
-    if incomplete_reason.is_none()
-        && !parsed.aliases.is_empty()
-        && !aliases_resolved(
-            universe,
-            scan,
-            &parsed.aliases,
-            files.iter().chain(&parsed.inputs).map(String::as_str),
-        )
-    {
-        incomplete_reason = Some("unresolved-runner-alias");
-    }
+    parsed.inputs.extend(values.inputs);
     parsed.inputs.extend(config_input.map(str::to_owned));
     RunnerProfile {
         runner,
@@ -657,6 +829,8 @@ fn profile(
         config: config.map(str::to_owned),
         files,
         inputs: parsed.inputs.into_iter().collect(),
+        config_sources: config_sources.into_iter().collect(),
+        aliases: parsed.aliases,
         incomplete_reason,
         native_reasons: parsed.native_reasons.into_iter().collect(),
     }
@@ -793,197 +967,5 @@ pub(crate) fn discover_typescript_tests(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::super::ts_test_facts::scan_test_facts;
-    use super::*;
-    use oxc_allocator::Allocator;
-    use oxc_parser::Parser;
-    use oxc_semantic::SemanticBuilder;
-    use oxc_span::SourceType;
-    use std::path::PathBuf;
-
-    fn scan_config_and_sources(
-        files: &[(&str, &str)],
-        explicit: &[String],
-    ) -> TypeScriptTestCatalog {
-        let mut paths = files
-            .iter()
-            .map(|(path, _)| (*path).to_owned())
-            .collect::<Vec<_>>();
-        paths.sort();
-        let universe = Universe::from_parts(PathBuf::from("/synthetic"), Vec::new(), paths);
-        let mut scan = TypeScriptDependencies::default();
-        for (path, text) in files {
-            let allocator = Allocator::default();
-            let parsed =
-                Parser::new(&allocator, text, SourceType::from_path(path).unwrap()).parse();
-            assert!(parsed.diagnostics.is_empty());
-            let semantic = SemanticBuilder::new()
-                .with_build_nodes(true)
-                .build(&parsed.program);
-            scan.runner_facts.insert(
-                (*path).to_owned(),
-                scan_test_facts(&parsed.program, &semantic.semantic),
-            );
-        }
-        discover_typescript_tests(&universe, &["ui".to_owned()], &scan, explicit)
-    }
-
-    #[test]
-    fn runner_profiles_distinguish_configs_and_registration_bindings() {
-        let catalog = scan_config_and_sources(
-            &[
-                (
-                    "ui/cfg/vitest.config.mts",
-                    r#"
-                import path from "node:path";
-                import { configDefaults as defaults, defineConfig as config } from "vitest/config";
-                export default config({
-                    resolve: { alias: { "@": path.resolve(import.meta.dirname, "../src") } },
-                    test: { exclude: [...defaults.exclude, "src/**/flaky/**"],
-                            setupFiles: ["./cfg/setup.ts"], globals: false }
-                });
-            "#,
-                ),
-                (
-                    "ui/cfg/vitest.flaky.config.mts",
-                    r#"
-                import { defineConfig } from "vitest/config";
-                export default defineConfig({
-                    test: { include: ["src/**/flaky/**/*.test.{ts,tsx}"], fileParallelism: false }
-                });
-            "#,
-                ),
-                ("ui/cfg/setup.ts", ""),
-                (
-                    "ui/src/a.test.ts",
-                    r#"
-                import { describe, test as check } from "vitest";
-                describe("suite", () => check("runs", () => {}));
-                function unrelated(check: { skip: () => void }) { check.skip(); }
-            "#,
-                ),
-                (
-                    "ui/src/b.spec.ts",
-                    r#"
-                import { it as check } from "vitest";
-                check.skipIf(true)("conditional", () => {});
-                check.only("focused", () => {});
-                check.todo("later");
-                check.skip("skipped", () => {});
-                for (const label of ["one"]) check(label, () => {});
-            "#,
-                ),
-                (
-                    "ui/src/browser.spec.ts",
-                    r#"
-                import { test } from "@playwright/test";
-                test("browser", async ({ page }) => { await page.goto("/"); });
-            "#,
-                ),
-                (
-                    "ui/src/flaky/c.test.tsx",
-                    "import { test } from 'vitest'; test('race', () => {});",
-                ),
-            ],
-            &[],
-        );
-        let main = catalog
-            .profiles
-            .iter()
-            .find(|p| p.config.as_deref() == Some("ui/cfg/vitest.config.mts"))
-            .unwrap();
-        assert_eq!(main.incomplete_reason, None);
-        assert_eq!(
-            main.files,
-            [
-                "ui/src/a.test.ts",
-                "ui/src/b.spec.ts",
-                "ui/src/browser.spec.ts"
-            ]
-        );
-        assert_eq!(main.inputs, ["ui/cfg/setup.ts", "ui/cfg/vitest.config.mts"]);
-        let flaky = catalog
-            .profiles
-            .iter()
-            .find(|p| p.config.as_deref() == Some("ui/cfg/vitest.flaky.config.mts"))
-            .unwrap();
-        assert_eq!(flaky.incomplete_reason, None);
-        assert_eq!(flaky.files, ["ui/src/flaky/c.test.tsx"]);
-        assert!(!catalog.native_reasons.contains_key("ui/src/a.test.ts"));
-        assert_eq!(
-            catalog.native_reasons["ui/src/b.spec.ts"],
-            [
-                "dynamic-test-registration",
-                "test-only",
-                "test-skip",
-                "test-todo"
-            ]
-        );
-        assert!(catalog.native_reasons["ui/src/browser.spec.ts"].contains(&"playwright"));
-    }
-
-    #[test]
-    fn runner_alias_must_already_be_covered_by_dependency_edges() {
-        let paths = ["other/value.ts", "src/value.ts", "src/test.ts"];
-        let universe = Universe::from_parts(
-            PathBuf::from("/synthetic"),
-            Vec::new(),
-            paths.iter().map(ToString::to_string).collect(),
-        );
-        let mut scan = TypeScriptDependencies::default();
-        scan.sources.insert(
-            "src/test.ts".to_owned(),
-            super::super::SourceDependencies {
-                imports: vec![super::super::ModuleImport {
-                    specifier: "@/value".to_owned(),
-                    targets: BTreeSet::from(["src/value.ts".to_owned()]),
-                    local: true,
-                }],
-                config: None,
-                dynamic: false,
-            },
-        );
-        let alias = |target: &str| BTreeMap::from([("@".to_owned(), Some(target.to_owned()))]);
-        assert!(aliases_resolved(
-            &universe,
-            &scan,
-            &alias("src"),
-            ["src/test.ts"]
-        ));
-        assert!(!aliases_resolved(
-            &universe,
-            &scan,
-            &alias("other"),
-            ["src/test.ts"]
-        ));
-    }
-
-    #[test]
-    fn dynamic_runner_config_keeps_its_candidate_and_full_reason() {
-        let catalog = scan_config_and_sources(
-            &[
-                (
-                    "runner.mts",
-                    r#"
-                import { defineConfig } from "vitest/config";
-                export default defineConfig(() => ({ test: { include: process.env.GLOBS?.split(",") } }));
-            "#,
-                ),
-                (
-                    "src/a.test.ts",
-                    "import { test } from 'vitest'; test('defined', () => {});",
-                ),
-            ],
-            &["runner.mts".to_owned()],
-        );
-        let profile = catalog
-            .profiles
-            .iter()
-            .find(|p| p.config.as_deref() == Some("runner.mts"))
-            .unwrap();
-        assert_eq!(profile.package, "");
-        assert_eq!(profile.incomplete_reason, Some("unsupported-runner-config"));
-        assert_eq!(profile.files, ["src/a.test.ts"]);
-    }
-}
+#[path = "ts_test_discovery_tests.rs"]
+mod tests;

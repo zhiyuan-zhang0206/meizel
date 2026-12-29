@@ -646,3 +646,87 @@ def test_dynamic_imports_select_consumers_without_disabling_clean_test_keys(
     assert selected["decision"] == "FULL"
     assert selected["full_scopes"] == [package]
     assert selected["diagnostics"] == [f"{package}/broken.ts: unresolved-typescript-import"]
+
+
+def test_runtime_aliases_and_public_assets_follow_their_own_runner(
+    make_repo: RepoFactory, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    files = {
+        "shared/index.ts": 'import "theme"; import "./style.css";',
+        "shared/style.css": '@font-face { src: url("/fonts/theme.woff"); }',
+    }
+    for app in ("a", "b"):
+        package = f"apps/{app}"
+        files.update(
+            {
+                f"{package}/package.json": '{"devDependencies":{"vitest":"5.0.0"}}',
+                f"{package}/pnpm-lock.yaml": "lockfileVersion: 9.0",
+                f"{package}/vitest.config.ts": """
+import { defineConfig } from "vitest/config";
+import { fileURLToPath } from "node:url";
+import fs from "node:fs";
+export default defineConfig({
+  resolve: { alias: { theme: fileURLToPath(new URL("./theme.ts", import.meta.url)) } },
+  plugins: [{
+    name: "dev-only", apply: "serve",
+    configureServer(server) {
+      server.middlewares.use("/dev", (_request, response) => {
+        response.end(fs.readFileSync("dev.cfg"));
+      });
+    },
+  }],
+  server: { port: process.env.PORT },
+  test: { restoreMocks: true },
+});
+""",
+                f"{package}/theme.ts": "export const theme = 'dark';",
+                f"{package}/public/fonts/theme.woff": "font",
+                f"{package}/theme.test.ts": """
+import { test } from "vitest";
+import "../../shared";
+test("theme", () => {});
+""",
+            }
+        )
+    root = make_repo(files)
+    for changed in ("apps/a/theme.ts", "apps/a/public/fonts/theme.woff", "apps/a/vitest.config.ts"):
+        changed_tests = output(
+            root, capsys, "tests", "--lang", "typescript", "--json", "--changed", changed
+        )
+        assert changed_tests["decision"] == "SELECTED", changed_tests["diagnostics"]
+        assert changed_tests["tests"] == ["apps/a/theme.test.ts"]
+
+    def plan(app: str) -> dict:
+        package = f"apps/{app}"
+        evidence = plan_evidence(
+            tmp_path,
+            "vitest",
+            package,
+            f"{package}/vitest.config.ts",
+            [f"{package}/theme.test.ts"],
+            [f"{package}/pnpm-lock.yaml"],
+        )
+        result = output(
+            root,
+            capsys,
+            "test-cache",
+            "plan",
+            "--runner",
+            "vitest",
+            "--package",
+            package,
+            "--runner-arg=run",
+            *evidence,
+        )
+        assert result["decision"] == "SELECTED", result["reasons"]
+        assert set(result["keys"]) == {f"{package}/theme.test.ts"}
+        return result["keys"]
+
+    old_a, old_b = plan("a"), plan("b")
+    write(root, {"apps/a/theme.ts": "export const theme = 'light';"})
+    assert plan("a") != old_a
+    assert plan("b") == old_b
+    old_a = plan("a")
+    write(root, {"apps/a/public/fonts/theme.woff": "different font"})
+    assert plan("a") != old_a
+    assert plan("b") == old_b

@@ -647,3 +647,28 @@ def test_trim_retains_pass_rows_when_they_fit_the_budget(scan_cache: tuple[GitRe
 
 if __name__ == "__main__":
     GitRepo(Path()).cache_put_many({"scan:large": "x" * (2 * 1024 * 1024)})
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires Unix file fingerprints")
+def test_checkout_snapshot_invalidates_cached_bytes_and_mode(tmp_path: Path) -> None:
+    root = _init_git_repo(tmp_path, {"input.txt": "old"})
+    path = root / "input.txt"
+    original = path.stat()
+    fresh = GitRepo(root).snapshot_digests(observed_at_ns=original.st_ctime_ns)
+    assert not GitRepo(root).cache_items("pysnapshot:v1:")
+    stable = original.st_ctime_ns + 5_000_000_000
+    first = GitRepo(root).snapshot_digests(observed_at_ns=stable)
+    assert first["input.txt"] == f"raw:{hashlib.sha256(b'old').hexdigest()}:0"
+    assert first == fresh
+    assert len(GitRepo(root).cache_items("pysnapshot:v1:")) == 1
+    assert GitRepo(root).snapshot_digests(observed_at_ns=stable) == first
+
+    path.write_text("new", encoding="utf-8")
+    os.utime(path, ns=(original.st_atime_ns, original.st_mtime_ns))
+    edited = GitRepo(root).snapshot_digests()
+    assert edited["input.txt"] == f"raw:{hashlib.sha256(b'new').hexdigest()}:0"
+    assert edited == GitRepo(root, use_scan_cache=False).snapshot_digests()
+    path.chmod(0o755)
+    executable = GitRepo(root).snapshot_digests()
+    assert executable["input.txt"] == f"raw:{hashlib.sha256(b'new').hexdigest()}:111"
+    assert executable == GitRepo(root, use_scan_cache=False).snapshot_digests()

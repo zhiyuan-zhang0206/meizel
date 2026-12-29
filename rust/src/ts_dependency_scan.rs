@@ -41,6 +41,7 @@ pub(crate) struct CompilerProject {
     pub sources: Vec<String>,
     pub references: Vec<String>,
     pub inputs: Vec<String>,
+    pub aliases: Vec<(String, Vec<String>)>,
 }
 
 #[derive(Default, Deserialize, Serialize)]
@@ -199,12 +200,31 @@ pub(crate) fn scan_dependencies(
             .iter()
             .filter_map(|p| resolver.relative(p))
             .collect();
+        let aliases = project
+            .compiler_options
+            .paths
+            .iter()
+            .flat_map(|paths| {
+                paths.iter().map(|(pattern, paths)| {
+                    let targets = paths
+                        .iter()
+                        .map(|target| {
+                            resolver
+                                .relative(target)
+                                .unwrap_or_else(|| target.to_string_lossy().into_owned())
+                        })
+                        .collect();
+                    (pattern.clone(), targets)
+                })
+            })
+            .collect();
         result.projects.insert(
             path.clone(),
             CompilerProject {
                 sources,
                 references,
                 inputs,
+                aliases,
             },
         );
     }
@@ -494,12 +514,10 @@ fn resolve_source(
             .collect();
     let mut directories = Vec::new();
     for specifier in asset_urls {
+        let clean = clean_specifier(&specifier);
         let is_directory = resolver
-            .relative(&normalize_join(
-                absolute.parent()?,
-                clean_specifier(&specifier),
-            ))
-            .is_some_and(|path| resolver.universe.dirs.contains(&path));
+            .relative(&normalize_join(absolute.parent()?, clean))
+            .is_some_and(|path| clean.ends_with('/') || resolver.universe.dirs.contains(&path));
         if !is_directory {
             imports.insert(specifier);
         } else if !imports.contains(&specifier) {

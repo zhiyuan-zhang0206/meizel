@@ -26,6 +26,8 @@ class RunnerProfile:
     inputs: tuple[str, ...]
     incomplete_reason: str | None
     native_reasons: tuple[str, ...] = ()
+    aliases: Mapping[str, str] = field(default_factory=dict[str, str])
+    config_sources: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -55,6 +57,7 @@ class CompilerProject:
     sources: tuple[str, ...]
     references: tuple[str, ...]
     inputs: tuple[str, ...]
+    aliases: tuple[tuple[str, tuple[str, ...]], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
