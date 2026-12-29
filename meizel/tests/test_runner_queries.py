@@ -210,6 +210,7 @@ def test_byte_inputs_do_not_execute_sources(
 ) -> None:
     data_test = "tests/test_data.py"
     import_test = "tests/test_import.py"
+    launch_test = "tests/test_launch.py"
     root = make_repo(
         {
             "pyproject.toml": "",
@@ -226,15 +227,32 @@ def test_byte_inputs_do_not_execute_sources(
                 "    assert list((Path(__file__).parents[1] / 'assets').glob('*.py'))\n"
             ),
             import_test: "from assets import probe\n\ndef test_import():\n    assert probe\n",
+            launch_test: (
+                "import subprocess, sys\n"
+                "from pathlib import Path\n"
+                "def test_launch(tmp_path):\n"
+                "    source = Path(__file__).parents[1] / 'assets' / 'probe.py'\n"
+                "    script = tmp_path / 'probe.py'\n"
+                "    script.write_bytes(source.read_bytes())\n"
+                "    subprocess.run([sys.executable, script], check=True)\n"
+            ),
         }
     )
     evidence = plan_evidence(
-        tmp_path, "pytest", ".", "pyproject.toml", [data_test, import_test], ["uv.lock"]
+        tmp_path,
+        "pytest",
+        ".",
+        "pyproject.toml",
+        [data_test, import_test, launch_test],
+        ["uv.lock"],
     )
     plan = output(root, capsys, "test-cache", "plan", *evidence)
     assert plan["decision"] == "SELECTED"
     assert set(plan["keys"]) == {data_test}
-    assert plan["unbounded"] == {import_test: "unanchored-read:assets/probe.py"}
+    assert plan["unbounded"] == {
+        import_test: "unanchored-read:assets/probe.py",
+        launch_test: "unanchored-read:assets/probe.py",
+    }
     write(root, {"assets/probe.py": "from pathlib import Path\nPath('other.txt').read_text()\n"})
     changed = output(root, capsys, "test-cache", "plan", *evidence)
     assert changed["keys"][data_test] != plan["keys"][data_test]
@@ -270,7 +288,7 @@ def test_contract_hashes_declared_bytes_without_executing_them(
             test: (
                 "from pathlib import Path\n"
                 "def test_contract():\n"
-                f"    assert (Path(__file__).parents[1] / '{producer_path}').read_bytes()\n"
+                "    assert (Path(__file__).parents[1] / 'front/payload.txt').read_bytes()\n"
             ),
             "front/payload.txt": "good\n",
             "pyproject.toml": "[tool.pytest.ini_options]\n",

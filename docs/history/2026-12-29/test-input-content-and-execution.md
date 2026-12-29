@@ -20,3 +20,8 @@ source file is loaded as code or supply a working directory for that process.
 Contracts still account for the declared source's installation pins. A lockfile
 can change the producer's behavior without a source edit even though the
 producer's execution facts are outside the consumer's dependency analysis.
+
+The existing pytest evidence also covers exact script reads that tests can
+copy into an executable and launch. Keeping those closure decisions preserves
+the conservative result for such tests. The shared graph does not infer
+execution from browsing a directory or from a declared contract.

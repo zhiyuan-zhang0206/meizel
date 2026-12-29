@@ -4316,29 +4316,9 @@ fn build_runtime_edges(
                 deps.insert(dep.clone());
             }
         }
+        deps.extend(facts.resources.iter().cloned());
     }
     RuntimeEdgesResult::Edges(edges, missing_scopes)
-}
-
-fn add_resource_consumers(
-    reverse: &mut BTreeMap<String, BTreeSet<String>>,
-    facts_by_file: &BTreeMap<String, FileTestFacts>,
-) {
-    // Resolve readers through execution before adding opaque file contents to the reverse index.
-    let mut readers: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    for (path, tests) in reverse.iter() {
-        if let Some(facts) = facts_by_file.get(path) {
-            for resource in &facts.resources {
-                readers
-                    .entry(resource.clone())
-                    .or_default()
-                    .extend(tests.iter().cloned());
-            }
-        }
-    }
-    for (resource, tests) in readers {
-        reverse.entry(resource).or_default().extend(tests);
-    }
 }
 
 fn collect_tainted_and_diagnostics(
@@ -4442,10 +4422,9 @@ fn select_impacted_tests(
         RuntimeEdgesResult::Edges(e, m) => (e, m),
         RuntimeEdgesResult::Full(sel) => return sel,
     };
-    let mut reverse = propagate_test_consumers(&edges, &checkout.collectable);
+    let reverse = propagate_test_consumers(&edges, &checkout.collectable);
     let (tainted, diagnostics) =
         collect_tainted_and_diagnostics(&reverse, facts_by_file, &missing_scopes);
-    add_resource_consumers(&mut reverse, facts_by_file);
 
     let graph = &checkout.graph;
     if cleaned.iter().all(|p| is_frontend_only_path(p, graph)) {
@@ -4559,7 +4538,7 @@ fn input_closures(
                 .collect();
         }
     };
-    let mut reverse = propagate_test_consumers(&edges, &checkout.collectable);
+    let reverse = propagate_test_consumers(&edges, &checkout.collectable);
     let (tainted, _) = collect_tainted_and_diagnostics(&reverse, facts_by_file, &missing_scopes);
 
     let mut unbounded: BTreeMap<String, String> = tainted
@@ -4616,7 +4595,6 @@ fn input_closures(
         }
     }
 
-    add_resource_consumers(&mut reverse, facts_by_file);
     let graph = &checkout.graph;
     let mut bounded: BTreeMap<String, BTreeSet<String>> = checkout
         .collectable
