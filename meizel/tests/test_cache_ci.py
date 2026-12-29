@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import stat
 import subprocess
 import sys
 from pathlib import Path
@@ -112,7 +113,10 @@ def test_ci_artifacts_round_trip_across_engines(  # noqa: PLR0915
                     check=False,
                 )
             )
-            artifacts.append(tuple(path.read_bytes() for path in outputs if path.is_file()))
+            written = [path for path in outputs if path.is_file()]
+            artifacts.append(tuple(path.read_bytes() for path in written))
+            if sys.platform != "win32":
+                assert all(stat.S_IMODE(path.stat().st_mode) & 0o077 == 0 for path in written)
         assert all(result == artifacts[0] for result in artifacts)
         first = results[0]
         for result in results:

@@ -20,11 +20,15 @@ pub(crate) fn write_artifact(path: &Path, contents: &str) -> Result<(), String> 
         NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
     ));
     let error = || format!("{}: cannot write output", path.display());
-    let mut output = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&temp)
-        .map_err(|_| error())?;
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // Execution documents can carry values of policy-declared environment variables.
+        options.mode(0o600);
+    }
+    let mut output = options.open(&temp).map_err(|_| error())?;
     let result = output.write_all(contents.as_bytes());
     drop(output);
     if result.and_then(|()| fs::rename(&temp, path)).is_err() {
