@@ -446,17 +446,9 @@ fn scan_source(
                 targets.insert(target);
             }
             let local = resolver.local_specifier(&specifier, path)
-                || type_resolvers.iter().any(|view| {
-                    view.find_tsconfig(&absolute)
-                        .ok()
-                        .flatten()
-                        .and_then(|config| config.compiler_options.paths.clone())
-                        .is_some_and(|paths| {
-                            paths
-                                .keys()
-                                .any(|pattern| alias_match(pattern, clean).is_some())
-                        })
-                });
+                || type_resolvers
+                    .iter()
+                    .any(|view| resolver.config_local_specifier(view, &absolute, clean));
             ModuleImport {
                 specifier,
                 targets,

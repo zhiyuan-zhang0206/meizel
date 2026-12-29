@@ -411,14 +411,47 @@ class GitRepo:
         universe = self.universe(include_untracked=not base)
         tracked = frozenset(self.tree.tracked())
         names = tracked if base else frozenset(self.tree.tracked(include_untracked=True))
+        absent = names - universe.files
+        directory_links = self._admitted_directory_links(universe, absent & tracked)
         unavailable = frozenset(
             path
-            for path in names - universe.files
-            if base
-            or self.tree.lexists(self.root / path)
-            or self.tree.resolve(self.root / path) != self.root / path
+            for path in absent - directory_links
+            if base or self.tree.lexists(self.root / path) or self._redirected_parent(path)
         )
-        return DependencySnapshot(universe, tracked & universe.files, unavailable, base)
+        return DependencySnapshot(
+            universe, tracked & universe.files, unavailable, directory_links, base
+        )
+
+    def _redirected_parent(self, path: str) -> bool:
+        directory = (self.root / path).parent
+        while directory != self.root:
+            if directory.is_symlink():
+                return True
+            directory = directory.parent
+        return False
+
+    def _admitted_directory_links(
+        self, universe: Universe, candidates: frozenset[str]
+    ) -> frozenset[str]:
+        if not candidates:
+            return frozenset()
+        root = self.root.resolve()
+        known: set[str] = set()
+        for entry in self.run_bytes("ls-files", "--stage", "-z").split(b"\0"):
+            meta, _, raw = entry.partition(b"\t")
+            if not meta.startswith(b"120000 ") or not meta.endswith(b" 0"):
+                continue
+            path = raw.decode()
+            link = self.root / path
+            if path not in candidates or not link.is_symlink():
+                continue
+            try:
+                target = link.resolve(strict=True).relative_to(root).as_posix()
+            except (OSError, RuntimeError, ValueError):
+                continue
+            if ("" if target == "." else target) in universe.dirs:
+                known.add(path)
+        return frozenset(known)
 
     def impacted_files(
         self,

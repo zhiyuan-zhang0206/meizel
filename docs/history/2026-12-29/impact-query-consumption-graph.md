@@ -22,3 +22,13 @@ they declare runtime contracts or supply a comparison revision. A compiler
 project is the TypeScript checking unit, while source files can be useful to
 other analyzers. The JSON result carries both and reports when unavailable
 inputs require a whole scope to be checked.
+
+The repository smoke check distinguished directory links from unavailable
+content. An unchanged tracked link into an admitted directory points to inputs
+already present in the graph. A changed link, a broken link or a link outside
+the checkout can introduce other inputs and requires conservative selection.
+
+A bare third-party import consumes the installation domain, including packages
+supplied transitively. Missing relative imports, repository aliases and
+workspace exports still carry first-party evidence. They widen the known
+package scope and retain links to any known provider.

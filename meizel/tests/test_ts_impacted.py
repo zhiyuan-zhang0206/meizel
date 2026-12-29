@@ -85,6 +85,7 @@ def test_lock_domains_and_project_references(
         ],
         "projects": ["apps/a/tsconfig.json", "apps/c/tsconfig.app.json", "apps/c/tsconfig.json"],
         "diagnostics": [],
+        "full_scopes": [],
     }
     assert query(root, capsys, "--lang", "typescript", "apps/b/package-lock.json")["files"] == [
         "apps/b/index.ts"
@@ -306,3 +307,107 @@ def test_polyglot_query_stdout_and_exit_status_match_engines(
             python_output.out,
             python_output.err,
         )
+
+
+def test_tracked_directory_link_uses_the_admitted_target(
+    make_repo: RepoFactory, capsys: pytest.CaptureFixture[str]
+) -> None:
+    root = make_repo({"app/tsconfig.json": "{}", "app/src/index.ts": "export const index = 1;"})
+    (root / "alias").symlink_to("app/src", target_is_directory=True)
+    git(root, "add", "alias")
+    commit(root)
+    result = query(root, capsys, "--lang", "typescript", "--base-ref", "HEAD", "app/src/index.ts")
+    assert result == {
+        "decision": "SELECTED",
+        "reason": "affected",
+        "files": ["app/src/index.ts"],
+        "projects": ["app/tsconfig.json"],
+        "diagnostics": [],
+        "full_scopes": [],
+    }
+    changed_link = query(root, capsys, "--lang", "typescript", "alias")
+    assert changed_link["decision"] == "FULL"
+    assert changed_link["full_scopes"] == ["."]
+    assert changed_link["diagnostics"] == [{"path": "alias", "code": "unavailable-snapshot-path"}]
+
+
+@pytest.mark.parametrize("target", ["app/missing", ".."])
+def test_broken_or_escaping_directory_link_fails_closed(
+    make_repo: RepoFactory, capsys: pytest.CaptureFixture[str], target: str
+) -> None:
+    root = make_repo({"app/tsconfig.json": "{}", "app/src/index.ts": "export const index = 1;"})
+    (root / "alias").symlink_to(target, target_is_directory=True)
+    git(root, "add", "alias")
+    result = query(root, capsys, "--lang", "typescript", "app/src/index.ts")
+    assert result["decision"] == "FULL"
+    assert result["diagnostics"] == [{"path": "alias", "code": "unavailable-snapshot-path"}]
+
+
+def test_inferred_external_modules_are_covered_by_the_installation_lock(
+    make_repo: RepoFactory, capsys: pytest.CaptureFixture[str]
+) -> None:
+    root = make_repo(
+        {
+            "web/package.json": '{"dependencies":{"renderer":"1.0.0"}}',
+            "web/package-lock.json": """
+            {"lockfileVersion":3,"packages":{"node_modules/renderer":{"version":"1.0.0",
+               "dependencies":{"transitive":"1.0.0","styling":"1.0.0"}},
+               "node_modules/transitive":{"version":"1.0.0"},"node_modules/styling":{"version":"1.0.0"}}}
+        """,
+            "web/tsconfig.json": "{}",
+            "web/index.ts": 'import type {Tree} from "transitive"; import "./site.css"; export type {Tree};',
+            "web/site.css": '@import "styling/main.css";',
+        }
+    )
+    assert not (root / "web/node_modules").exists()
+    result = query(root, capsys, "--lang", "typescript", "web/package-lock.json")
+    assert result["decision"] == "SELECTED"
+    assert result["files"] == ["web/index.ts"]
+    assert result["diagnostics"] == []
+    assert result["full_scopes"] == []
+
+
+@pytest.mark.parametrize(
+    "specifier", ["./missing", "@alias/missing", "local/missing", "web/private"]
+)
+def test_missing_first_party_import_expands_only_its_package(
+    make_repo: RepoFactory, capsys: pytest.CaptureFixture[str], specifier: str
+) -> None:
+    root = make_repo(
+        {
+            "web/package.json": '{"name":"web","exports":"./index.ts"}',
+            "web/pnpm-lock.yaml": 'lockfileVersion: "9.0"',
+            "web/tsconfig.json": '{"compilerOptions":{"baseUrl":".","paths":{"@alias/*":["local/*"]}}}',
+            "web/index.ts": f'import "{specifier}";',
+            "web/local/known.ts": "export const known = 1;",
+            "other/package.json": '{"name":"other"}',
+            "other/package-lock.json": "{}",
+            "other/index.ts": "export const other = 1;",
+        }
+    )
+    result = query(root, capsys, "--lang", "typescript", "web/local/known.ts")
+    assert result["decision"] == "FULL"
+    assert result["full_scopes"] == ["web"]
+    assert result["diagnostics"] == [
+        {"path": "web/index.ts", "code": "unresolved-typescript-import"}
+    ]
+    assert "other/index.ts" not in result["files"]
+
+
+def test_missing_local_stylesheet_asset_expands_only_its_package(
+    make_repo: RepoFactory, capsys: pytest.CaptureFixture[str]
+) -> None:
+    root = make_repo(
+        {
+            "web/package.json": '{"name":"web"}',
+            "web/tsconfig.json": "{}",
+            "web/index.ts": 'import "./site.css";',
+            "web/site.css": "header {background: url(missing.png);}",
+        }
+    )
+    result = query(root, capsys, "--lang", "typescript", "web/index.ts")
+    assert result["decision"] == "FULL"
+    assert result["full_scopes"] == ["web"]
+    assert result["diagnostics"] == [
+        {"path": "web/site.css", "code": "unresolved-stylesheet-input"}
+    ]

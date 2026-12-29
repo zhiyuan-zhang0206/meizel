@@ -100,6 +100,7 @@ class CommandDeps:
     read_roles: Callable[[Checkout], Mapping[str, tuple[str, ...]]]
     read_text: Callable[[Path, str], str]
     relative_target: Callable[[str], str]
+    changed_target: Callable[[str], str]
     source_tree: Callable[[Path], SourceTree]
     today: str
     environment: Callable[[Sequence[str]], dict[str, str]]
@@ -681,19 +682,13 @@ class Impacted:
 
 
 def _run_impacted(repo: Repository, deps: CommandDeps, opts: Impacted) -> int:
-    targets = [deps.relative_target(p) for p in opts.paths]
     if opts.lang != "python" or opts.base_ref is not None or opts.json:
-        return _emit_impacted(
-            repo.impacted_files(targets, opts.lang, opts.base_ref, opts.jobs, dependency_readers()),
-            opts,
-        )
+        return _snapshot_impact(repo, deps, opts)
     universe = repo.universe()
     policy, diagnostics = load_policy(universe)
     if policy.contract_edges or (diagnostics and "contract-edges" in "\n".join(policy.lines)):
-        return _emit_impacted(
-            repo.impacted_files(targets, opts.lang, opts.base_ref, opts.jobs, dependency_readers()),
-            opts,
-        )
+        return _snapshot_impact(repo, deps, opts)
+    targets = [deps.relative_target(path) for path in opts.paths]
     reached = reverse_closure(universe, policy, targets, jobs=opts.jobs)
     if reached is None:
         raise MeizelError(
@@ -704,12 +699,17 @@ def _run_impacted(repo: Repository, deps: CommandDeps, opts: Impacted) -> int:
     return 0
 
 
+def _snapshot_impact(repo: Repository, deps: CommandDeps, opts: Impacted) -> int:
+    targets = [deps.changed_target(path) for path in opts.paths]
+    return _emit_impacted(
+        repo.impacted_files(targets, opts.lang, opts.base_ref, opts.jobs, dependency_readers()),
+        opts,
+    )
+
+
 def _emit_impacted(result: ImpactedFiles, opts: Impacted) -> int:
     if opts.json:
-        payload = dataclasses.asdict(result)
-        if not result.full_scopes:
-            del payload["full_scopes"]
-        print(json.dumps(payload, ensure_ascii=False, separators=(",", ":")))
+        print(json.dumps(dataclasses.asdict(result), ensure_ascii=False, separators=(",", ":")))
     elif result.decision == "FULL":
         raise MeizelError(f"cannot compute impacted files: {result.reason}")
     else:

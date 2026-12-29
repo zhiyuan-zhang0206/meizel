@@ -374,6 +374,24 @@ fn relative_target(root: &Path, base: &Path, raw: &str) -> Result<String, String
     Ok(if s == "." { String::new() } else { s })
 }
 
+fn lexical_changed_target(root: &Path, base: &Path, raw: &str) -> Result<String, String> {
+    let base = std::fs::canonicalize(base).unwrap_or_else(|_| base.to_path_buf());
+    let absolute = std::path::absolute(base.join(raw)).map_err(|error| error.to_string())?;
+    let mut path = PathBuf::new();
+    for component in absolute.components() {
+        if component == std::path::Component::ParentDir {
+            path.pop();
+        } else {
+            path.push(component.as_os_str());
+        }
+    }
+    let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let relative = path
+        .strip_prefix(&root)
+        .map_err(|_| format!("{raw}: outside the repository {}", root.display()))?;
+    Ok(relative.to_string_lossy().replace('\\', "/"))
+}
+
 fn today_utc() -> String {
     if let Ok(override_day) = std::env::var("MEIZEL_TODAY")
         && !override_day.trim().is_empty()
@@ -615,10 +633,6 @@ fn run() -> Result<i32, String> {
             as_json,
             paths,
         } => {
-            let targets: Vec<String> = paths
-                .iter()
-                .map(|raw| relative_target(&root, &base, raw))
-                .collect::<Result<_, _>>()?;
             let language = lang.as_deref().unwrap_or("python");
             let text = universe.load_text("meizel.policy.toml").unwrap_or_default();
             let has_contracts = if text.contains("contract-edges") {
@@ -627,7 +641,18 @@ fn run() -> Result<i32, String> {
             } else {
                 false
             };
-            if as_json || base_ref.is_some() || language != "python" || has_contracts {
+            let snapshot_query =
+                as_json || base_ref.is_some() || language != "python" || has_contracts;
+            let target = if snapshot_query {
+                lexical_changed_target
+            } else {
+                relative_target
+            };
+            let targets = paths
+                .iter()
+                .map(|raw| target(&root, &base, raw))
+                .collect::<Result<Vec<_>, _>>()?;
+            if snapshot_query {
                 let result = test_dependencies::impacted_files(
                     &universe,
                     &targets,

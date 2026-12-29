@@ -46,7 +46,6 @@ pub(crate) struct ImpactedFiles {
     pub files: Vec<String>,
     projects: Vec<String>,
     diagnostics: Vec<Issue>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
     full_scopes: Vec<String>,
 }
 
@@ -54,6 +53,7 @@ struct Snapshot<'a> {
     universe: &'a Universe,
     tracked: BTreeSet<&'a str>,
     unavailable: BTreeSet<&'a str>,
+    directory_links: BTreeSet<&'a str>,
     base: bool,
 }
 
@@ -66,16 +66,19 @@ impl<'a> Snapshot<'a> {
                 .filter(|name| !name.is_empty())
                 .filter_map(|name| std::str::from_utf8(name).ok())
         };
+        let absent: BTreeSet<_> = names(universe)
+            .filter(|name| !universe.files.contains(*name))
+            .collect();
+        let directory_links = admitted_directory_links(universe, &absent);
         Self {
             universe,
             tracked: names(tracked)
                 .filter(|name| universe.files.contains(*name))
                 .collect(),
-            unavailable: names(universe)
+            unavailable: absent
+                .difference(&directory_links)
+                .copied()
                 .filter(|name| {
-                    if universe.files.contains(*name) {
-                        return false;
-                    }
                     if base {
                         return true;
                     }
@@ -94,6 +97,7 @@ impl<'a> Snapshot<'a> {
                             })
                 })
                 .collect(),
+            directory_links,
             base,
         }
     }
@@ -115,6 +119,36 @@ impl<'a> Snapshot<'a> {
         };
         (policy, invalid)
     }
+}
+
+fn admitted_directory_links<'a>(
+    universe: &Universe,
+    candidates: &BTreeSet<&'a str>,
+) -> BTreeSet<&'a str> {
+    if candidates.is_empty() {
+        return BTreeSet::new();
+    }
+    let Ok(index) = universe.run_git(&["ls-files", "--stage", "-z"]) else {
+        return BTreeSet::new();
+    };
+    let root = std::fs::canonicalize(&universe.root).unwrap_or_else(|_| universe.root.clone());
+    index
+        .split(|byte| *byte == 0)
+        .filter_map(|record| {
+            let (meta, path) = std::str::from_utf8(record).ok()?.split_once('\t')?;
+            if !meta.starts_with("120000 ") || !meta.ends_with(" 0") {
+                return None;
+            }
+            let candidate = candidates.get(path)?;
+            let link = universe.root.join(candidate);
+            if !link.is_symlink() {
+                return None;
+            }
+            let target = std::fs::canonicalize(link).ok()?;
+            let rel = target.strip_prefix(&root).ok()?.to_str()?;
+            universe.dirs.contains(rel).then_some(*candidate)
+        })
+        .collect()
 }
 
 #[derive(Default)]
@@ -343,18 +377,6 @@ impl TypeScriptLayout {
             .filter_map(|kind| self.packages.get(package)?.get(*kind)?.as_object())
             .flat_map(|section| section.iter().map(|(key, value)| (key.clone(), value)))
             .collect()
-    }
-
-    fn declared_dependencies(&self, owner: &str) -> BTreeMap<String, &Value> {
-        let mut declared = self.dependencies(owner);
-        for root in self
-            .installations(owner)
-            .iter()
-            .filter(|root| root.as_str() != owner)
-        {
-            declared.extend(self.dependencies(root));
-        }
-        declared
     }
 
     fn installations(&self, owner: &str) -> BTreeSet<String> {
@@ -637,7 +659,6 @@ fn add_typescript(universe: &Universe, graph: &mut Consumption, policy: &Policy)
     let mut import_providers: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
     for (src, facts) in scan.sources {
         let package = owners[src.as_str()];
-        let declared = layout.declared_dependencies(package);
         if let Some(config) = facts.config {
             graph.consumes(&src, [config]);
         }
@@ -667,7 +688,7 @@ fn add_typescript(universe: &Universe, graph: &mut Consumption, policy: &Policy)
                 .split_ascii_whitespace()
                 .any(|builtin| builtin == name)
                 && !import.specifier.starts_with("node:")
-                && (import.local || !declared.contains_key(name))
+                && (import.local || layout.providers.contains_key(name))
             {
                 let providers = layout.providers.get(name);
                 let target = clean
@@ -681,13 +702,13 @@ fn add_typescript(universe: &Universe, graph: &mut Consumption, policy: &Policy)
                         || {
                             target
                                 .as_ref()
-                                .map_or("", |path| owner(path, &layout.roots))
+                                .map_or(package, |path| owner(path, &layout.roots))
                         },
                         String::as_str,
                     );
-                graph.problem(&src, "unresolved-typescript-import", scope);
+                graph.problem(&src, "unresolved-typescript-import", package);
                 if !scope.is_empty() && scope != package {
-                    graph.problem(&src, "unresolved-typescript-import", package);
+                    graph.problem(&src, "unresolved-typescript-import", scope);
                 }
                 for provider in providers.into_iter().flatten() {
                     graph.consumes(
@@ -780,8 +801,9 @@ static CSS_COMMENT: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?s)/\*.*?\*/").expect("CSS comment pattern"));
 
 fn add_css(universe: &Universe, graph: &mut Consumption, path: &str, layout: &TypeScriptLayout) {
+    let package = owner(path, &layout.roots);
     let Ok(text) = universe.load_text(path) else {
-        graph.problem(path, "invalid-stylesheet", "");
+        graph.problem(path, "invalid-stylesheet", package);
         return;
     };
     for import in CSS_IMPORT.captures_iter(&CSS_COMMENT.replace_all(&text, "")) {
@@ -800,11 +822,11 @@ fn add_css(universe: &Universe, graph: &mut Consumption, path: &str, layout: &Ty
             local_path(parent_of(path), clean).filter(|name| universe.files.contains(name))
         {
             graph.consumes(path, [target]);
-        } else if !layout
-            .declared_dependencies(owner(path, &layout.roots))
-            .contains_key(package_name(clean).unwrap_or(""))
+        } else if import.get(2).is_some()
+            || clean.starts_with(['.', '/'])
+            || package_name(clean).is_some_and(|name| layout.providers.contains_key(name))
         {
-            graph.problem(path, "unresolved-stylesheet-input", "");
+            graph.problem(path, "unresolved-stylesheet-input", package);
         }
     }
 }
@@ -1014,6 +1036,12 @@ fn record_snapshot(
     let universe = snapshot.universe;
     let enabled = policy.enabled_languages()?;
     graph.available.extend(universe.files.iter().cloned());
+    graph.available.extend(
+        snapshot
+            .directory_links
+            .iter()
+            .map(|path| (*path).to_owned()),
+    );
     graph
         .global_files
         .extend(policy.names("test-graph", "global-files"));
@@ -1027,7 +1055,13 @@ fn record_snapshot(
         add_typescript(universe, graph, policy);
     }
     add_contracts(snapshot, graph, policy);
-    for path in &snapshot.unavailable {
+    for path in snapshot.unavailable.iter().copied().chain(
+        snapshot
+            .directory_links
+            .iter()
+            .copied()
+            .filter(|path| changed.iter().any(|changed| changed == path)),
+    ) {
         graph.problem(path, "unavailable-snapshot-path", "");
     }
     Ok(())

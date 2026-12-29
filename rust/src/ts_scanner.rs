@@ -317,15 +317,30 @@ impl<'u> TsResolverCtx<'u> {
             return true;
         }
         let importer = self.root.join(importer_rel);
-        self.resolver(&importer)
+        self.config_local_specifier(&self.resolver(&importer), &importer, spec)
+    }
+
+    fn config_local_specifier(&self, resolver: &TsResolver, importer: &Path, spec: &str) -> bool {
+        resolver
             .find_tsconfig(importer)
             .ok()
             .flatten()
-            .and_then(|config| config.compiler_options.paths.clone())
-            .is_some_and(|paths| {
-                paths
-                    .keys()
-                    .any(|pattern| alias_match(pattern, spec).is_some())
+            .is_some_and(|config| {
+                let options = &config.compiler_options;
+                let alias = options.paths.as_ref().is_some_and(|paths| {
+                    paths
+                        .keys()
+                        .any(|pattern| alias_match(pattern, spec).is_some())
+                });
+                let base_url = self.snapshot
+                    && spec.split_once('/').is_some_and(|(prefix, _)| {
+                        options
+                            .base_url
+                            .as_ref()
+                            .and_then(|base| self.relative(&base.join(prefix)))
+                            .is_some_and(|directory| self.universe.dirs.contains(&directory))
+                    });
+                alias || base_url
             })
     }
 }

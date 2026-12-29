@@ -216,8 +216,10 @@ export function project(ts, input) {
     const clean = cleanSpecifier(spec);
     return clean.startsWith('.') || clean.startsWith('/') || clean.startsWith('#') || owns(clean) ||
       configuredAlias(clean) !== undefined ||
-      [...dependencyOptions(importer)].some(options => Object.keys(options.paths ?? {})
-        .some(pattern => aliasMatch(pattern, clean)));
+      [...dependencyOptions(importer)].some(options =>
+        Object.keys(options.paths ?? {}).some(pattern => aliasMatch(pattern, clean)) ||
+        (scanDependencies && options.baseUrl && clean.includes('/') &&
+          directories.has(path.resolve(options.baseUrl, clean.split('/')[0]))));
   }
   function dependencyTargets(specifier, importer) {
     const clean = cleanSpecifier(specifier);

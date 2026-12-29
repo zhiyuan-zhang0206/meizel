@@ -125,6 +125,7 @@ class DependencySnapshot:
     universe: Universe
     tracked: frozenset[str]
     unavailable: frozenset[str]
+    directory_links: frozenset[str]
     base: bool = False
 
 
@@ -283,12 +284,6 @@ class TypeScriptLayout:
             if is_mapping(section):
                 result.update(section)
         return result
-
-    def declared_dependencies(self, owner: str) -> dict[str, object]:
-        declared = self.dependencies(owner)
-        for root in self.installations(owner) - {owner}:
-            declared.update(self.dependencies(root))
-        return declared
 
     def installations(self, owner: str) -> set[str]:
         return {
@@ -504,7 +499,6 @@ def _add_ts_imports(
     import_providers: dict[str, set[str]] = defaultdict(set)
     for src, facts in scan.sources.items():
         owner = owners[src]
-        declared = layout.declared_dependencies(owner)
         if facts.config is not None:
             graph.consumes(src, [facts.config])
         if facts.dynamic:
@@ -524,22 +518,23 @@ def _add_ts_imports(
                     if provider != owner:
                         import_providers[owner].add(provider)
                         graph.consumes(_node("ts-pins", owner), [_node("ts-pins", provider)])
-            elif name not in _NODE_BUILTINS and not spec.startswith("node:"):
-                if dependency.local or name not in declared:
-                    providers = layout.providers.get(name, set())
-                    target = _local_path(parent_of(src), clean) if clean.startswith(".") else None
-                    scope = (
-                        next(iter(providers))
-                        if len(providers) == 1
-                        else (_owner(target, layout.roots) if target is not None else "")
-                    )
+            elif (dependency.local or name in layout.providers) and not (
+                name in _NODE_BUILTINS or spec.startswith("node:")
+            ):
+                providers = layout.providers.get(name, set())
+                target = _local_path(parent_of(src), clean) if clean.startswith(".") else None
+                scope = (
+                    next(iter(providers))
+                    if len(providers) == 1
+                    else (_owner(target, layout.roots) if target is not None else owner)
+                )
+                graph.problem(src, "unresolved-typescript-import", owner)
+                if scope and scope != owner:
                     graph.problem(src, "unresolved-typescript-import", scope)
-                    if scope and scope != owner:
-                        graph.problem(src, "unresolved-typescript-import", owner)
-                    for provider in providers:
-                        graph.consumes(
-                            src, [_node("ts-contents", provider), _node("ts-pins", provider)]
-                        )
+                for provider in providers:
+                    graph.consumes(
+                        src, [_node("ts-contents", provider), _node("ts-pins", provider)]
+                    )
     return import_providers
 
 
@@ -577,12 +572,14 @@ def _add_css(universe: Universe, graph: Consumption, path: str, layout: TypeScri
             target = _local_path(parent_of(path), clean)
             if target is not None and target in universe.files:
                 graph.consumes(path, [target])
-            elif _package_name(clean) not in layout.declared_dependencies(
-                _owner(path, layout.roots)
+            elif (
+                match[2] is not None
+                or clean.startswith((".", "/"))
+                or _package_name(clean) in layout.providers
             ):
-                graph.problem(path, "unresolved-stylesheet-input")
+                graph.problem(path, "unresolved-stylesheet-input", _owner(path, layout.roots))
     except (OSError, UnicodeError, MeizelError):
-        graph.problem(path, "invalid-stylesheet")
+        graph.problem(path, "invalid-stylesheet", _owner(path, layout.roots))
 
 
 def _add_requirements(
@@ -745,7 +742,7 @@ def _record_snapshot(
 ) -> None:
     universe = snapshot.universe
     enabled = readers.enabled(policy) & scan_languages
-    graph.available.update(universe.files)
+    graph.available.update(universe.files | snapshot.directory_links)
     graph.global_files.update(policy.names("test-graph", "global-files"))
     graph.global_prefixes.update(policy.names("test-graph", "global-prefixes"))
     if "python" in enabled:
@@ -753,7 +750,7 @@ def _record_snapshot(
     if "typescript" in enabled:
         _add_typescript(universe, graph, policy, readers)
     _add_contracts(snapshot, graph, policy)
-    for path in snapshot.unavailable:
+    for path in snapshot.unavailable | (snapshot.directory_links & set(query.changed)):
         graph.problem(path, "unavailable-snapshot-path")
 
 

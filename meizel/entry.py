@@ -35,9 +35,12 @@ def open_repository(root: Path) -> GitRepo:
 # when `--repo` names one, the working directory otherwise — and expressed relative to `root`. Only
 # the entry may resolve: a command below it holds neither the working directory nor the checkout
 # root, so resolving there would repeat the read in every one of its seven call sites.
-def relative_targets(root: Path, base: Path) -> Callable[[str], str]:
+def relative_targets(root: Path, base: Path, *, lexical: bool = False) -> Callable[[str], str]:
     def relative(raw: str) -> str:
-        resolved = (base / raw).resolve()
+        # A changed link is itself a Git input. Preserve its name in snapshot queries.
+        resolved = (
+            Path(os.path.normpath(base.resolve() / raw)) if lexical else (base / raw).resolve()
+        )
         try:
             rel = resolved.relative_to(root)
         except ValueError as error:
@@ -207,6 +210,7 @@ def main(argv: list[str]) -> int:
             read_roles=read_roles,
             read_text=read_text,
             relative_target=relative_targets(root, base),
+            changed_target=relative_targets(root, base, lexical=True),
             source_tree=source_tree,
             today=datetime.now(UTC).date().isoformat(),
             environment=host_environment,
