@@ -200,7 +200,7 @@ def test_ci_artifacts_round_trip_across_engines(  # noqa: PLR0915
         receipt,
     ]
     call(*attest_args, "--mode", "active")
-    assert json.loads(receipt.read_bytes())["mode"] == "selected"
+    assert json.loads(receipt.read_bytes())["mode"] == "active"
     call(*attest_args)
     assert json.loads(receipt.read_bytes())["attempted"] == files
     common = ["--plan", plan_path, *report_args, "--receipt", receipt]
@@ -213,7 +213,7 @@ def test_ci_artifacts_round_trip_across_engines(  # noqa: PLR0915
     call(*attest_args)
     outcome = json.loads(call("report", "--strict", *common, "--markdown-summary", summary).stdout)
     assert outcome["saved_seconds"] == 4.5
-    assert "| Skippable | 2 (100.0%) |" in summary.read_text(encoding="utf-8")
+    assert "| Would skip | 2 (100.0%) |" in summary.read_text(encoding="utf-8")
 
     evidence = tmp_path / "evidence-0"
     sidecar = json.loads(evidence.read_bytes())
@@ -244,6 +244,104 @@ def test_ci_artifacts_round_trip_across_engines(  # noqa: PLR0915
     )
     assert failed["would_skip_failed"] == files[:1]
     assert "**Warning: skippable files failed.**" in summary.read_text(encoding="utf-8")
+
+    # Changing one file leaves the other pass reusable. The selected filename is
+    # a child argument, while the fingerprint still describes the full invocation.
+    target = root / files[1]
+    comment = "#" if runner == "pytest" else "//"
+    target.write_text(
+        target.read_text(encoding="utf-8") + f"\n{comment} changed\n", encoding="utf-8"
+    )
+    git(root, "add", files[1])
+    commit(root)
+    partial = call("plan", *plan_args)
+    plan_path.write_bytes(partial.stdout)
+    assert json.loads(partial.stdout)["skippable"] == files[:1]
+    assert json.loads(partial.stdout)["run"] == files[1:]
+    assert json.loads(partial.stdout)["invocation"] == plan["invocation"]
+    active = [
+        "attest",
+        "--plan",
+        plan_path,
+        "--nonce",
+        "active",
+        "--mode",
+        "active",
+        "--out",
+        receipt,
+    ]
+    assert json.loads(call(*active, status=1).stderr)["diagnostic"] == "unpaired-evidence"
+
+    one_report, one_evidence = tmp_path / "one-junit", tmp_path / "one-evidence"
+    child = (
+        "import pathlib,sys; label=sys.argv[2]; "
+        "attributes=('classname=\"'+label[:-3].replace('/', '.')+'\"') if label.endswith('.py') "
+        "else ('file=\"'+label+'\"'); "
+        "pathlib.Path(sys.argv[1]).write_text('<testsuite><testcase '+attributes+"
+        '\' name="partial" time="1"/></testsuite>\')'
+    )
+    call(
+        "observe",
+        *bound,
+        "--cwd",
+        package,
+        "--junit",
+        one_report,
+        "--evidence-out",
+        one_evidence,
+        "--",
+        sys.executable,
+        "-c",
+        child,
+        one_report,
+        Path(files[1]).relative_to(package),
+    )
+    observation = json.loads(one_evidence.read_bytes())
+    assert (
+        observation["before"]["invocation"]
+        == observation["after"]["invocation"]
+        == plan["invocation"]
+    )
+    call(*active, "--evidence", one_evidence, "--junit", one_report)
+    assert json.loads(receipt.read_bytes())["attempted"] == files[1:]
+    active_report = ["--plan", plan_path, "--receipt", receipt]
+    passed = call(
+        "report", "--strict", *active_report, "--junit", one_report, "--markdown-summary", summary
+    )
+    assert json.loads(passed.stdout)["would_skip_not_run"] == files[:1]
+    assert "Mode: active" in summary.read_text(encoding="utf-8")
+    assert "| Skipped by cache | 1 (50.0%) |" in summary.read_text(encoding="utf-8")
+    result = call("record", *active_report, "--junit", one_report)
+    assert json.loads(result.stdout)["tests"] == files[1:]
+
+    warm = call("plan", *plan_args)
+    plan_path.write_bytes(warm.stdout)
+    assert json.loads(warm.stdout)["skippable"] == files
+    assert run_files.read_bytes() == b""
+    live = ["--execution", execution, "--config", config, *args]
+    assert json.loads(call(*active, status=1).stderr)["diagnostic"] == "missing-execution"
+    shadow = [part if part != "active" else "shadow" for part in active]
+    assert json.loads(call(*shadow, *live, status=1).stderr)["diagnostic"] == "unpaired-evidence"
+    assert (
+        json.loads(call(*active, *live, "--env", "CHANGED=1", status=1).stderr)["diagnostic"]
+        == "invocation-mismatch"
+    )
+    call(*active, *live)
+    zero = json.loads(receipt.read_bytes())
+    assert zero["mode"] == "active" and zero["exit_code"] == 0
+    assert zero["attempted"] == zero["reports"] == []
+    assert zero["snapshot_before"] == zero["snapshot_after"] == json.loads(warm.stdout)["snapshot"]
+    zero_report = call("report", "--strict", *active_report, "--markdown-summary", summary)
+    assert json.loads(zero_report.stdout)["diagnostics"] == []
+    assert "| Skipped by cache | 2 (100.0%) |" in summary.read_text(encoding="utf-8")
+    assert json.loads(call("record", *active_report).stdout)["recorded"] == 0
+
+    dirt = root / "late-change.txt"
+    dirt.write_text("untracked\n", encoding="utf-8")
+    assert json.loads(call(*active, *live, status=1).stderr)["diagnostic"] == "dirty-worktree"
+    git(root, "add", dirt.name)
+    commit(root)
+    assert json.loads(call(*active, *live, status=1).stderr)["diagnostic"] == "snapshot-mismatch"
 
 
 def test_observe_preserves_exit_code_and_distinguishes_dirty_or_stale_reports(

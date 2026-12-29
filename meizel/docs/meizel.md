@@ -236,14 +236,16 @@ add inputs with `--closures-file`; graph inputs remain part of the result.
 For shadow validation, run the complete inventory and use `test-cache report
 --strict`. For recording, supply the original plan and the run's JUnit or
 Vitest JSON report. A v2 receipt carries `plan_id`, `snapshot`,
-`invocation`, a non-empty `nonce`, `read_only`, `mode` (`selected` or
+`invocation`, a non-empty `nonce`, `read_only`, `mode` (`active` or
 `shadow`), the repository-relative `attempted` file list, the actual runner
 `exit_code`, and `reports` containing the SHA-256 digests of the raw report
 files in argument order. Set `completed_day` to the UTC calendar date
 (`YYYY-MM-DD`) when the runner completed. A missing, invalid, or future
 completion date invalidates the receipt. Use `run` from the plan as the
-expected selected inventory. For shadow or `FULL`, expect the plan's
-`inventory` when present and `collected` otherwise.
+expected inventory for active `SELECTED` runs. Cache hits may be absent from
+these reports. For shadow runs and `FULL` fallbacks, expect the plan's
+`inventory` when present and `collected` otherwise. Shadow verification audits
+each proposed skip by running the test again.
 
 Use `read_only: true` for a read-only checkout. For a writable checkout, set
 `read_only: false`, provide matching `snapshot_before` and `snapshot_after`
@@ -281,9 +283,13 @@ no pass. Other fully passing files in a valid batch can still be recorded.
 - `attest --plan PLAN --evidence SIDECAR --junit REPORT --nonce RUN --out RECEIPT`
   checks the pairs in argument order and writes a v2 receipt. Include all
   pytest shards. Use default shadow mode for a complete inventory and
-  `--mode active` for the selected files. Only use the receipt after a
-  successful attestation. `report` and `record` still verify the receipt and
-  reports before accepting results.
+  `--mode active` for the selected files. Pass selected test paths only to the
+  child command after `observe --`. Keep `--runner-arg` identical to the plan's
+  invocation. An active `SELECTED` plan with an empty run list needs no runner
+  or report. Omit both evidence flags and supply the same `--execution`, plus
+  any explicit `--config`, `--runner-arg` and `--env` used in the plan. The
+  attestation checks the live checkout and invocation before issuing the empty
+  receipt. `report` and `record` still verify the receipt and reports.
 - `report --markdown-summary FILE` replaces the file with the current summary.
   Estimated testcase seconds use JUnit `time` values unless `--durations`
   provides a separate time map. The estimate sums testcase durations and does

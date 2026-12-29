@@ -123,6 +123,10 @@ class CacheAttest:
     nonce: str
     mode: str
     out: str
+    config: str | None
+    runner_arg: Sequence[str]
+    execution: str | None
+    env: Sequence[str]
 
 
 @dataclass(frozen=True)
@@ -882,6 +886,43 @@ def _write_document(deps: CacheDeps, path: str, document: Mapping[str, object]) 
     deps.write(deps.base / path, json.dumps(document, sort_keys=True) + "\n")
 
 
+def _boundary_mismatch(value: object, plan: Mapping[str, object]) -> str | None:
+    if not is_mapping(value) or type(value.get("dirty")) is not bool:
+        return "invalid-evidence"
+    if value.get("dirty") is True:
+        return "dirty-worktree"
+    for field in ("snapshot", "invocation"):
+        if value.get(field) != plan[field]:
+            return f"{field}-mismatch"
+    return None
+
+
+def _verify_empty_run(
+    repo: CacheRepository, deps: CacheDeps, opts: CacheAttest, plan: dict[str, Any]
+) -> str | None:
+    if opts.mode != "active" or plan["decision"] != "SELECTED" or plan["run"]:
+        return "unpaired-evidence"
+    if opts.execution is None:
+        return "missing-execution"
+    try:
+        current = boundary(
+            repo,
+            deps,
+            CacheBoundary(
+                plan["runner"],
+                plan["package"],
+                opts.config,
+                plan["lane"],
+                opts.runner_arg,
+                opts.execution,
+                opts.env,
+            ),
+        )
+    except (MeizelError, OSError):
+        return "invalid-current-boundary"
+    return _boundary_mismatch(current, plan)
+
+
 def _attest(repo: CacheRepository, deps: CacheDeps, opts: CacheAttest) -> int:
     def reject(code: str, path: str) -> int:
         print(json.dumps({"diagnostic": code, "path": path}, sort_keys=True), file=sys.stderr)
@@ -891,10 +932,12 @@ def _attest(repo: CacheRepository, deps: CacheDeps, opts: CacheAttest) -> int:
         plan = _read_plan(deps, opts.plan)
     except MeizelError:
         return reject("invalid-plan", opts.plan)
-    if len(opts.evidence) != len(opts.junit) or not opts.evidence:
+    if len(opts.evidence) != len(opts.junit):
         return reject("unpaired-evidence", opts.plan)
     if not opts.nonce.strip():
         return reject("invalid-nonce", opts.plan)
+    if not opts.evidence and (error := _verify_empty_run(repo, deps, opts, plan)):
+        return reject(error, opts.plan)
     texts: list[str] = []
     digests: list[str] = []
     days: list[str] = []
@@ -914,14 +957,8 @@ def _attest(repo: CacheRepository, deps: CacheDeps, opts: CacheAttest) -> int:
         ):
             return reject("invalid-evidence", evidence)
         for edge in ("before", "after"):
-            value = observed.get(edge)
-            if not is_mapping(value) or type(value.get("dirty")) is not bool:
-                return reject("invalid-evidence", evidence)
-            if value.get("dirty") is True:
-                return reject("dirty-worktree", evidence)
-            for field in ("snapshot", "invocation"):
-                if value.get(field) != plan[field]:
-                    return reject(f"{field}-mismatch", evidence)
+            if error := _boundary_mismatch(observed.get(edge), plan):
+                return reject(error, evidence)
         try:
             text = deps.read_file(deps.base, junit)
         except (OSError, UnicodeError):
@@ -938,10 +975,9 @@ def _attest(repo: CacheRepository, deps: CacheDeps, opts: CacheAttest) -> int:
     parsed = parse_reports(repo.root, plan, "junit", texts)
     if errors := sorted(set(parsed.diagnostics) - {"runner-global-error"}):
         return reject(errors[0], opts.plan)
-    mode = "shadow" if opts.mode == "shadow" else "selected"
     expected = (
         plan.get("inventory", plan["collected"])
-        if mode == "shadow" or plan["decision"] == "FULL"
+        if opts.mode == "shadow" or plan["decision"] != "SELECTED"
         else plan["run"]
     )
     if set(expected) - parsed.outcomes.keys():
@@ -959,11 +995,11 @@ def _attest(repo: CacheRepository, deps: CacheDeps, opts: CacheAttest) -> int:
                 "snapshot": snapshot,
                 "invocation": plan["invocation"],
                 "nonce": opts.nonce,
-                "mode": mode,
+                "mode": opts.mode,
                 "attempted": sorted(parsed.outcomes),
                 "exit_code": exit_code,
                 "reports": digests,
-                "completed_day": max(days),
+                "completed_day": max(days, default=deps.today),
                 "read_only": False,
                 "snapshot_before": snapshot,
                 "snapshot_after": snapshot,
@@ -1111,21 +1147,41 @@ def _report(repo: CacheRepository, deps: CacheDeps, opts: CacheReport) -> int:
     }
     if opts.markdown_summary is not None:
         affected = len(plan["affected"])
-        hit_rate = 100.0 * len(skippable) / affected if affected else 0.0
+        skips = (
+            sum(path not in reports.outcomes for path in skippable)
+            if assessment.active
+            else len(skippable)
+        )
+        hit_rate = 100.0 * skips / affected if affected else 0.0
         lines = [
             f"### {plan['runner']} test cache",
+            "",
+            f"Mode: {'active' if assessment.active else 'shadow'}",
             "",
             "| Metric | Value |",
             "| --- | ---: |",
             f"| Planned files | {affected} |",
             f"| Eligible keys | {len(plan['keys'])} |",
-            f"| Skippable | {len(skippable)} ({hit_rate:.1f}%) |",
+            f"| {'Skipped by cache' if assessment.active else 'Would skip'} | {skips} ({hit_rate:.1f}%) |",
             f"| False positives | {len(failed)} |",
-            f"| Skippable files without a verdict | {len(not_run)} |",
-            f"| Unbounded | {len(plan['unbounded'])} |",
-            f"| Uncacheable | {len(plan['uncacheable'])} |",
-            f"| Estimated testcase seconds saved | {saved:.2f} |",
         ]
+        if assessment.active:
+            required = (
+                plan["run"]
+                if plan["decision"] == "SELECTED"
+                else plan.get("inventory", plan["collected"])
+            )
+            missing = sum(path not in reports.outcomes for path in required)
+            lines.append(f"| Required files missing from reports | {missing} |")
+        else:
+            lines.append(f"| Skippable files without a verdict | {len(not_run)} |")
+        lines.extend(
+            [
+                f"| Unbounded | {len(plan['unbounded'])} |",
+                f"| Uncacheable | {len(plan['uncacheable'])} |",
+                f"| Estimated testcase seconds saved | {saved:.2f} |",
+            ]
+        )
         if failed:
             lines.extend(["", "**Warning: skippable files failed.**", ""])
             lines.extend(f"- <code>{html.escape(test, quote=False)}</code>" for test in failed)

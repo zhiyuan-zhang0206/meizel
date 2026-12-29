@@ -21,6 +21,7 @@ pub(crate) struct RunAssessment<'a> {
     pub(crate) recordable: Vec<String>,
     pub(crate) strict_ok: bool,
     pub(crate) completed_day: Option<&'a str>,
+    pub(crate) active: bool,
 }
 
 fn outcome(verdicts: &BTreeSet<&str>) -> &'static str {
@@ -538,7 +539,7 @@ pub(crate) fn parse_reports(
 }
 
 struct ReceiptFields<'a> {
-    shadow: bool,
+    active: bool,
     attempted: BTreeSet<&'a str>,
     exit_code: i64,
     digests: Vec<&'a str>,
@@ -574,9 +575,10 @@ fn receipt_fields(receipt: &Value) -> Option<ReceiptFields<'_>> {
     {
         return None;
     }
-    let shadow = match receipt["mode"].as_str()? {
-        "selected" => false,
-        "shadow" => true,
+    let active = match receipt["mode"].as_str()? {
+        // Earlier v2 receipts used "selected" for an active execution.
+        "active" | "selected" => true,
+        "shadow" => false,
         _ => return None,
     };
     let paths = receipt["attempted"].as_array()?;
@@ -603,7 +605,7 @@ fn receipt_fields(receipt: &Value) -> Option<ReceiptFields<'_>> {
     let completed_day = receipt["completed_day"].as_str()?;
     date_to_jdn(completed_day)?;
     Some(ReceiptFields {
-        shadow,
+        active,
         attempted,
         exit_code: receipt["exit_code"].as_i64()?,
         digests,
@@ -621,6 +623,7 @@ pub(crate) fn evaluate_outcomes<'a>(
 ) -> RunAssessment<'a> {
     let mut diagnostics = parsed.diagnostics.clone();
     let mut completed_day = None;
+    let mut active = false;
     if current_snapshot.filter(|snapshot| !snapshot.is_empty()) != plan["snapshot"].as_str() {
         diagnostics.insert("snapshot-mismatch");
     }
@@ -633,6 +636,7 @@ pub(crate) fn evaluate_outcomes<'a>(
                 diagnostics.insert("invalid-receipt");
             }
             Some(fields) => {
+                active = fields.active;
                 completed_day = Some(fields.completed_day);
                 if date_to_jdn(today).is_none() {
                     diagnostics.insert("invalid-cache-day");
@@ -648,7 +652,7 @@ pub(crate) fn evaluate_outcomes<'a>(
                         diagnostics.insert(diagnostic);
                     }
                 }
-                let expected = string_set(if fields.shadow || plan["decision"] == "FULL" {
+                let expected = string_set(if !active || plan["decision"] != "SELECTED" {
                     plan.get("inventory").unwrap_or(&plan["collected"])
                 } else {
                     &plan["run"]
@@ -681,14 +685,15 @@ pub(crate) fn evaluate_outcomes<'a>(
     let can_record = diagnostics
         .iter()
         .all(|code| failed && matches!(*code, "test-failed" | "runner-report-unsuccessful"));
-    // Strict mode also audits the whole run and every proposed skip.
+    // Only shadow runs execute cache hits to audit their recorded passes.
     let strict_ok = diagnostics.is_empty()
-        && string_set(&plan["skippable"]).iter().all(|path| {
-            parsed
-                .outcomes
-                .get(*path)
-                .is_some_and(|outcome| outcome == "passed")
-        });
+        && (active
+            || string_set(&plan["skippable"]).iter().all(|path| {
+                parsed
+                    .outcomes
+                    .get(*path)
+                    .is_some_and(|outcome| outcome == "passed")
+            }));
     if parsed
         .outcomes
         .values()
@@ -713,6 +718,7 @@ pub(crate) fn evaluate_outcomes<'a>(
         diagnostics: diagnostics.into_iter().map(str::to_owned).collect(),
         recordable,
         strict_ok,
+        active,
     }
 }
 

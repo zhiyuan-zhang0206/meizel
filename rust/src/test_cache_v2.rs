@@ -15,7 +15,7 @@ use crate::cmd_tests::{
 use crate::scan_cache::ScanCacheContext;
 use crate::test_cache_observation::{dirty, write_artifact, write_document};
 use crate::test_dependencies::{PreparedRun, prepare_run, snapshot_digests};
-use crate::test_outcomes::{evaluate_outcomes, parse_reports};
+use crate::test_outcomes::{RunAssessment, evaluate_outcomes, parse_reports};
 use crate::universe::Universe;
 
 const SCHEMA: &str = "v2";
@@ -73,6 +73,14 @@ pub(crate) struct AttestOptions {
     mode: String,
     #[arg(long)]
     out: String,
+    #[arg(long)]
+    execution: Option<String>,
+    #[arg(long)]
+    config: Option<String>,
+    #[arg(long, allow_hyphen_values = true)]
+    runner_arg: Vec<String>,
+    #[arg(long)]
+    env: Vec<String>,
 }
 
 #[derive(clap::Args)]
@@ -146,7 +154,7 @@ pub(crate) fn run(
             &boundary(universe, base, options, cache)?,
             JsonFmt::Default,
         ),
-        TestCacheCmd::Attest(options) => Ok(attest(universe, base, options, today)),
+        TestCacheCmd::Attest(options) => Ok(attest(universe, base, options, today, cache)),
         TestCacheCmd::Execution(options) => generate_execution(universe, base, options),
         TestCacheCmd::Record {
             plan,
@@ -1158,11 +1166,51 @@ fn plan_run(
     response(0, &plan.finish(), JsonFmt::Pretty)
 }
 
+fn boundary_mismatch(value: &Value, plan: &Value) -> Option<&'static str> {
+    match value["dirty"].as_bool() {
+        None => Some("invalid-evidence"),
+        Some(true) => Some("dirty-worktree"),
+        Some(false) if value["snapshot"] != plan["snapshot"] => Some("snapshot-mismatch"),
+        Some(false) if value["invocation"] != plan["invocation"] => Some("invocation-mismatch"),
+        Some(false) => None,
+    }
+}
+
+fn verify_empty_run(
+    universe: &Universe,
+    base: &Path,
+    options: &AttestOptions,
+    plan: &Plan,
+    document: &Value,
+    cache: &ScanCacheContext,
+) -> Option<&'static str> {
+    if options.mode != "active" || plan.decision != "SELECTED" || !plan.run.is_empty() {
+        return Some("unpaired-evidence");
+    }
+    if options.execution.is_none() {
+        return Some("missing-execution");
+    }
+    let scope = BoundaryOptions {
+        runner: plan.runner.clone(),
+        package: Some(plan.package.clone()),
+        config: options.config.clone(),
+        lane: plan.lane.clone(),
+        runner_arg: options.runner_arg.clone(),
+        execution: options.execution.clone(),
+        env: options.env.clone(),
+    };
+    match boundary(universe, base, &scope, cache) {
+        Ok(current) => boundary_mismatch(&current, document),
+        Err(_) => Some("invalid-current-boundary"),
+    }
+}
+
 fn attest(
     universe: &Universe,
     base: &Path,
     options: &AttestOptions,
     today: &str,
+    cache: &ScanCacheContext,
 ) -> (i32, Vec<String>, Vec<String>) {
     let reject = |diagnostic: &str, path: &str| {
         (
@@ -1177,11 +1225,16 @@ fn attest(
     let Ok((plan, document)) = read_plan(base, &options.plan) else {
         return reject("invalid-plan", &options.plan);
     };
-    if options.evidence.is_empty() || options.evidence.len() != options.junit.len() {
+    if options.evidence.len() != options.junit.len() {
         return reject("unpaired-evidence", &options.plan);
     }
     if options.nonce.trim().is_empty() {
         return reject("invalid-nonce", &options.plan);
+    }
+    if options.evidence.is_empty()
+        && let Some(error) = verify_empty_run(universe, base, options, &plan, &document, cache)
+    {
+        return reject(error, &options.plan);
     }
     let mut texts = Vec::new();
     let mut digests = Vec::new();
@@ -1202,19 +1255,8 @@ fn attest(
             return reject("invalid-evidence", evidence);
         }
         for edge in ["before", "after"] {
-            let value = &observed[edge];
-            match value["dirty"].as_bool() {
-                None => return reject("invalid-evidence", evidence),
-                Some(true) => return reject("dirty-worktree", evidence),
-                Some(false) => {}
-            }
-            for (field, diagnostic) in [
-                ("snapshot", "snapshot-mismatch"),
-                ("invocation", "invocation-mismatch"),
-            ] {
-                if value[field] != document[field] {
-                    return reject(diagnostic, evidence);
-                }
+            if let Some(error) = boundary_mismatch(&observed[edge], &document) {
+                return reject(error, evidence);
             }
         }
         let Ok(text) = read_text_at(base, junit) else {
@@ -1245,7 +1287,7 @@ fn attest(
         return reject(code, &options.plan);
     }
     let shadow = options.mode == "shadow";
-    let expected = if shadow || plan.decision == "FULL" {
+    let expected = if shadow || plan.decision != "SELECTED" {
         plan.inventory.as_ref().unwrap_or(&plan.collected)
     } else {
         &plan.run
@@ -1259,9 +1301,12 @@ fn attest(
     if expected.len() != parsed.outcomes.len() {
         return reject("reported-unexpected-files", &options.plan);
     }
+    if day.is_empty() {
+        day = crate::actual_today_utc();
+    }
     let receipt = json!({
         "schema": SCHEMA, "plan_id": plan.plan_id, "snapshot": plan.snapshot, "invocation": plan.invocation,
-        "nonce": options.nonce, "mode": if shadow { "shadow" } else { "selected" },
+        "nonce": options.nonce, "mode": options.mode,
         "attempted": expected, "exit_code": exit_code, "reports": digests,
         "completed_day": day, "read_only": false, "snapshot_before": plan.snapshot,
         "snapshot_after": plan.snapshot, "dirty_before": false, "dirty_after": false,
@@ -1474,7 +1519,8 @@ fn outcomes_run(
                     saved_seconds,
                     &would_skip_failed,
                     &would_skip_not_run,
-                    &assessment.diagnostics,
+                    &reports.outcomes,
+                    &assessment,
                 )?;
             }
             response(
@@ -1501,25 +1547,58 @@ fn write_report_summary(
     saved: f64,
     failed: &[&String],
     not_run: &[&String],
-    diagnostics: &[String],
+    outcomes: &BTreeMap<String, String>,
+    assessment: &RunAssessment<'_>,
 ) -> Result<(), String> {
     let affected = plan.affected.len();
-    let skippable = plan.skippable.len();
+    let skips = if assessment.active {
+        plan.skippable
+            .iter()
+            .filter(|path| !outcomes.contains_key(*path))
+            .count()
+    } else {
+        plan.skippable.len()
+    };
     let hit_rate = if affected == 0 {
         0.0
     } else {
-        100.0 * skippable as f64 / affected as f64
+        100.0 * skips as f64 / affected as f64
+    };
+    let (mode, skip_metric, absent_metric, absent) = if assessment.active {
+        let required = if plan.decision == "SELECTED" {
+            &plan.run
+        } else {
+            plan.inventory.as_ref().unwrap_or(&plan.collected)
+        };
+        (
+            "active",
+            "Skipped by cache",
+            "Required files missing from reports",
+            required
+                .iter()
+                .filter(|path| !outcomes.contains_key(*path))
+                .count(),
+        )
+    } else {
+        (
+            "shadow",
+            "Would skip",
+            "Skippable files without a verdict",
+            not_run.len(),
+        )
     };
     let mut lines = vec![
         format!("### {} test cache", plan.runner),
+        String::new(),
+        format!("Mode: {mode}"),
         String::new(),
         "| Metric | Value |".to_owned(),
         "| --- | ---: |".to_owned(),
         format!("| Planned files | {affected} |"),
         format!("| Eligible keys | {} |", plan.keys.len()),
-        format!("| Skippable | {skippable} ({hit_rate:.1}%) |"),
+        format!("| {skip_metric} | {skips} ({hit_rate:.1}%) |"),
         format!("| False positives | {} |", failed.len()),
-        format!("| Skippable files without a verdict | {} |", not_run.len()),
+        format!("| {absent_metric} | {absent} |"),
         format!("| Unbounded | {} |", plan.unbounded.len()),
         format!("| Uncacheable | {} |", plan.uncacheable.len()),
         format!("| Estimated testcase seconds saved | {saved:.2} |"),
@@ -1539,10 +1618,10 @@ fn write_report_summary(
             )
         }));
     }
-    if !diagnostics.is_empty() {
+    if !assessment.diagnostics.is_empty() {
         lines.extend([
             String::new(),
-            format!("Diagnostics: {}", diagnostics.join(", ")),
+            format!("Diagnostics: {}", assessment.diagnostics.join(", ")),
         ]);
     }
     lines.push(String::new());

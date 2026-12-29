@@ -31,6 +31,7 @@ class RunAssessment:
     recordable: tuple[str, ...]
     strict_ok: bool
     completed_day: str | None
+    active: bool
 
 
 def _outcome(verdicts: set[str]) -> str:
@@ -353,7 +354,7 @@ def parse_reports(
 
 @dataclass(frozen=True, slots=True)
 class _ReceiptFields:
-    mode: str
+    active: bool
     attempted: set[str]
     exit_code: int
     digests: list[str]
@@ -393,7 +394,7 @@ def _receipt_fields(receipt: object) -> _ReceiptFields | None:
         or not _attested_snapshot(receipt)
         or ("report_root" in receipt and _report_root(receipt["report_root"]) is None)
         or completed_day is None
-        or mode not in ("selected", "shadow")
+        or mode not in ("active", "selected", "shadow")
         or not all(
             isinstance(receipt.get(key), str) for key in ("plan_id", "snapshot", "invocation")
         )
@@ -407,7 +408,8 @@ def _receipt_fields(receipt: object) -> _ReceiptFields | None:
         or len(set(digests)) != len(digests)
     ):
         return None
-    return _ReceiptFields(mode, set(attempted), code, digests, completed_day)
+    # Earlier v2 receipts used "selected" for an active execution.
+    return _ReceiptFields(mode != "shadow", set(attempted), code, digests, completed_day)
 
 
 def evaluate_outcomes(
@@ -418,9 +420,10 @@ def evaluate_outcomes(
     report_digests: Sequence[str],
     today: str,
 ) -> RunAssessment:
-    """Check evidence for atomic recording and for a strict shadow report."""
+    """Verify the files the runner was required to execute."""
     diagnostics = set(parsed.diagnostics)
     completed_day = None
+    active = False
     if not current_snapshot or plan["snapshot"] != current_snapshot:
         diagnostics.add("snapshot-mismatch")
     if receipt is None:
@@ -428,6 +431,7 @@ def evaluate_outcomes(
     elif not isinstance(receipt, dict) or (fields := _receipt_fields(receipt)) is None:
         diagnostics.add("invalid-receipt")
     else:
+        active = fields.active
         completed_day = fields.completed_day.isoformat()
         as_of = parse_utc_day(today)
         if as_of is None:
@@ -444,7 +448,7 @@ def evaluate_outcomes(
         expected = _planned_paths(
             plan,
             ("inventory" if "inventory" in plan else "collected")
-            if fields.mode == "shadow" or plan["decision"] == "FULL"
+            if not active or plan["decision"] != "SELECTED"
             else "run",
         )
         if fields.attempted != expected:
@@ -465,9 +469,10 @@ def evaluate_outcomes(
     # runner configured to return zero). Only that file loses its pass.
     informational = {"test-failed", "runner-report-unsuccessful"} if failed else set()
     can_record = not (diagnostics - informational)
-    # Strict mode also audits the whole run and every proposed skip.
-    strict_ok = not diagnostics and all(
-        parsed.outcomes.get(path) == "passed" for path in _planned_paths(plan, "skippable")
+    # Only shadow runs execute cache hits to audit their recorded passes.
+    strict_ok = not diagnostics and (
+        active
+        or all(parsed.outcomes.get(path) == "passed" for path in _planned_paths(plan, "skippable"))
     )
     if any(outcome in {"skipped", "partial"} for outcome in parsed.outcomes.values()):
         diagnostics.add("test-incomplete")
@@ -490,4 +495,5 @@ def evaluate_outcomes(
         recordable,
         strict_ok,
         completed_day if can_record else None,
+        active,
     )
