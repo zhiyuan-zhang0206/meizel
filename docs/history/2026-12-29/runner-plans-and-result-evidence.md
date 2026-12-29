@@ -38,3 +38,7 @@ original report cannot renew its lifetime.
 
 The [test input content and execution decision](test-input-content-and-execution.md)
 refines which properties a contract edge carries.
+
+The [runner batch decision](runner-batches-and-writable-checkouts.md) refines
+how complete batches earn file passes and how the host proves snapshot identity
+in a writable checkout.

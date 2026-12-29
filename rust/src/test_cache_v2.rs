@@ -159,6 +159,8 @@ struct Plan {
     decision: String,
     affected: Vec<String>,
     collected: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    inventory: Option<Vec<String>>,
     keys: BTreeMap<String, String>,
     skippable: Vec<String>,
     run: Vec<String>,
@@ -251,6 +253,10 @@ fn is_partition(plan: &Plan) -> bool {
     run.is_disjoint(&skipped)
         && run.union(&skipped).copied().eq(affected.iter().copied())
         && affected.is_subset(&collected)
+        && plan.inventory.as_ref().is_none_or(|files| {
+            let inventory: BTreeSet<_> = files.iter().collect();
+            is_path_list(files) && affected.is_subset(&inventory) && inventory.is_subset(&collected)
+        })
         && skipped.iter().all(|path| plan.keys.contains_key(*path))
         && plan.keys.iter().all(|(path, key)| {
             is_digest(key)
@@ -271,6 +277,7 @@ fn read_plan(base: &Path, path: &str) -> Result<(Plan, Value), String> {
         || !matches!(plan.lane.as_str(), "static" | "native" | "all")
         || !is_scope(&plan.package)
         || document.get("config").is_none()
+        || (document.get("inventory").is_some() && plan.inventory.is_none())
         || plan.config.as_deref().is_some_and(|path| !is_path(path))
         || !is_digest(&plan.snapshot)
         || !is_digest(&plan.invocation)
@@ -337,6 +344,10 @@ impl RunnerArgs {
             normalized: Vec::new(),
             supported: true,
         };
+        if runner == "pytest" {
+            parsed.supported = normalize_pytest(args, &mut parsed.normalized);
+            return parsed;
+        }
         let mut options = BTreeSet::new();
         let mut runs = 0;
         let mut rest = args.iter().peekable();
@@ -344,19 +355,12 @@ impl RunnerArgs {
             let (flag, inline) = arg
                 .split_once('=')
                 .map_or((arg.as_str(), None), |(flag, value)| (flag, Some(value)));
-            let expects_value = match runner {
-                "vitest" => matches!(flag, "--config" | "--pool" | "--environment" | "--isolate"),
-                _ => matches!(
-                    flag,
-                    "--color"
-                        | "--tb"
-                        | "--durations"
-                        | "--durations-min"
-                        | "--junitxml"
-                        | "--junit-xml"
-                        | "-o"
-                ),
-            };
+            let report_option = matches!(
+                flag,
+                "--reporter" | "--outputFile" | "--outputFile.json" | "--outputFile.junit"
+            );
+            let expects_value = report_option
+                || matches!(flag, "--config" | "--pool" | "--environment" | "--isolate");
             let value = inline.or_else(|| {
                 if expects_value && rest.peek().is_some_and(|next| !next.starts_with('-')) {
                     rest.next().map(String::as_str)
@@ -364,48 +368,53 @@ impl RunnerArgs {
                     None
                 }
             });
-            let accepted = if runner == "vitest" {
-                match (flag, value) {
-                    ("run" | "--run", None) => {
-                        runs += 1;
-                        true
-                    }
-                    ("--config", Some(path)) if !path.is_empty() => {
-                        let first_config = parsed.config.is_none();
-                        if first_config {
-                            parsed.config = Some(path.to_string());
-                            parsed.normalized.push("--config".to_string());
-                        }
-                        first_config
-                    }
-                    ("--pool", Some("forks" | "threads"))
-                    | ("--environment", Some("node" | "jsdom" | "happy-dom"))
-                    | ("--isolate", Some("true"))
-                        if options.insert(flag) =>
-                    {
-                        parsed.normalized.push(format!("{flag}={}", value.unwrap()));
-                        true
-                    }
-                    _ => false,
+            let accepted = match (flag, value) {
+                // Vitest loads other reporter names as executable modules.
+                ("--reporter", value) => matches!(
+                    value,
+                    Some(
+                        "agent"
+                            | "blob"
+                            | "default"
+                            | "dot"
+                            | "github-actions"
+                            | "hanging-process"
+                            | "json"
+                            | "junit"
+                            | "minimal"
+                            | "tap"
+                            | "tap-flat"
+                            | "tree"
+                            | "verbose"
+                    )
+                ),
+                (_, Some(value)) if report_option => !value.is_empty(),
+                ("run" | "--run", None) => {
+                    runs += 1;
+                    true
                 }
-            } else {
-                match (flag, value) {
-                    ("-o", Some("junit_family=xunit1" | "junit_family=xunit2")) => true,
-                    (
-                        "--color" | "--tb" | "--durations" | "--durations-min" | "--junitxml"
-                        | "--junit-xml",
-                        Some(value),
-                    ) => !value.is_empty(),
-                    (flag, None) => pytest_verbosity(flag),
-                    _ => false,
+                ("--config", Some(path)) if !path.is_empty() => {
+                    let first_config = parsed.config.is_none();
+                    if first_config {
+                        parsed.config = Some(path.to_string());
+                        parsed.normalized.push("--config".to_string());
+                    }
+                    first_config
                 }
+                ("--pool", Some("forks" | "threads"))
+                | ("--environment", Some("node" | "jsdom" | "happy-dom"))
+                | ("--isolate", Some("true"))
+                    if options.insert(flag) =>
+                {
+                    parsed.normalized.push(format!("{flag}={}", value.unwrap()));
+                    true
+                }
+                _ => false,
             };
             parsed.supported &= accepted;
         }
-        if runner == "vitest" {
-            parsed.supported &= runs == 1;
-            parsed.normalized.insert(0, "run".to_string());
-        }
+        parsed.supported &= runs == 1;
+        parsed.normalized.insert(0, "run".to_string());
         if !parsed.supported {
             parsed.normalized = args.to_vec();
         }
@@ -428,8 +437,106 @@ impl RunnerArgs {
     }
 }
 
+fn normalize_pytest(args: &[String], kept: &mut Vec<String>) -> bool {
+    let mut rest = args.iter();
+    let mut positional = false;
+    while let Some(arg) = rest.next() {
+        let (flag, inline) = arg
+            .split_once('=')
+            .map_or((arg.as_str(), None), |(flag, value)| (flag, Some(value)));
+        if positional {
+            if arg.contains("::") {
+                return false;
+            }
+        } else if arg == "--" {
+            positional = true;
+        } else if matches!(
+            flag,
+            "--keyword"
+                | "--lf"
+                | "--last-failed"
+                | "--ff"
+                | "--failed-first"
+                | "--sw"
+                | "--stepwise"
+                | "--sw-skip"
+                | "--stepwise-skip"
+                | "-x"
+                | "--exitfirst"
+                | "--maxfail"
+                | "--collect-only"
+                | "--collectonly"
+                | "--co"
+                | "--pdb"
+                | "--deselect"
+                | "--pyargs"
+        ) || flag
+            .strip_prefix('-')
+            .is_some_and(|short| short.trim_start_matches(['q', 'v']).starts_with(['k', 'x']))
+        {
+            return false;
+        } else if matches!(
+            flag,
+            "--color"
+                | "--tb"
+                | "--durations"
+                | "--durations-min"
+                | "-n"
+                | "--numprocesses"
+                | "--dist"
+                | "--splits"
+                | "--splitting-algorithm"
+                | "--group"
+                | "--junitxml"
+                | "--junit-xml"
+        ) {
+            let value = inline.or_else(|| {
+                rest.next()
+                    .map(String::as_str)
+                    .filter(|value| !value.starts_with('-'))
+            });
+            if value.is_none_or(str::is_empty) {
+                return false;
+            }
+            continue;
+        } else if pytest_verbosity(arg)
+            || arg.strip_prefix("-n").is_some_and(|value| {
+                matches!(value, "auto" | "logical")
+                    || (!value.is_empty() && value.bytes().all(|c| c.is_ascii_digit()))
+            })
+        {
+            continue;
+        } else if matches!(
+            flag,
+            "-W" | "-m"
+                | "-o"
+                | "-p"
+                | "-c"
+                | "--override-ini"
+                | "--rootdir"
+                | "--confcutdir"
+                | "--import-mode"
+                | "--ignore"
+                | "--ignore-glob"
+        ) {
+            kept.push(arg.clone());
+            if inline.is_none() {
+                let Some(value) = rest.next().filter(|value| !value.starts_with('-')) else {
+                    return false;
+                };
+                kept.push(value.clone());
+            }
+            continue;
+        } else if !arg.starts_with('-') && arg.contains("::") {
+            return false;
+        }
+        kept.push(arg.clone());
+    }
+    true
+}
+
 fn pytest_verbosity(flag: &str) -> bool {
-    if matches!(flag, "--quiet" | "--verbose") {
+    if matches!(flag, "--quiet" | "--verbose" | "--no-header") {
         return true;
     }
     let Some(flags) = flag.strip_prefix('-') else {
@@ -547,7 +654,11 @@ fn execution_evidence(
             .runtime
             .values()
             .any(|version| version.trim().is_empty())
-        || (plan.runner == "vitest" && evidence.runtime["vitest"].split('.').next() != Some("5"))
+        || (plan.runner == "vitest"
+            && !matches!(
+                evidence.runtime["vitest"].split('.').next(),
+                Some("4" | "5")
+            ))
         || evidence
             .environment
             .keys()
@@ -571,8 +682,9 @@ fn inventory_evidence(
     base: &Path,
     path: Option<&str>,
     plan: &Plan,
+    lane_inventory: &[String],
     profile: Option<&str>,
-) -> Result<(), &'static str> {
+) -> Result<Option<Vec<String>>, &'static str> {
     let path = path.ok_or("missing-inventory")?;
     let invalid = "invalid-inventory";
     let doc = read_json_at(base, path).map_err(|_| invalid)?;
@@ -596,11 +708,11 @@ fn inventory_evidence(
         || inventory.package != plan.package
         || inventory.config != plan.config
         || profile.is_some_and(|name| inventory.profile != name)
-        || inventory.files != plan.collected
+        || (inventory.files != plan.collected && inventory.files != lane_inventory)
     {
         return Err("inventory-mismatch");
     }
-    Ok(())
+    Ok((inventory.files != plan.collected).then_some(inventory.files))
 }
 
 fn in_lane(lane: &str, native: bool) -> bool {
@@ -706,14 +818,14 @@ fn plan_run(universe: &Universe, base: &Path, options: &PlanOptions, today: &str
     )?;
     args.bind_config(graph.config.as_deref());
     let collected: Vec<String> = graph.tests.keys().cloned().collect();
+    let lane_inventory: Vec<String> = graph
+        .tests
+        .iter()
+        .filter(|(_, native)| in_lane(&options.lane, native.is_some()))
+        .map(|(test, _)| test.clone())
+        .collect();
     let candidates: BTreeSet<String> = match options.tests_file.as_deref() {
-        None => graph
-            .tests
-            .iter()
-            .filter_map(|(test, native)| {
-                in_lane(&options.lane, native.is_some()).then_some(test.clone())
-            })
-            .collect(),
+        None => lane_inventory.iter().cloned().collect(),
         Some(path) => {
             let tests: BTreeSet<String> = read_lines(base, path)?.into_iter().collect();
             if let Some(test) = tests.iter().find(|test| {
@@ -744,6 +856,7 @@ fn plan_run(universe: &Universe, base: &Path, options: &PlanOptions, today: &str
         decision: "FULL".to_string(),
         affected: candidates.into_iter().collect(),
         collected,
+        inventory: None,
         keys: BTreeMap::new(),
         skippable: Vec::new(),
         run: Vec::new(),
@@ -783,8 +896,15 @@ fn plan_run(universe: &Universe, base: &Path, options: &PlanOptions, today: &str
     let profile = execution
         .as_ref()
         .map(|execution| execution.profile.as_str());
-    if let Err(reason) = inventory_evidence(base, options.inventory.as_deref(), &plan, profile) {
-        plan.reason(reason, ".");
+    match inventory_evidence(
+        base,
+        options.inventory.as_deref(),
+        &plan,
+        &lane_inventory,
+        profile,
+    ) {
+        Ok(inventory) => plan.inventory = inventory,
+        Err(reason) => plan.reason(reason, "."),
     }
     let mut environment = execution
         .as_ref()
@@ -924,8 +1044,8 @@ fn outcomes_run(
         .iter()
         .map(|text| sha256_hex(text.as_bytes()))
         .collect();
-    let reports = parse_reports(&universe.root, &document, format, &texts);
     let receipt = receipt.map(|path| read_json_at(base, path).unwrap_or_else(|_| json!({})));
+    let reports = parse_reports(&universe.root, &document, format, &texts, receipt.as_ref());
     let current = snapshot_digests(universe)
         .ok()
         .map(|digests| snapshot(&digests));

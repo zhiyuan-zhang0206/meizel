@@ -172,11 +172,65 @@ def test_the_environment_the_arguments_and_the_lane_are_part_of_the_key(
     assert isinstance(base, dict)
     other = cached(root, capsys, "plan", "--env", "IMAGE=b")["keys"]
     assert other["pkg/tests/test_calc.py"] != base["pkg/tests/test_calc.py"]
-    filtered = cached(root, capsys, "plan", "--pytest-arg=-m", "--pytest-arg=slow")
-    assert filtered["decision"] == "FULL"
-    assert filtered["keys"] == {}
-    same = cached(root, capsys, "plan", "--pytest-arg=-q")
-    assert same["keys"]["pkg/tests/test_calc.py"] == base["pkg/tests/test_calc.py"]
+    behavior = (
+        "--pytest-arg=--test-environment=static",
+        "--pytest-arg=-W",
+        "--pytest-arg=error::pytest.PytestUnhandledThreadExceptionWarning",
+        "--pytest-arg=-m",
+        "--pytest-arg=slow",
+        "--pytest-arg=-o",
+        "--pytest-arg=junit_family=xunit1",
+    )
+    configured = cached(root, capsys, "plan", *behavior)
+    assert configured["decision"] == "SELECTED"
+    assert configured["keys"]["pkg/tests/test_calc.py"] != base["pkg/tests/test_calc.py"]
+    different_order = cached(root, capsys, "plan", *behavior[3:], *behavior[:3])
+    assert different_order["invocation"] != configured["invocation"]
+    scheduled = cached(
+        root,
+        capsys,
+        "plan",
+        "--pytest-arg=-q",
+        "--pytest-arg=-n4",
+        "--pytest-arg=--dist=loadfile",
+        *behavior,
+        "--pytest-arg=--splits",
+        "--pytest-arg=5",
+        "--pytest-arg=--group=2",
+        "--pytest-arg=--splitting-algorithm",
+        "--pytest-arg=least_duration",
+        "--pytest-arg=--junit-xml",
+        "--pytest-arg=report.xml",
+        "--pytest-arg=--tb=line",
+        "--pytest-arg=--no-header",
+    )
+    assert scheduled == configured
+
+
+@pytest.mark.parametrize(
+    "flag",
+    (
+        "-kslow",
+        "-k",
+        "-qx",
+        "--lf",
+        "--ff",
+        "--sw",
+        "--stepwise",
+        "-x",
+        "--maxfail=2",
+        "--collect-only",
+        "--pdb",
+        "tests/test_scratch.py::test_scratch",
+    ),
+)
+def test_pytest_partial_modes_cannot_issue_keys(
+    make_repo: RepoFactory, capsys: pytest.CaptureFixture[str], flag: str
+) -> None:
+    plan = cached(make_repo(SOURCES), capsys, "plan", f"--pytest-arg={flag}")
+    assert plan["decision"] == "FULL"
+    assert plan["keys"] == {}
+    assert {"code": "unsupported-runner-args", "path": ".", "scope": "."} in plan["reasons"]
 
 
 def test_only_a_pass_is_recorded_and_a_recorded_pass_skips_until_something_changes(
@@ -329,6 +383,32 @@ def test_a_test_in_the_native_lane_is_never_cached(
     assert "tests/test_db.py" not in plan["keys"]  # type: ignore[operator]
     native = cached(root, capsys, "plan", "--lane", "native")
     assert native["uncacheable"] == {"tests/test_db.py": "native-lane:fixture:db_url"}
+
+
+@pytest.mark.parametrize("lane", ("static", "native"))
+def test_lane_inventory_accepts_exact_lane_or_full_collection(
+    lane: str, make_repo: RepoFactory, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    root = make_repo(SOURCES)
+    full = cached(root, capsys, "plan", "--lane", lane)
+    assert full["decision"] == "SELECTED"
+    assert "inventory" not in full
+    assert set(full["affected"]) < set(full["collected"])
+
+    def plan_with(files: list[str]) -> dict:
+        evidence = plan_evidence(tmp_path, "pytest", ".", "pyproject.toml", files, ["uv.lock"])
+        assert main(["--repo", str(root), "test-cache", "plan", "--lane", lane, *evidence]) == 0
+        return json.loads(capsys.readouterr().out)
+
+    lane_plan = plan_with(full["affected"])
+    assert lane_plan["decision"] == "SELECTED"
+    assert lane_plan["inventory"] == full["affected"]
+    assert lane_plan["keys"] == full["keys"]
+    assert lane_plan["collected"] == full["collected"]
+    rejected = plan_with(full["affected"][:-1])
+    assert rejected["decision"] == "FULL"
+    assert rejected["keys"] == {}
+    assert {"code": "inventory-mismatch", "path": ".", "scope": "."} in rejected["reasons"]
 
 
 def test_host_environment_uses_os_name_without_kernel_release() -> None:

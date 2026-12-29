@@ -1,4 +1,4 @@
-//! Read runner evidence and authorize an all-or-nothing v2 pass batch.
+//! Validate runner evidence and determine which files earned reusable passes.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path};
@@ -46,7 +46,9 @@ impl ReportReader<'_> {
     fn put(&mut self, path: String, verdict: &str) {
         let verdict = if let Some(previous) = self.report.outcomes.get(&path) {
             let combined = outcome(&BTreeSet::from([previous.as_str(), verdict]));
-            self.diagnostic("duplicate-report-file");
+            if self.pytest_modules.is_none() {
+                self.diagnostic("duplicate-report-file");
+            }
             combined
         } else {
             verdict
@@ -65,7 +67,10 @@ impl ReportReader<'_> {
         };
         let path = Path::new(raw);
         // A symlink followed by '..' cannot be safely simplified to a tracked path.
-        if raw.contains('\0') || path.components().any(|part| part == Component::ParentDir) {
+        if raw.contains(['\0', '\\'])
+            || raw.starts_with("//")
+            || path.components().any(|part| part == Component::ParentDir)
+        {
             self.diagnostic("outside-report-file");
             return None;
         }
@@ -189,14 +194,12 @@ fn vitest_json(reader: &mut ReportReader<'_>, text: &str) -> Option<()> {
         let name = suite.get("name")?.as_str()?;
         let status = suite.get("status")?.as_str()?;
         let assertions = suite.get("assertionResults")?.as_array()?;
-        if !matches!(status, "passed" | "failed") {
-            return None;
-        }
-        let mut verdicts = BTreeSet::new();
-        if status == "failed" || truthy(&suite["message"]) {
-            verdicts.insert("failed");
-        }
-        let mut names = BTreeSet::new();
+        let mut verdicts = match status {
+            "passed" | "failed" => BTreeSet::new(),
+            "skipped" | "pending" | "todo" | "disabled" => BTreeSet::from(["skipped"]),
+            _ => return None,
+        };
+        let file_error = truthy(&suite["message"]);
         for assertion in assertions {
             let verdict = assertion.get("status")?.as_str()?;
             total += 1;
@@ -212,16 +215,21 @@ fn vitest_json(reader: &mut ReportReader<'_>, text: &str) -> Option<()> {
                 "skipped" | "pending" | "todo" | "disabled" => "skipped",
                 _ => return None,
             };
-            if let Some(name) = assertion.get("fullName").filter(|name| !name.is_null())
-                && !names.insert(name.as_str()?)
-            {
-                reader.diagnostic("duplicate-report-case");
+            if let Some(name) = assertion.get("fullName").filter(|name| !name.is_null()) {
+                name.as_str()?;
             }
             verdicts.insert(if truthy(&assertion["failureMessages"]) {
                 "failed"
             } else {
                 mapped
             });
+        }
+        // Vitest reports file-level errors separately from failed assertions.
+        if file_error || (status == "failed" && !verdicts.contains("failed")) {
+            reader.diagnostic("runner-global-error");
+        }
+        if status == "failed" || file_error {
+            verdicts.insert("failed");
         }
         if let Some(path) = reader.report_path(Some(name)) {
             reader.put(path, outcome(&verdicts));
@@ -362,6 +370,16 @@ fn junit_contents<'a>(
     Some(children)
 }
 
+fn is_pytest_setup_error(message: &str) -> bool {
+    [
+        "failed on setup",
+        "failed on teardown",
+        "collection failure",
+    ]
+    .iter()
+    .any(|prefix| message.starts_with(prefix))
+}
+
 fn junit(reader: &mut ReportReader<'_>, text: &str) -> Option<()> {
     let report = xml_root(text)?;
     let suites = match report.tag.as_str() {
@@ -378,17 +396,31 @@ fn junit(reader: &mut ReportReader<'_>, text: &str) -> Option<()> {
             reader.diagnostic("runner-global-error");
         }
         let cases = junit_contents(reader, suite, "testcase")?;
-        if vitest && cases.is_empty() {
-            reader.diagnostic("empty-report-suite");
+        if vitest && cases.is_empty() && !unhandled {
+            if let Some(path) = reader.report_path(
+                suite
+                    .attr("file")
+                    .filter(|path| !path.is_empty())
+                    .or_else(|| suite.attr("name")),
+            ) {
+                reader.put(path, "skipped");
+            } else {
+                reader.diagnostic("empty-report-suite");
+            }
         }
         all_cases.extend(cases.iter().copied());
         let mut verdicts = BTreeMap::<String, BTreeSet<&str>>::new();
-        let mut identities = BTreeSet::new();
         for case in &cases {
             let mut verdict = "passed";
             for child in &case.children {
                 match child.tag.as_str() {
-                    "failure" | "error" => verdict = "failed",
+                    "failure" => verdict = "failed",
+                    "error" => {
+                        verdict = "failed";
+                        if child.attr("message").is_some_and(is_pytest_setup_error) {
+                            reader.diagnostic("runner-global-error");
+                        }
+                    }
                     "skipped" if verdict != "failed" => verdict = "skipped",
                     "skipped" | "properties" | "system-out" | "system-err" => {}
                     _ => return None,
@@ -404,15 +436,7 @@ fn junit(reader: &mut ReportReader<'_>, text: &str) -> Option<()> {
                 }
                 continue;
             };
-            let name = case.attr("name")?;
-            let identity = (
-                path.clone(),
-                case.attr("classname").unwrap_or_default(),
-                name,
-            );
-            if !identities.insert(identity) {
-                reader.diagnostic("duplicate-report-case");
-            }
+            case.attr("name")?;
             verdicts.entry(path).or_default().insert(verdict);
         }
         if unhandled {
@@ -445,12 +469,35 @@ fn string_set(value: &Value) -> BTreeSet<&str> {
         .collect()
 }
 
+fn report_root(value: &Value) -> Option<&Path> {
+    let raw = value.as_str()?;
+    let path = Path::new(raw);
+    (path.is_absolute()
+        && !raw.contains(['\0', '\\'])
+        && !raw.starts_with("//")
+        && !path.components().any(|part| part == Component::ParentDir))
+    .then_some(path)
+}
+
 pub(crate) fn parse_reports(
     root: &Path,
     plan: &Value,
     report_format: &str,
     texts: &[String],
+    receipt: Option<&Value>,
 ) -> ParsedReports {
+    let root = match receipt.and_then(|receipt| receipt.get("report_root")) {
+        Some(value) if report_format == "vitest-json" => {
+            let Some(root) = report_root(value) else {
+                return ParsedReports {
+                    diagnostics: BTreeSet::from(["invalid-report-root"]),
+                    ..ParsedReports::default()
+                };
+            };
+            root
+        }
+        _ => root,
+    };
     let package = Path::new(plan["package"].as_str().expect("validated package"));
     let known = string_set(&plan["collected"]);
     let is_pytest = plan["runner"] == "pytest";
@@ -485,9 +532,28 @@ struct ReceiptFields<'a> {
     completed_day: &'a str,
 }
 
+fn attested_snapshot(receipt: &Value) -> bool {
+    let Some(read_only) = receipt["read_only"].as_bool() else {
+        return false;
+    };
+    ["snapshot_before", "snapshot_after"].iter().all(|field| {
+        receipt
+            .get(*field)
+            .map_or(read_only, |value| value == &receipt["snapshot"])
+    }) && receipt
+        .get("dirty_before")
+        .is_none_or(|dirty| dirty == false)
+        && receipt
+            .get("dirty_after")
+            .map_or(read_only, |dirty| dirty == false)
+}
+
 fn receipt_fields(receipt: &Value) -> Option<ReceiptFields<'_>> {
     if receipt["schema"] != "v2"
-        || receipt["read_only"] != true
+        || !attested_snapshot(receipt)
+        || receipt
+            .get("report_root")
+            .is_some_and(|value| report_root(value).is_none())
         || receipt["nonce"].as_str()?.trim().is_empty()
         || !["plan_id", "snapshot", "invocation"]
             .iter()
@@ -570,7 +636,7 @@ pub(crate) fn evaluate_outcomes<'a>(
                     }
                 }
                 let expected = string_set(if fields.shadow || plan["decision"] == "FULL" {
-                    &plan["collected"]
+                    plan.get("inventory").unwrap_or(&plan["collected"])
                 } else {
                     &plan["run"]
                 });
@@ -594,10 +660,15 @@ pub(crate) fn evaluate_outcomes<'a>(
         },
     }
 
-    if parsed.outcomes.values().any(|outcome| outcome == "failed") {
+    let failed = parsed.outcomes.values().any(|outcome| outcome == "failed");
+    if failed {
         diagnostics.insert("test-failed");
     }
-    // Strict mode audits planned skips. Recording requires every reported file to pass.
+    // A failed case in an otherwise valid zero-exit batch only invalidates its file.
+    let can_record = diagnostics
+        .iter()
+        .all(|code| failed && matches!(*code, "test-failed" | "runner-report-unsuccessful"));
+    // Strict mode also audits the whole run and every proposed skip.
     let strict_ok = diagnostics.is_empty()
         && string_set(&plan["skippable"]).iter().all(|path| {
             parsed
@@ -612,7 +683,7 @@ pub(crate) fn evaluate_outcomes<'a>(
     {
         diagnostics.insert("test-incomplete");
     }
-    let recordable = if diagnostics.is_empty() {
+    let recordable = if can_record {
         parsed
             .outcomes
             .iter()
@@ -625,7 +696,7 @@ pub(crate) fn evaluate_outcomes<'a>(
         Vec::new()
     };
     RunAssessment {
-        completed_day: completed_day.filter(|_| diagnostics.is_empty()),
+        completed_day: completed_day.filter(|_| can_record),
         diagnostics: diagnostics.into_iter().map(str::to_owned).collect(),
         recordable,
         strict_ok,
@@ -690,6 +761,7 @@ mod tests {
                 &plan,
                 case["format"].as_str().expect("report format"),
                 &texts,
+                receipt.as_ref(),
             );
             let today = fixture["today"].as_str().expect("fixture UTC date");
             let assessment =
@@ -697,7 +769,11 @@ mod tests {
             let completed_day = receipt
                 .as_ref()
                 .and_then(|receipt| receipt["completed_day"].as_str())
-                .filter(|_| case["diagnostics"].as_array().unwrap().is_empty());
+                .filter(|_| {
+                    case["valid_batch"]
+                        .as_bool()
+                        .unwrap_or_else(|| case["diagnostics"].as_array().unwrap().is_empty())
+                });
             assert_eq!(
                 assessment.completed_day, completed_day,
                 "{name}: completed day"

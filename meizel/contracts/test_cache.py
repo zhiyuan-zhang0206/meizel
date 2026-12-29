@@ -161,17 +161,87 @@ _PLAN_FIELDS = frozenset(
         "plan_id",
     }
 )
-_PYTEST_REPORT_OPTIONS = frozenset(
+_PYTEST_SCHEDULE_AND_REPORT_OPTIONS = frozenset(
     {
         "--color",
         "--tb",
         "--durations",
         "--durations-min",
         "--junitxml",
+        "-n",
+        "--numprocesses",
+        "--dist",
+        "--splits",
+        "--group",
+        "--splitting-algorithm",
         "--junit-xml",
     }
 )
 _PYTEST_VERBOSITY = re.compile(r"-(?:q+|v+|r[A-Za-z]+)")
+_PYTEST_PARTIAL_OPTIONS = frozenset(
+    {
+        "--keyword",
+        "--lf",
+        "--last-failed",
+        "--ff",
+        "--failed-first",
+        "--sw",
+        "--stepwise",
+        "--sw-skip",
+        "--stepwise-skip",
+        "-x",
+        "--exitfirst",
+        "--maxfail",
+        "--collect-only",
+        "--collectonly",
+        "--co",
+        "--pdb",
+        "--deselect",
+        "--pyargs",
+    }
+)
+_PYTEST_BEHAVIOR_VALUES = frozenset(
+    {
+        "-W",
+        "-m",
+        "-o",
+        "-p",
+        "-c",
+        "--override-ini",
+        "--rootdir",
+        "--confcutdir",
+        "--import-mode",
+        "--ignore",
+        "--ignore-glob",
+    }
+)
+_PYTEST_INLINE_WORKERS = re.compile(r"-n(?:[0-9]+|auto|logical)")
+# Vitest loads other reporter names as executable modules.
+_VITEST_BUILTIN_REPORTERS = frozenset(
+    {
+        "agent",
+        "blob",
+        "default",
+        "dot",
+        "github-actions",
+        "hanging-process",
+        "json",
+        "junit",
+        "minimal",
+        "tap",
+        "tap-flat",
+        "tree",
+        "verbose",
+    }
+)
+_VITEST_REPORT_OPTIONS = frozenset(
+    {
+        "--reporter",
+        "--outputFile",
+        "--outputFile.json",
+        "--outputFile.junit",
+    }
+)
 _VITEST_OPTIONS: Mapping[str, frozenset[str]] = {
     "--pool": frozenset({"forks", "threads"}),
     "--environment": frozenset({"node", "jsdom", "happy-dom"}),
@@ -257,15 +327,58 @@ class _RunnerArgs:
     normalized: list[str] | None
 
 
+def _pytest_args(args: Sequence[str]) -> _RunnerArgs:
+    kept: list[str] = []
+    index = 0
+    positional = False
+    while index < len(args):
+        arg = args[index]
+        index += 1
+        flag, sep, inline = arg.partition("=")
+        if positional:
+            if "::" in arg:
+                return _RunnerArgs(None, None)
+        elif arg == "--":
+            positional = True
+        elif flag in _PYTEST_PARTIAL_OPTIONS or (
+            flag.startswith("-") and flag[1:].lstrip("qv").startswith(("k", "x"))
+        ):
+            return _RunnerArgs(None, None)
+        elif flag in _PYTEST_SCHEDULE_AND_REPORT_OPTIONS:
+            value = inline if sep else args[index] if index < len(args) else ""
+            if not value or (not sep and value.startswith("-")):
+                return _RunnerArgs(None, None)
+            index += not sep
+            continue
+        elif (
+            arg in {"--quiet", "--verbose", "--no-header"}
+            or _PYTEST_VERBOSITY.fullmatch(arg)
+            or _PYTEST_INLINE_WORKERS.fullmatch(arg)
+        ):
+            continue
+        elif flag in _PYTEST_BEHAVIOR_VALUES:
+            kept.append(arg)
+            if not sep:
+                if index == len(args) or args[index].startswith("-"):
+                    return _RunnerArgs(None, None)
+                kept.append(args[index])
+                index += 1
+            continue
+        elif not arg.startswith("-") and "::" in arg:
+            return _RunnerArgs(None, None)
+        kept.append(arg)
+    return _RunnerArgs(None, kept)
+
+
 def _runner_args(runner: str, args: Sequence[str]) -> _RunnerArgs:
+    if runner == "pytest":
+        return _pytest_args(args)
     config = None
     normalized: list[str] = []
     seen: set[str] = set()
     supported = True
     runs = 0
-    value_options = (
-        {"--config", *_VITEST_OPTIONS} if runner == "vitest" else {"-o", *_PYTEST_REPORT_OPTIONS}
-    )
+    value_options = {"--config", *_VITEST_OPTIONS, *_VITEST_REPORT_OPTIONS}
     index = 0
     while index < len(args):
         flag, separator, inline = args[index].partition("=")
@@ -279,18 +392,10 @@ def _runner_args(runner: str, args: Sequence[str]) -> _RunnerArgs:
         ):
             value = args[index]
             index += 1
-        if runner == "pytest":
-            allowed = (
-                (
-                    value is None
-                    and (
-                        flag in {"--quiet", "--verbose"}
-                        or _PYTEST_VERBOSITY.fullmatch(flag) is not None
-                    )
-                )
-                or (flag == "-o" and value in {"junit_family=xunit1", "junit_family=xunit2"})
-                or (flag in _PYTEST_REPORT_OPTIONS and bool(value))
-            )
+        if flag == "--reporter":
+            allowed = value in _VITEST_BUILTIN_REPORTERS
+        elif flag in _VITEST_REPORT_OPTIONS:
+            allowed = bool(value)
         elif flag in {"run", "--run"} and value is None:
             runs += 1
             allowed = True
@@ -305,9 +410,8 @@ def _runner_args(runner: str, args: Sequence[str]) -> _RunnerArgs:
         else:
             allowed = False
         supported &= allowed
-    if runner == "vitest":
-        supported &= runs == 1
-        normalized.insert(0, "run")
+    supported &= runs == 1
+    normalized.insert(0, "run")
     return _RunnerArgs(config, normalized if supported else None)
 
 
@@ -342,7 +446,7 @@ def _execution(
         or not is_mapping(runtime)
         or any(not _nonempty(runtime.get(name)) for name in names)
         or any(not _nonempty(version) for version in runtime.values())
-        or (opts.runner == "vitest" and str(runtime["vitest"]).split(".")[0] != "5")
+        or (opts.runner == "vitest" and str(runtime["vitest"]).split(".")[0] not in {"4", "5"})
         or not is_mapping(environment)
         or any(
             not name or "=" in name or "\0" in name or not (item is None or isinstance(item, str))
@@ -358,11 +462,14 @@ def _execution(
     return value, environment, None
 
 
-def _inventory(deps: CacheDeps, opts: CachePlan, graph: PreparedRun, profile: object) -> str | None:
+def _inventory(
+    deps: CacheDeps, opts: CachePlan, graph: PreparedRun, profile: object
+) -> tuple[list[str] | None, str | None]:
     if opts.inventory is None:
-        return "missing-inventory"
+        return None, "missing-inventory"
     value = _evidence(deps, opts.inventory)
-    files = _string_list(value.get("files"))
+    paths = _string_list(value.get("files"))
+    files = sorted(paths) if paths is not None else None
     package, config = value.get("package"), value.get("config")
     if (
         value.keys() != _INVENTORY_FIELDS
@@ -372,18 +479,22 @@ def _inventory(deps: CacheDeps, opts: CachePlan, graph: PreparedRun, profile: ob
         or (config is not None and not _is_path(config))
         or not _nonempty(value["profile"])
         or files is None
-        or not _ordered_paths(sorted(files))
+        or not _ordered_paths(files)
     ):
-        return "invalid-inventory"
+        return None, "invalid-inventory"
     if (
         value["runner"] != opts.runner
         or package != graph.package
         or config != graph.config
         or (profile is not None and value["profile"] != profile)
-        or sorted(files) != sorted(graph.tests)
+        or files
+        not in (
+            sorted(graph.tests),
+            sorted(test for test in graph.tests if _selected(graph, opts.lane, test)),
+        )
     ):
-        return "inventory-mismatch"
-    return None
+        return None, "inventory-mismatch"
+    return files, None
 
 
 def _in_lane(lane: str, *, native: bool) -> bool:
@@ -525,7 +636,7 @@ def _plan(repo: CacheRepository, deps: CacheDeps, opts: CachePlan) -> int:
     execution, environment, execution_reason = _execution(repo, deps, opts, graph, extra)
     if execution_reason is not None:
         reason(execution_reason)
-    inventory_reason = _inventory(
+    inventory, inventory_reason = _inventory(
         deps, opts, graph, execution.get("profile") if execution else None
     )
     if inventory_reason is not None:
@@ -582,6 +693,8 @@ def _plan(repo: CacheRepository, deps: CacheDeps, opts: CachePlan) -> int:
         "snapshot": snapshot,
         "invocation": invocation,
     }
+    if inventory is not None and inventory != plan["collected"]:
+        plan["inventory"] = inventory
     plan_id = _canonical_digest(plan)
     print(json.dumps({**plan, "plan_id": plan_id}, indent=2, sort_keys=True))
     return 0
@@ -594,7 +707,7 @@ def _is_digest(value: object) -> bool:
 def _read_plan(deps: CacheDeps, path: str) -> dict[str, Any]:
     document = _json(deps, path)
     invalid = MeizelError(f"{path}: invalid v2 test-cache plan")
-    if not is_mapping(document) or document.keys() != _PLAN_FIELDS:
+    if not is_mapping(document) or document.keys() - {"inventory"} != _PLAN_FIELDS:
         raise invalid
     for name in ("keys", "unbounded", "uncacheable"):
         mapping = document[name]
@@ -628,6 +741,14 @@ def _read_plan(deps: CacheDeps, path: str) -> dict[str, Any]:
         if paths is None or not _ordered_paths(paths):
             raise invalid
         path_sets[name] = set(paths)
+    if "inventory" in document:
+        inventory = _string_list(document["inventory"])
+        if (
+            inventory is None
+            or not _ordered_paths(inventory)
+            or not path_sets["affected"] <= set(inventory) <= path_sets["collected"]
+        ):
+            raise invalid
     affected, run, skipped = (path_sets[field] for field in ("affected", "run", "skippable"))
     keys, uncacheable, unbounded = document["keys"], document["uncacheable"], document["unbounded"]
     if not (is_mapping(keys) and is_mapping(uncacheable) and is_mapping(unbounded)):
@@ -680,7 +801,7 @@ def _outcomes(
             raise MeizelError(f"{path}: cannot read: {error}") from error
     report_digests = [hashlib.sha256(text.encode()).hexdigest() for text in texts]
     receipt = _evidence(deps, opts.receipt) if opts.receipt is not None else None
-    parsed = parse_reports(repo.root, plan, report_format, texts)
+    parsed = parse_reports(repo.root, plan, report_format, texts, receipt)
     return parsed.outcomes, evaluate_outcomes(
         plan, parsed, receipt, _snapshot(repo), report_digests, deps.today
     )
