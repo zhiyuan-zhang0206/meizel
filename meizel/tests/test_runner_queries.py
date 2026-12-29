@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 import pytest
@@ -157,7 +158,7 @@ def test_vitest_plan_records_only_proven_complete_passes(
     report = tmp_path / "vitest.json"
     receipt = tmp_path / "receipt.json"
 
-    def record(assertions: list[dict[str, object]], exit_code: int) -> dict:
+    def record(assertions: Sequence[Mapping[str, object]], exit_code: int) -> dict:
         report.write_text(
             json.dumps(
                 {
