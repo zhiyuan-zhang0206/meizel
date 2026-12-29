@@ -13,6 +13,7 @@ use crate::cmd_tests::{
     format_py_json, read_json_at, read_lines, read_text_at, relative_target, sha256_hex,
 };
 use crate::scan_cache::ScanCacheContext;
+use crate::test_cache_observation::{dirty, write_artifact, write_document};
 use crate::test_dependencies::{PreparedRun, prepare_run, snapshot_digests};
 use crate::test_outcomes::{evaluate_outcomes, parse_reports};
 use crate::universe::Universe;
@@ -22,21 +23,85 @@ const TOOL_VERSION: &str = "test-graph-v2";
 const PASS_PREFIX: &str = "test-pass:v2:";
 const LEGACY_PASS_PREFIX: &str = "test-pass:v1:";
 
-pub(crate) struct PlanOptions {
+#[derive(clap::Args)]
+pub(crate) struct BoundaryOptions {
+    #[arg(long, default_value = "pytest", value_parser = ["pytest", "vitest"])]
     pub runner: String,
+    #[arg(long)]
     pub package: Option<String>,
+    #[arg(long)]
+    pub config: Option<String>,
+    #[arg(long, default_value = "static", value_parser = ["static", "native", "all"])]
     pub lane: String,
-    pub tests_file: Option<String>,
-    pub closures_file: Option<String>,
-    pub args: Vec<String>,
-    pub inventory: Option<String>,
+    #[arg(long, allow_hyphen_values = true)]
+    pub runner_arg: Vec<String>,
+    #[arg(long)]
     pub execution: Option<String>,
+    #[arg(long)]
     pub env: Vec<String>,
-    pub ttl_days: i64,
+}
+
+#[derive(clap::Args)]
+pub(crate) struct PlanOptions {
+    #[command(flatten)]
+    pub boundary: BoundaryOptions,
+    #[arg(long)]
+    tests_file: Option<String>,
+    #[arg(long)]
+    closures_file: Option<String>,
+    #[arg(long, allow_hyphen_values = true, conflicts_with = "runner_arg")]
+    pytest_arg: Vec<String>,
+    #[arg(long)]
+    inventory: Option<String>,
+    #[arg(long, allow_hyphen_values = true, default_value_t = 14)]
+    ttl_days: i64,
+    #[arg(long)]
+    run_files_out: Option<String>,
+}
+
+#[derive(clap::Args)]
+pub(crate) struct AttestOptions {
+    #[arg(long)]
+    plan: String,
+    #[arg(long)]
+    evidence: Vec<String>,
+    #[arg(long)]
+    junit: Vec<String>,
+    #[arg(long)]
+    nonce: String,
+    #[arg(long, default_value = "shadow", value_parser = ["shadow", "active"])]
+    mode: String,
+    #[arg(long)]
+    out: String,
+}
+
+#[derive(clap::Args)]
+pub(crate) struct ExecutionOptions {
+    #[arg(long, default_value = "pytest", value_parser = ["pytest", "vitest"])]
+    runner: String,
+    #[arg(long)]
+    package: Option<String>,
+    #[arg(long)]
+    config: Option<String>,
+    #[arg(long)]
+    profile: String,
+    #[arg(long, required = true)]
+    runtime: Vec<String>,
+    #[arg(long)]
+    lockfile: Vec<String>,
+    #[arg(long)]
+    isolated: bool,
+    #[arg(long)]
+    deterministic: bool,
+    #[arg(long)]
+    out: String,
 }
 
 pub(crate) enum TestCacheCmd {
     Plan(PlanOptions),
+    Snapshot(BoundaryOptions),
+    Attest(AttestOptions),
+    Execution(ExecutionOptions),
     Record {
         plan: String,
         junit: Vec<String>,
@@ -50,6 +115,7 @@ pub(crate) enum TestCacheCmd {
         vitest_json: Vec<String>,
         receipt: Option<String>,
         durations: Option<String>,
+        markdown_summary: Option<String>,
         strict: bool,
     },
     Export {
@@ -75,6 +141,13 @@ pub(crate) fn run(
 ) -> CommandResult {
     match cmd {
         TestCacheCmd::Plan(options) => plan_run(universe, base, options, today, cache),
+        TestCacheCmd::Snapshot(options) => response(
+            0,
+            &boundary(universe, base, options, cache)?,
+            JsonFmt::Default,
+        ),
+        TestCacheCmd::Attest(options) => Ok(attest(universe, base, options, today)),
+        TestCacheCmd::Execution(options) => generate_execution(universe, base, options),
         TestCacheCmd::Record {
             plan,
             junit,
@@ -99,6 +172,7 @@ pub(crate) fn run(
             vitest_json,
             receipt,
             durations,
+            markdown_summary,
             strict,
         } => outcomes_run(
             universe,
@@ -113,6 +187,7 @@ pub(crate) fn run(
             OutcomeCommand::Report {
                 today,
                 durations: durations.as_deref(),
+                markdown_summary: markdown_summary.as_deref(),
                 strict: *strict,
             },
         ),
@@ -313,7 +388,7 @@ fn read_plan(base: &Path, path: &str) -> Result<(Plan, Value), String> {
     Ok((plan, document))
 }
 
-fn output_json(value: &Value, style: JsonFmt) -> String {
+pub(crate) fn output_json(value: &Value, style: JsonFmt) -> String {
     fn convert(value: &Value) -> JsonVal {
         match value {
             Value::Null => JsonVal::Null,
@@ -620,8 +695,8 @@ fn execution_evidence(
     universe: &Universe,
     base: &Path,
     path: Option<&str>,
-    plan: &Plan,
-    lockfiles: &BTreeSet<String>,
+    runner: &str,
+    graph: &PreparedRun,
     extra: &BTreeMap<String, Option<String>>,
 ) -> Result<Execution, &'static str> {
     let path = path.ok_or("missing-execution")?;
@@ -631,15 +706,15 @@ fn execution_evidence(
         return Err(invalid);
     }
     let evidence: Execution = serde_json::from_value(doc).map_err(|_| invalid)?;
-    let runtime_names: &[&str] = if plan.runner == "vitest" {
+    let runtime_names: &[&str] = if runner == "vitest" {
         &["node", "vitest", "vite"]
     } else {
         &["python", "pytest"]
     };
     if evidence.schema != SCHEMA
-        || evidence.runner != plan.runner
-        || evidence.package != plan.package
-        || evidence.config != plan.config
+        || evidence.runner != runner
+        || evidence.package != graph.package
+        || evidence.config != graph.config
         || [
             &evidence.profile,
             &evidence.platform,
@@ -651,7 +726,7 @@ fn execution_evidence(
         || !evidence.isolated
         || !evidence.deterministic
         || !is_path_list(&evidence.lockfiles)
-        || !evidence.lockfiles.iter().eq(lockfiles.iter())
+        || !evidence.lockfiles.iter().eq(graph.lockfiles.iter())
         || !runtime_names.iter().all(|name| {
             evidence
                 .runtime
@@ -662,7 +737,7 @@ fn execution_evidence(
             .runtime
             .values()
             .any(|version| version.trim().is_empty())
-        || (plan.runner == "vitest"
+        || (runner == "vitest"
             && !matches!(
                 evidence.runtime["vitest"].split('.').next(),
                 Some("4" | "5")
@@ -797,13 +872,20 @@ fn result_key(invocation: &str, test: &str, files: &str) -> String {
     }))
 }
 
-fn plan_run(
+struct Invocation {
+    graph: PreparedRun,
+    execution: Option<Execution>,
+    digest: String,
+    issues: Vec<&'static str>,
+}
+
+fn prepare_invocation(
     universe: &Universe,
     base: &Path,
-    options: &PlanOptions,
-    today: &str,
+    options: &BoundaryOptions,
+    args: &[String],
     cache: &ScanCacheContext,
-) -> CommandResult {
+) -> Result<Invocation, String> {
     if universe.git_common_dir().is_none() {
         return Err(format!(
             "{}: the test cache needs a git checkout",
@@ -814,29 +896,107 @@ fn plan_run(
         .package
         .as_deref()
         .map(|arg| relative_target(&universe.root, &universe.root, arg))
-        .transpose()?
-        .map(|path| {
-            if path.is_empty() {
-                ".".to_string()
-            } else {
-                path
-            }
-        });
+        .transpose()?;
     let extra = extra_environment(&options.env)?;
-    let mut args = RunnerArgs::parse(&options.runner, &options.args);
+    let mut raw = args.to_vec();
+    let mut parsed = RunnerArgs::parse(&options.runner, &raw);
+    if let Some(config) = &options.config {
+        if parsed.config.is_some() {
+            return Err("specify runner config only once".to_owned());
+        }
+        if options.runner == "vitest" {
+            raw.push(format!("--config={config}"));
+            parsed = RunnerArgs::parse(&options.runner, &raw);
+        }
+    }
     let graph = prepare_run(
         universe,
         &options.runner,
         package.as_deref(),
-        args.config.as_deref(),
+        parsed.config.as_deref().or(options.config.as_deref()),
         cache,
     )?;
-    args.bind_config(graph.config.as_deref());
+    parsed.bind_config(graph.config.as_deref());
+    let mut issues = Vec::new();
+    if !parsed.supported {
+        issues.push("unsupported-runner-args");
+    }
+    let execution = match execution_evidence(
+        universe,
+        base,
+        options.execution.as_deref(),
+        &options.runner,
+        &graph,
+        &extra,
+    ) {
+        Ok(execution) => Some(execution),
+        Err(reason) => {
+            issues.push(reason);
+            None
+        }
+    };
+    let mut environment = execution
+        .as_ref()
+        .map_or_else(BTreeMap::new, |e| e.environment.clone());
+    environment.extend(extra);
+    let digest = canonical_digest(&json!({
+        "runner": options.runner, "package": graph.package, "config": graph.config,
+        "args": if parsed.supported { &parsed.normalized } else { &raw },
+        "execution": execution, "environment": environment,
+    }));
+    Ok(Invocation {
+        graph,
+        execution,
+        digest,
+        issues,
+    })
+}
+
+pub(crate) fn boundary(
+    universe: &Universe,
+    base: &Path,
+    options: &BoundaryOptions,
+    cache: &ScanCacheContext,
+) -> Result<Value, String> {
+    let dirty_before = dirty(&universe.root)?;
+    let invocation = prepare_invocation(universe, base, options, &options.runner_arg, cache)?;
+    if options.execution.is_some() && invocation.execution.is_none() {
+        return Err("invalid-execution".to_owned());
+    }
+    let dirty_after = dirty(&universe.root)?;
+    Ok(json!({
+        "schema": SCHEMA, "snapshot": snapshot(&invocation.graph.digests),
+        "invocation": invocation.digest, "dirty": dirty_before || dirty_after,
+    }))
+}
+
+fn plan_run(
+    universe: &Universe,
+    base: &Path,
+    options: &PlanOptions,
+    today: &str,
+    cache: &ScanCacheContext,
+) -> CommandResult {
+    let boundary = &options.boundary;
+    if boundary.runner != "pytest" && !options.pytest_arg.is_empty() {
+        return Err("--pytest-arg requires the pytest runner".to_owned());
+    }
+    let args = if options.pytest_arg.is_empty() {
+        &boundary.runner_arg
+    } else {
+        &options.pytest_arg
+    };
+    let Invocation {
+        graph,
+        execution,
+        digest,
+        issues,
+    } = prepare_invocation(universe, base, boundary, args, cache)?;
     let collected: Vec<String> = graph.tests.keys().cloned().collect();
     let lane_inventory: Vec<String> = graph
         .tests
         .iter()
-        .filter(|(_, native)| in_lane(&options.lane, native.is_some()))
+        .filter(|(_, native)| in_lane(&boundary.lane, native.is_some()))
         .map(|(test, _)| test.clone())
         .collect();
     let candidates: BTreeSet<String> = match options.tests_file.as_deref() {
@@ -847,7 +1007,7 @@ fn plan_run(
                 !graph
                     .tests
                     .get(*test)
-                    .is_some_and(|reason| in_lane(&options.lane, reason.is_some()))
+                    .is_some_and(|reason| in_lane(&boundary.lane, reason.is_some()))
             }) {
                 return Err(format!(
                     "{path}: {test}: test is outside the requested runner and lane"
@@ -860,14 +1020,14 @@ fn plan_run(
         base,
         options.closures_file.as_deref(),
         &graph,
-        &options.lane,
+        &boundary.lane,
     )?;
     let mut plan = Plan {
         schema: SCHEMA.to_string(),
-        runner: options.runner.clone(),
+        runner: boundary.runner.clone(),
         package: graph.package.clone(),
         config: graph.config.clone(),
-        lane: options.lane.clone(),
+        lane: boundary.lane.clone(),
         decision: "FULL".to_string(),
         affected: candidates.into_iter().collect(),
         collected,
@@ -888,26 +1048,12 @@ fn plan_run(
             })
             .collect(),
         snapshot: snapshot(&graph.digests),
-        invocation: String::new(),
+        invocation: digest,
         plan_id: String::new(),
     };
-    if !args.supported {
-        plan.reason("unsupported-runner-args", ".");
+    for issue in issues {
+        plan.reason(issue, ".");
     }
-    let execution = match execution_evidence(
-        universe,
-        base,
-        options.execution.as_deref(),
-        &plan,
-        &graph.lockfiles,
-        &extra,
-    ) {
-        Ok(execution) => Some(execution),
-        Err(reason) => {
-            plan.reason(reason, ".");
-            None
-        }
-    };
     let profile = execution
         .as_ref()
         .map(|execution| execution.profile.as_str());
@@ -921,23 +1067,6 @@ fn plan_run(
         Ok(inventory) => plan.inventory = inventory,
         Err(reason) => plan.reason(reason, "."),
     }
-    let mut environment = execution
-        .as_ref()
-        .map_or_else(BTreeMap::new, |e| e.environment.clone());
-    environment.extend(extra);
-    let invocation_args = if args.supported {
-        &args.normalized
-    } else {
-        &options.args
-    };
-    plan.invocation = canonical_digest(&json!({
-        "runner": plan.runner,
-        "package": plan.package,
-        "config": plan.config,
-        "args": invocation_args,
-        "execution": execution,
-        "environment": environment,
-    }));
     let scope_proven = plan.reasons.is_empty();
     if scope_proven {
         plan.decision = if plan.affected.is_empty() {
@@ -1018,7 +1147,209 @@ fn plan_run(
             plan.run.push(test.clone());
         }
     }
+    if let Some(path) = &options.run_files_out {
+        let lines = plan
+            .run
+            .iter()
+            .map(|test| format!("{test}\n"))
+            .collect::<String>();
+        write_artifact(&base.join(path), &lines)?;
+    }
     response(0, &plan.finish(), JsonFmt::Pretty)
+}
+
+fn attest(
+    universe: &Universe,
+    base: &Path,
+    options: &AttestOptions,
+    today: &str,
+) -> (i32, Vec<String>, Vec<String>) {
+    let reject = |diagnostic: &str, path: &str| {
+        (
+            1,
+            Vec::new(),
+            vec![output_json(
+                &json!({"diagnostic": diagnostic, "path": path}),
+                JsonFmt::Default,
+            )],
+        )
+    };
+    let Ok((plan, document)) = read_plan(base, &options.plan) else {
+        return reject("invalid-plan", &options.plan);
+    };
+    if options.evidence.is_empty() || options.evidence.len() != options.junit.len() {
+        return reject("unpaired-evidence", &options.plan);
+    }
+    if options.nonce.trim().is_empty() {
+        return reject("invalid-nonce", &options.plan);
+    }
+    let mut texts = Vec::new();
+    let mut digests = Vec::new();
+    let mut day = String::new();
+    let mut exit_code = 0;
+    for (evidence, junit) in options.evidence.iter().zip(&options.junit) {
+        let observed = read_json_at(base, evidence).unwrap_or(Value::Null);
+        let date = observed["completed_day"].as_str().unwrap_or_default();
+        let status = observed["exit_code"].as_i64();
+        if observed["schema"] != SCHEMA
+            || date_to_jdn(date).is_none()
+            || date > today
+            || status.is_none()
+            || observed["junit"]
+                .as_str()
+                .is_none_or(|path| path.trim().is_empty())
+        {
+            return reject("invalid-evidence", evidence);
+        }
+        for edge in ["before", "after"] {
+            let value = &observed[edge];
+            match value["dirty"].as_bool() {
+                None => return reject("invalid-evidence", evidence),
+                Some(true) => return reject("dirty-worktree", evidence),
+                Some(false) => {}
+            }
+            for (field, diagnostic) in [
+                ("snapshot", "snapshot-mismatch"),
+                ("invocation", "invocation-mismatch"),
+            ] {
+                if value[field] != document[field] {
+                    return reject(diagnostic, evidence);
+                }
+            }
+        }
+        let Ok(text) = read_text_at(base, junit) else {
+            return reject("invalid-report", junit);
+        };
+        let digest = sha256_hex(text.as_bytes());
+        if observed["report_digest"] != digest {
+            return reject("report-digest-mismatch", junit);
+        }
+        if digests.contains(&digest) {
+            return reject("duplicate-report", junit);
+        }
+        texts.push(text);
+        digests.push(digest);
+        if date > day.as_str() {
+            day = date.to_owned();
+        }
+        if exit_code == 0 {
+            exit_code = status.unwrap_or_default();
+        }
+    }
+    let parsed = parse_reports(&universe.root, &document, "junit", &texts, None);
+    if let Some(code) = parsed
+        .diagnostics
+        .iter()
+        .find(|&&code| code != "runner-global-error")
+    {
+        return reject(code, &options.plan);
+    }
+    let shadow = options.mode == "shadow";
+    let expected = if shadow || plan.decision == "FULL" {
+        plan.inventory.as_ref().unwrap_or(&plan.collected)
+    } else {
+        &plan.run
+    };
+    if expected
+        .iter()
+        .any(|path| !parsed.outcomes.contains_key(path))
+    {
+        return reject("reported-missing-files", &options.plan);
+    }
+    if expected.len() != parsed.outcomes.len() {
+        return reject("reported-unexpected-files", &options.plan);
+    }
+    let receipt = json!({
+        "schema": SCHEMA, "plan_id": plan.plan_id, "snapshot": plan.snapshot, "invocation": plan.invocation,
+        "nonce": options.nonce, "mode": if shadow { "shadow" } else { "selected" },
+        "attempted": expected, "exit_code": exit_code, "reports": digests,
+        "completed_day": day, "read_only": false, "snapshot_before": plan.snapshot,
+        "snapshot_after": plan.snapshot, "dirty_before": false, "dirty_after": false,
+    });
+    if write_document(&base.join(&options.out), &receipt).is_err() {
+        return reject("cannot-write-receipt", &options.out);
+    }
+    (0, Vec::new(), Vec::new())
+}
+
+fn generate_execution(
+    universe: &Universe,
+    base: &Path,
+    options: &ExecutionOptions,
+) -> CommandResult {
+    let runtime = extra_environment(&options.runtime)?;
+    let names: &[&str] = if options.runner == "vitest" {
+        &["node", "vite", "vitest"]
+    } else {
+        &["python", "pytest"]
+    };
+    if !options.isolated
+        || !options.deterministic
+        || options.profile.trim().is_empty()
+        || names.iter().any(|name| !runtime.contains_key(*name))
+        || runtime
+            .values()
+            .any(|version| version.as_deref().is_none_or(|s| s.trim().is_empty()))
+        || (options.runner == "vitest"
+            && !matches!(
+                runtime["vitest"]
+                    .as_deref()
+                    .and_then(|value| value.split('.').next()),
+                Some("4" | "5")
+            ))
+    {
+        return Err("invalid-execution".to_owned());
+    }
+    let relative = |path: &str| relative_target(&universe.root, &universe.root, path);
+    let mut locks = BTreeMap::new();
+    for item in &options.lockfile {
+        let path = relative(item)?;
+        if !is_path(&path) || locks.contains_key(&path) {
+            return Err("invalid lockfile path".to_owned());
+        }
+        let bytes = std::fs::read(universe.root.join(&path))
+            .map_err(|_| format!("{item}: cannot read lockfile"))?;
+        locks.insert(path, sha256_hex(&bytes));
+    }
+    let package = relative(options.package.as_deref().unwrap_or("."))?;
+    let config = options
+        .config
+        .as_deref()
+        .map(|config| relative(&Path::new(&package).join(config).to_string_lossy()))
+        .transpose()?;
+    if config.as_deref().is_some_and(|config| !is_path(config)) {
+        return Err("invalid config path".to_owned());
+    }
+    let environment: BTreeMap<_, _> = policy_environment(universe)
+        .into_iter()
+        .map(|name| {
+            let value = std::env::var(&name).ok();
+            (name, value)
+        })
+        .collect();
+    let platform = match std::env::consts::OS {
+        "linux" => "Linux",
+        "macos" => "Darwin",
+        "windows" => "Windows",
+        "freebsd" => "FreeBSD",
+        other => other,
+    };
+    let architecture = match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("macos", "aarch64") => "arm64",
+        (_, "x86") => "i686",
+        (_, arch) => arch,
+    };
+    write_document(
+        &base.join(&options.out),
+        &json!({
+            "schema": SCHEMA, "runner": options.runner, "package": if package.is_empty() { "." } else { &package },
+            "config": config, "profile": options.profile, "runtime": runtime,
+            "platform": platform, "architecture": architecture,
+            "dependency_identity": canonical_digest(&json!(locks)), "lockfiles": locks.keys().collect::<Vec<_>>(),
+            "isolated": true, "deterministic": true, "environment": environment,
+        }),
+    )?;
+    Ok((0, Vec::new(), Vec::new()))
 }
 
 enum OutcomeCommand<'a> {
@@ -1029,6 +1360,7 @@ enum OutcomeCommand<'a> {
     Report {
         today: &'a str,
         durations: Option<&'a str>,
+        markdown_summary: Option<&'a str>,
         strict: bool,
     },
 }
@@ -1109,22 +1441,41 @@ fn outcomes_run(
             )
         }
         OutcomeCommand::Report {
-            durations, strict, ..
+            durations,
+            markdown_summary,
+            strict,
+            ..
         } => {
-            let durations = read_durations(base, durations)?;
+            let durations = match durations {
+                Some(path) => read_durations(base, Some(path))?,
+                None => reports.durations,
+            };
             let mut passed = 0;
-            let mut saved_seconds = 0.0;
+            let mut saved_seconds = 0.0_f64;
             let mut would_skip_failed = Vec::new();
             let mut would_skip_not_run = Vec::new();
             for test in &plan.skippable {
                 match reports.outcomes.get(test).map(String::as_str) {
                     Some("passed") => {
                         passed += 1;
-                        saved_seconds += durations.get(test).copied().unwrap_or(0.0);
+                        let seconds = durations.get(test).copied().unwrap_or(0.0);
+                        if seconds >= 0.0 && (saved_seconds + seconds).is_finite() {
+                            saved_seconds += seconds;
+                        }
                     }
                     Some("failed") => would_skip_failed.push(test),
                     _ => would_skip_not_run.push(test),
                 }
+            }
+            if let Some(path) = markdown_summary {
+                write_report_summary(
+                    &base.join(path),
+                    &plan,
+                    saved_seconds,
+                    &would_skip_failed,
+                    &would_skip_not_run,
+                    &assessment.diagnostics,
+                )?;
             }
             response(
                 i32::from(strict && !assessment.strict_ok),
@@ -1142,6 +1493,60 @@ fn outcomes_run(
             )
         }
     }
+}
+
+fn write_report_summary(
+    path: &Path,
+    plan: &Plan,
+    saved: f64,
+    failed: &[&String],
+    not_run: &[&String],
+    diagnostics: &[String],
+) -> Result<(), String> {
+    let affected = plan.affected.len();
+    let skippable = plan.skippable.len();
+    let hit_rate = if affected == 0 {
+        0.0
+    } else {
+        100.0 * skippable as f64 / affected as f64
+    };
+    let mut lines = vec![
+        format!("### {} test cache", plan.runner),
+        String::new(),
+        "| Metric | Value |".to_owned(),
+        "| --- | ---: |".to_owned(),
+        format!("| Planned files | {affected} |"),
+        format!("| Eligible keys | {} |", plan.keys.len()),
+        format!("| Skippable | {skippable} ({hit_rate:.1}%) |"),
+        format!("| False positives | {} |", failed.len()),
+        format!("| Skippable files without a verdict | {} |", not_run.len()),
+        format!("| Unbounded | {} |", plan.unbounded.len()),
+        format!("| Uncacheable | {} |", plan.uncacheable.len()),
+        format!("| Estimated testcase seconds saved | {saved:.2} |"),
+    ];
+    if !failed.is_empty() {
+        lines.extend([
+            String::new(),
+            "**Warning: skippable files failed.**".into(),
+            String::new(),
+        ]);
+        lines.extend(failed.iter().map(|test| {
+            format!(
+                "- <code>{}</code>",
+                test.replace('&', "&amp;")
+                    .replace('<', "&lt;")
+                    .replace('>', "&gt;")
+            )
+        }));
+    }
+    if !diagnostics.is_empty() {
+        lines.extend([
+            String::new(),
+            format!("Diagnostics: {}", diagnostics.join(", ")),
+        ]);
+    }
+    lines.push(String::new());
+    write_artifact(path, &lines.join("\n"))
 }
 
 fn read_durations(base: &Path, path: Option<&str>) -> Result<BTreeMap<String, f64>, String> {

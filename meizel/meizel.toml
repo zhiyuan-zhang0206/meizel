@@ -3,7 +3,8 @@ exports = ["api.py", "__main__.py", "allowances.py", "budgets", "checkout.py", "
 [uses]
 "api.py" = ["allowances.py", "budgets", "checkout.py", "contracts", "entry.py", "graph", "language", "lint_common.py", "roles.py", "source_text.py", "test_graph"]
 "__main__.py" = ["entry.py"]
-"entry.py" = ["budgets", "checkout.py", "contracts", "frontend_deps.py", "graph", "source_text.py"]
+"cache_observation.py" = ["graph"]
+"entry.py" = ["budgets", "cache_observation.py", "checkout.py", "contracts", "frontend_deps.py", "graph", "source_text.py"]
 "allowances.py" = ["graph", "source_text.py"]
 "installation.py" = ["graph"]
 "budgets" = ["checkout.py", "graph", "language", "lint_common.py", "roles.py", "source_text.py"]
@@ -19,6 +20,7 @@ exports = ["api.py", "__main__.py", "allowances.py", "budgets", "checkout.py", "
 "tests" = ["allowances.py", "contracts", "entry.py", "frontend_deps.py", "graph", "language", "lint_common.py", "roles.py"]
 
 [roots]
+"cache_observation.py" = { kinds = ["clock"], why = "records the UTC date at runner completion, before post-run verification" }
 "__main__.py" = { kinds = ["argv"], why = "the __main__ guard reads argv[1:] once and hands it to main" }
 "frontend_install.py" = { kinds = ["argv"], why = "its __main__ guard reads argv[1:] once — the toolchain directory to judge, the installation's own when argv names none — and hands that one path to the verdict; nothing below it reads the process again" }
 "installation.py" = { kinds = ["pid"], why = "the one seat that answers where this installation is: the environment's prefix names the project that installed the checker, read once per process and cached" }
@@ -26,6 +28,7 @@ exports = ["api.py", "__main__.py", "allowances.py", "budgets", "checkout.py", "
 "entry.py" = { kinds = ["argv", "cwd", "clock", "platform", "environ", "pid", "home"], why = "the process entry: it reads the interpreter, the platform and the environment variables a repository declares under `[test-cache] env` once, for the key of a test result, and hands the values down; it locates a wheel-installed `meizel-rs` binary through `sysconfig.get_path('scripts')` and `sys.executable` once during dispatch; when argv names no --repo it reads the working directory once and hands the resolved repository root down to the commands, it reads the day once for the placeholder `debt record` writes into an entry nobody has reviewed, and when argv names no --jobs it reads the processor count once and hands the worker count down, so that no command below decides how parallel it is" }
 
 [purity]
+"cache_observation.py" = { mode = "off", why = "the observation shell streams the child process and owns the atomic writes and boundary file reads" }
 "." = "strict"
 "api.py" = { mode = "off", why = "the public door: it re-exports the names a host may import and holds no code of its own, so it reaches every package it names" }
 "frontend_deps.py" = "strict"
