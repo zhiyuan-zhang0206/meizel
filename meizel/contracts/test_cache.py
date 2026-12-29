@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import hashlib
+import html
 import json
+import math
 import re
+import sys
 from collections import Counter
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass
@@ -23,11 +26,13 @@ from meizel.test_graph import (
     encode_pass,
     is_digest,
     is_fresh,
+    parse_utc_day,
     pass_key,
     pass_schema,
 )
 from meizel.test_graph.dependencies import DependencyReaders
 from meizel.test_graph.runner_queries import (
+    ParsedReports,
     PreparedRun,
     RunAssessment,
     RunIssue,
@@ -37,14 +42,19 @@ from meizel.test_graph.runner_queries import (
 )
 
 __all__ = [
+    "CacheAttest",
+    "CacheBoundary",
     "CacheDeps",
+    "CacheExecution",
     "CacheExport",
     "CacheImport",
+    "CacheObserve",
     "CachePlan",
     "CachePrune",
     "CacheRecord",
     "CacheReport",
     "CacheRepository",
+    "boundary",
     "run_cache_command",
 ]
 
@@ -69,21 +79,63 @@ class CacheDeps:
     today: str
     readers: DependencyReaders
     package_target: Callable[[str], str]
+    write: Callable[[Path, str], None]
+    dirty_tree: Callable[[Path], bool]
+    read_binary: Callable[[Path], bytes]
+    host_platform: Callable[[], tuple[str, str]]
+    env_value: Callable[[str], str | None]
 
 
 @dataclass(frozen=True)
-class CachePlan:
+class CacheBoundary:
     runner: str
     package: str | None
+    config: str | None
     lane: str
-    tests_file: str | None
-    closures_file: str | None
     runner_arg: Sequence[str]
-    pytest_arg: Sequence[str]
-    inventory: str | None
     execution: str | None
     env: Sequence[str]
+
+
+@dataclass(frozen=True)
+class CachePlan(CacheBoundary):
+    tests_file: str | None
+    closures_file: str | None
+    pytest_arg: Sequence[str]
+    inventory: str | None
     ttl_days: int
+    run_files_out: str | None
+
+
+@dataclass(frozen=True)
+class CacheObserve(CacheBoundary):
+    junit: str
+    evidence_out: str
+    cwd: str | None
+    child: Sequence[str]
+
+
+@dataclass(frozen=True)
+class CacheAttest:
+    plan: str
+    evidence: Sequence[str]
+    junit: Sequence[str]
+    nonce: str
+    mode: str
+    out: str
+
+
+@dataclass(frozen=True)
+class CacheExecution:
+    runner: str
+    package: str | None
+    config: str | None
+    profile: str
+    runtime: Sequence[str]
+    lockfile: Sequence[str]
+    isolated: bool
+    deterministic: bool
+    out: str
 
 
 @dataclass(frozen=True)
@@ -102,6 +154,7 @@ class CacheReport:
     vitest_json: Sequence[str]
     receipt: str | None
     durations: str | None
+    markdown_summary: str | None
     strict: bool
 
 
@@ -418,7 +471,7 @@ def _runner_args(runner: str, args: Sequence[str]) -> _RunnerArgs:
 def _execution(
     repo: CacheRepository,
     deps: CacheDeps,
-    opts: CachePlan,
+    opts: CacheBoundary,
     graph: PreparedRun,
     extra: Mapping[str, str],
 ) -> tuple[Mapping[str, object] | None, Mapping[str, object], str | None]:
@@ -596,16 +649,72 @@ def _classify_tests(
     return keys, uncacheable, unbounded
 
 
-def _plan(repo: CacheRepository, deps: CacheDeps, opts: CachePlan) -> int:
-    if opts.pytest_arg and opts.runner != "pytest":
-        raise MeizelError("--pytest-arg requires the pytest runner")
-    args = opts.runner_arg or opts.pytest_arg
+@dataclass(frozen=True)
+class _Invocation:
+    graph: PreparedRun
+    execution: Mapping[str, object] | None
+    digest: str
+    issues: tuple[str, ...]
+
+
+def _prepare_invocation(
+    repo: CacheRepository, deps: CacheDeps, opts: CacheBoundary, args: Sequence[str]
+) -> _Invocation:
     runner_args = _runner_args(opts.runner, args)
+    if opts.config is not None and runner_args.config is not None:
+        raise MeizelError("specify runner config only once")
+    if opts.config is not None and opts.runner == "vitest":
+        args = [*args, f"--config={opts.config}"]
+        runner_args = _runner_args(opts.runner, args)
     package = deps.package_target(opts.package) if opts.package is not None else None
     extra = _environment(opts.env)
     graph = repo.prepare_test_run(
-        RunRequest(opts.runner, package, runner_args.config), deps.readers
+        RunRequest(opts.runner, package, runner_args.config or opts.config), deps.readers
     )
+    normalized = runner_args.normalized
+    if normalized is not None and runner_args.config is not None:
+        normalized = (
+            None
+            if graph.config is None
+            else [f"--config={graph.config}" if arg == "--config" else arg for arg in normalized]
+        )
+    execution, environment, error = _execution(repo, deps, opts, graph, extra)
+    issues = tuple(
+        code for code in ("unsupported-runner-args" if normalized is None else None, error) if code
+    )
+    digest = _canonical_digest(
+        {
+            "runner": opts.runner,
+            "package": graph.package,
+            "config": graph.config,
+            "args": normalized if normalized is not None else list(args),
+            "execution": execution,
+            "environment": {**environment, **extra},
+        }
+    )
+    return _Invocation(graph, execution, digest, issues)
+
+
+def boundary(repo: CacheRepository, deps: CacheDeps, opts: CacheBoundary) -> dict[str, object]:
+    dirty_before = deps.dirty_tree(repo.root)
+    invocation = _prepare_invocation(repo, deps, opts, opts.runner_arg)
+    if opts.execution is not None and invocation.execution is None:
+        raise MeizelError("invalid-execution")
+    snapshot = _digest_files(invocation.graph.digests, invocation.graph.digests)
+    dirty_after = deps.dirty_tree(repo.root)
+    return {
+        "schema": SCHEMA,
+        "snapshot": snapshot,
+        "invocation": invocation.digest,
+        "dirty": dirty_before or dirty_after,
+    }
+
+
+def _plan(repo: CacheRepository, deps: CacheDeps, opts: CachePlan) -> int:
+    if opts.pytest_arg and opts.runner != "pytest":
+        raise MeizelError("--pytest-arg requires the pytest runner")
+    prepared = _prepare_invocation(repo, deps, opts, opts.runner_arg or opts.pytest_arg)
+    graph, execution, invocation = prepared.graph, prepared.execution, prepared.digest
     affected = (
         sorted(set(_lines(deps, opts.tests_file)))
         if opts.tests_file is not None
@@ -623,35 +732,14 @@ def _plan(repo: CacheRepository, deps: CacheDeps, opts: CachePlan) -> int:
     def reason(code: str, path: str = ".") -> None:
         reasons.add(RunIssue(code.partition(":")[0], path, graph.package))
 
-    normalized = runner_args.normalized
-    if normalized is not None and runner_args.config is not None:
-        if graph.config is None:
-            normalized = None
-        else:
-            normalized = [
-                f"--config={graph.config}" if arg == "--config" else arg for arg in normalized
-            ]
-    if normalized is None:
-        reason("unsupported-runner-args")
-    execution, environment, execution_reason = _execution(repo, deps, opts, graph, extra)
-    if execution_reason is not None:
-        reason(execution_reason)
+    for issue in prepared.issues:
+        reason(issue)
     inventory, inventory_reason = _inventory(
         deps, opts, graph, execution.get("profile") if execution else None
     )
     if inventory_reason is not None:
         reason(inventory_reason)
 
-    invocation = _canonical_digest(
-        {
-            "runner": opts.runner,
-            "package": graph.package,
-            "config": graph.config,
-            "args": normalized if normalized is not None else list(args),
-            "execution": execution,
-            "environment": {**environment, **extra},
-        }
-    )
     decision = "FULL" if reasons else "SELECTED" if affected else "SKIP"
     keys, uncacheable, unbounded = _classify_tests(
         graph, affected, host_closures, invocation, reasons, cacheable=decision != "FULL"
@@ -695,6 +783,8 @@ def _plan(repo: CacheRepository, deps: CacheDeps, opts: CachePlan) -> int:
     }
     if inventory is not None and inventory != plan["collected"]:
         plan["inventory"] = inventory
+    if opts.run_files_out is not None:
+        deps.write(deps.base / opts.run_files_out, "".join(f"{test}\n" for test in plan["run"]))
     plan_id = _canonical_digest(plan)
     print(json.dumps({**plan, "plan_id": plan_id}, indent=2, sort_keys=True))
     return 0
@@ -788,9 +878,160 @@ def _read_plan(deps: CacheDeps, path: str) -> dict[str, Any]:
     return dict(document)
 
 
+def _write_document(deps: CacheDeps, path: str, document: Mapping[str, object]) -> None:
+    deps.write(deps.base / path, json.dumps(document, sort_keys=True) + "\n")
+
+
+def _attest(repo: CacheRepository, deps: CacheDeps, opts: CacheAttest) -> int:
+    def reject(code: str, path: str) -> int:
+        print(json.dumps({"diagnostic": code, "path": path}, sort_keys=True), file=sys.stderr)
+        return 1
+
+    try:
+        plan = _read_plan(deps, opts.plan)
+    except MeizelError:
+        return reject("invalid-plan", opts.plan)
+    if len(opts.evidence) != len(opts.junit) or not opts.evidence:
+        return reject("unpaired-evidence", opts.plan)
+    if not opts.nonce.strip():
+        return reject("invalid-nonce", opts.plan)
+    texts: list[str] = []
+    digests: list[str] = []
+    days: list[str] = []
+    exit_code = 0
+    for evidence, junit in zip(opts.evidence, opts.junit, strict=True):
+        observed = _evidence(deps, evidence)
+        day = observed.get("completed_day")
+        status = observed.get("exit_code")
+        if (
+            observed.get("schema") != SCHEMA
+            or not isinstance(day, str)
+            or parse_utc_day(day) is None
+            or day > deps.today
+            or type(status) is not int
+            or not -(2**63) <= status < 2**63
+            or not _nonempty(observed.get("junit"))
+        ):
+            return reject("invalid-evidence", evidence)
+        for edge in ("before", "after"):
+            value = observed.get(edge)
+            if not is_mapping(value) or type(value.get("dirty")) is not bool:
+                return reject("invalid-evidence", evidence)
+            if value.get("dirty") is True:
+                return reject("dirty-worktree", evidence)
+            for field in ("snapshot", "invocation"):
+                if value.get(field) != plan[field]:
+                    return reject(f"{field}-mismatch", evidence)
+        try:
+            text = deps.read_file(deps.base, junit)
+        except (OSError, UnicodeError):
+            return reject("invalid-report", junit)
+        digest = hashlib.sha256(text.encode()).hexdigest()
+        if digest != observed.get("report_digest"):
+            return reject("report-digest-mismatch", junit)
+        if digest in digests:
+            return reject("duplicate-report", junit)
+        texts.append(text)
+        digests.append(digest)
+        days.append(day)
+        exit_code = exit_code or status
+    parsed = parse_reports(repo.root, plan, "junit", texts)
+    if errors := sorted(set(parsed.diagnostics) - {"runner-global-error"}):
+        return reject(errors[0], opts.plan)
+    mode = "shadow" if opts.mode == "shadow" else "selected"
+    expected = (
+        plan.get("inventory", plan["collected"])
+        if mode == "shadow" or plan["decision"] == "FULL"
+        else plan["run"]
+    )
+    if set(expected) - parsed.outcomes.keys():
+        return reject("reported-missing-files", opts.plan)
+    if parsed.outcomes.keys() - set(expected):
+        return reject("reported-unexpected-files", opts.plan)
+    snapshot = plan["snapshot"]
+    try:
+        _write_document(
+            deps,
+            opts.out,
+            {
+                "schema": SCHEMA,
+                "plan_id": plan["plan_id"],
+                "snapshot": snapshot,
+                "invocation": plan["invocation"],
+                "nonce": opts.nonce,
+                "mode": mode,
+                "attempted": sorted(parsed.outcomes),
+                "exit_code": exit_code,
+                "reports": digests,
+                "completed_day": max(days),
+                "read_only": False,
+                "snapshot_before": snapshot,
+                "snapshot_after": snapshot,
+                "dirty_before": False,
+                "dirty_after": False,
+            },
+        )
+    except MeizelError:
+        return reject("cannot-write-receipt", opts.out)
+    return 0
+
+
+def _generate_execution(repo: CacheRepository, deps: CacheDeps, opts: CacheExecution) -> int:
+    runtime = _environment(opts.runtime)
+    names = ("node", "vite", "vitest") if opts.runner == "vitest" else ("python", "pytest")
+    if (
+        not opts.isolated
+        or not opts.deterministic
+        or not opts.profile.strip()
+        or any(not _nonempty(runtime.get(name)) for name in names)
+        or any(not _nonempty(value) for value in runtime.values())
+        or (opts.runner == "vitest" and runtime["vitest"].split(".")[0] not in {"4", "5"})
+    ):
+        raise MeizelError("invalid-execution")
+    locks: dict[str, str] = {}
+    for item in opts.lockfile:
+        path = deps.package_target(item)
+        if not _is_path(path) or path in locks:
+            raise MeizelError("invalid lockfile path")
+        try:
+            locks[path] = hashlib.sha256(deps.read_binary(repo.root / path)).hexdigest()
+        except OSError as error:
+            raise MeizelError(f"{item}: cannot read lockfile") from error
+    names = CachePolicy.from_policy_text(repo.load_text("meizel.policy.toml", default="")).env
+    package = deps.package_target(opts.package or ".")
+    config = (
+        deps.package_target((Path(package) / opts.config).as_posix())
+        if opts.config is not None
+        else None
+    )
+    if config is not None and not _is_path(config):
+        raise MeizelError("invalid config path")
+    host_platform, architecture = deps.host_platform()
+    _write_document(
+        deps,
+        opts.out,
+        {
+            "schema": SCHEMA,
+            "runner": opts.runner,
+            "package": package or ".",
+            "config": config,
+            "profile": opts.profile,
+            "runtime": runtime,
+            "platform": host_platform,
+            "architecture": architecture,
+            "dependency_identity": _canonical_digest(locks),
+            "lockfiles": sorted(locks),
+            "isolated": True,
+            "deterministic": True,
+            "environment": {name: deps.env_value(name) for name in names},
+        },
+    )
+    return 0
+
+
 def _outcomes(
     repo: CacheRepository, deps: CacheDeps, opts: CacheRecord | CacheReport, plan: dict[str, Any]
-) -> tuple[Mapping[str, str], RunAssessment]:
+) -> tuple[ParsedReports, RunAssessment]:
     paths = opts.vitest_json or opts.junit
     report_format = "vitest-json" if opts.vitest_json else "junit"
     texts: list[str] = []
@@ -802,7 +1043,7 @@ def _outcomes(
     report_digests = [hashlib.sha256(text.encode()).hexdigest() for text in texts]
     receipt = _evidence(deps, opts.receipt) if opts.receipt is not None else None
     parsed = parse_reports(repo.root, plan, report_format, texts, receipt)
-    return parsed.outcomes, evaluate_outcomes(
+    return parsed, evaluate_outcomes(
         plan, parsed, receipt, _snapshot(repo), report_digests, deps.today
     )
 
@@ -841,32 +1082,57 @@ def _read_durations(deps: CacheDeps, path: str | None) -> dict[str, float]:
 
 def _report(repo: CacheRepository, deps: CacheDeps, opts: CacheReport) -> int:
     plan = _read_plan(deps, opts.plan)
-    outcomes, assessment = _outcomes(repo, deps, opts, plan)
-    durations = _read_durations(deps, opts.durations)
-    skippable: list[str] = plan["skippable"]
-    passed = [test for test in skippable if outcomes.get(test) == "passed"]
-    print(
-        json.dumps(
-            {
-                "diagnostics": assessment.diagnostics,
-                "saved_seconds": sum((durations.get(test, 0.0) for test in passed), 0.0),
-                "unbounded": dict(
-                    Counter(reason.partition(":")[0] for reason in plan["unbounded"].values())
-                ),
-                "uncacheable": dict(
-                    Counter(reason.partition(":")[0] for reason in plan["uncacheable"].values())
-                ),
-                "would_skip": len(skippable),
-                "would_skip_failed": [test for test in skippable if outcomes.get(test) == "failed"],
-                "would_skip_not_run": [
-                    test for test in skippable if outcomes.get(test) not in {"passed", "failed"}
-                ],
-                "would_skip_passed": len(passed),
-            },
-            indent=2,
-            sort_keys=True,
-        )
+    reports, assessment = _outcomes(repo, deps, opts, plan)
+    durations = (
+        reports.durations if opts.durations is None else _read_durations(deps, opts.durations)
     )
+    skippable: list[str] = plan["skippable"]
+    passed = [test for test in skippable if reports.outcomes.get(test) == "passed"]
+    failed = [test for test in skippable if reports.outcomes.get(test) == "failed"]
+    not_run = [test for test in skippable if reports.outcomes.get(test) not in {"passed", "failed"}]
+    saved = 0.0
+    for test in passed:
+        seconds = durations.get(test, 0.0)
+        if math.isfinite(saved + seconds) and seconds >= 0:
+            saved += seconds
+    summary = {
+        "diagnostics": assessment.diagnostics,
+        "saved_seconds": saved,
+        "unbounded": dict(
+            Counter(reason.partition(":")[0] for reason in plan["unbounded"].values())
+        ),
+        "uncacheable": dict(
+            Counter(reason.partition(":")[0] for reason in plan["uncacheable"].values())
+        ),
+        "would_skip": len(skippable),
+        "would_skip_failed": failed,
+        "would_skip_not_run": not_run,
+        "would_skip_passed": len(passed),
+    }
+    if opts.markdown_summary is not None:
+        affected = len(plan["affected"])
+        hit_rate = 100.0 * len(skippable) / affected if affected else 0.0
+        lines = [
+            f"### {plan['runner']} test cache",
+            "",
+            "| Metric | Value |",
+            "| --- | ---: |",
+            f"| Planned files | {affected} |",
+            f"| Eligible keys | {len(plan['keys'])} |",
+            f"| Skippable | {len(skippable)} ({hit_rate:.1f}%) |",
+            f"| False positives | {len(failed)} |",
+            f"| Skippable files without a verdict | {len(not_run)} |",
+            f"| Unbounded | {len(plan['unbounded'])} |",
+            f"| Uncacheable | {len(plan['uncacheable'])} |",
+            f"| Estimated testcase seconds saved | {saved:.2f} |",
+        ]
+        if failed:
+            lines.extend(["", "**Warning: skippable files failed.**", ""])
+            lines.extend(f"- <code>{html.escape(test, quote=False)}</code>" for test in failed)
+        if assessment.diagnostics:
+            lines.extend(["", "Diagnostics: " + ", ".join(assessment.diagnostics)])
+        deps.write(deps.base / opts.markdown_summary, "\n".join(lines) + "\n")
+    print(json.dumps(summary, indent=2, sort_keys=True))
     return int(opts.strict and not assessment.strict_ok)
 
 
@@ -914,10 +1180,24 @@ def run_cache_command(
     repo: CacheRepository,
     deps: CacheDeps,
     mode: str,
-    shape: CachePlan | CacheRecord | CacheReport | CacheExport | CacheImport | CachePrune,
+    shape: CacheBoundary
+    | CacheAttest
+    | CacheExecution
+    | CacheRecord
+    | CacheReport
+    | CacheExport
+    | CacheImport
+    | CachePrune,
 ) -> int:
     if isinstance(shape, CachePlan) and mode == "plan":
         return _plan(repo, deps, shape)
+    if isinstance(shape, CacheBoundary) and mode == "snapshot":
+        print(json.dumps(boundary(repo, deps, shape), sort_keys=True))
+        return 0
+    if isinstance(shape, CacheAttest) and mode == "attest":
+        return _attest(repo, deps, shape)
+    if isinstance(shape, CacheExecution) and mode == "execution":
+        return _generate_execution(repo, deps, shape)
     if isinstance(shape, CacheRecord) and mode == "record":
         return _record(repo, deps, shape)
     if isinstance(shape, CacheReport) and mode == "report":

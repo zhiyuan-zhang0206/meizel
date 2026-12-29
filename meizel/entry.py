@@ -18,6 +18,7 @@ from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 
 from meizel.budgets import limits
+from meizel.cache_observation import dirty, observe, write_artifact
 from meizel.checkout import GitRepo, read_roles, read_text, source_tree, toplevel
 from meizel.contracts import cli
 from meizel.frontend_deps import FrontendDepsError
@@ -142,7 +143,7 @@ def _rust_env() -> dict[str, str]:
     return env
 
 
-def _dispatch_rust(argv: Sequence[str]) -> int | None:
+def _dispatch_rust(argv: Sequence[str], *, stream: bool = False) -> int | None:
     engine = os.environ.get("MEIZEL_ENGINE", "auto").strip().lower()
     if engine == "python":
         return None
@@ -164,7 +165,7 @@ def _dispatch_rust(argv: Sequence[str]) -> int | None:
     result = subprocess.run(  # noqa: S603
         [str(binary), *argv],
         env=_rust_env(),
-        capture_output=True,
+        capture_output=not stream,
         text=True,
         check=False,
     )
@@ -195,13 +196,18 @@ def main(argv: list[str] | None = None) -> int:
         print(f"meizel: {refused}", file=sys.stderr)
         return 2
     options = cli.read_args(args, _EntryOptions)
-    if (rust_status := _dispatch_rust(argv)) is not None:
+    observe_args = cli.cache_observe_args(args)
+    if observe_args is not None and (len(observe_args.child) < 2 or observe_args.child[0] != "--"):
+        print("meizel: observe requires -- followed by a command", file=sys.stderr)
+        return 2
+    if (rust_status := _dispatch_rust(argv, stream=observe_args is not None)) is not None:
         return rust_status
     # The one place the processor count is read: below the entry, `jobs=None` is serial.
     jobs = options.jobs if options.jobs is not None else min(os.cpu_count() or 1, 8)
     args.jobs = jobs
-    try:
-        base = options.repo if options.repo is not None else Path.cwd()
+    base = options.repo if options.repo is not None else Path.cwd()
+
+    def open_command() -> tuple[GitRepo, cli.CommandDeps]:
         # The one repository seat of the command: this checkout, read through one value that the
         # commands are handed instead of a path they would build their own from. A command that
         # judges reads a snapshot of it (`repo.universe()`).
@@ -218,10 +224,35 @@ def main(argv: list[str] | None = None) -> int:
             source_tree=source_tree,
             today=datetime.now(UTC).date().isoformat(),
             cache_package_target=relative_targets(root, root),
+            cache_write=write_artifact,
+            cache_dirty_tree=dirty,
+            cache_read_binary=Path.read_bytes,
+            cache_host_platform=lambda: (platform.system(), platform.machine()),
+            cache_env_value=os.environ.get,
             budget_report=lambda call_base, paths, dirs, changed, as_json: limits.run_budgets_check(
                 call_base, paths, root, dirs, changed=changed, as_json=as_json
             ),
         )
+        return repo, deps
+
+    try:
+        if observe_args is not None:
+
+            def capture() -> dict[str, object]:
+                try:
+                    repo, deps = open_command()
+                    return cli.cache_boundary(repo, base, deps, observe_args)
+                except FrontendDepsError as error:
+                    raise MeizelError(str(error)) from error
+
+            return observe(
+                capture,
+                (base / observe_args.junit).absolute(),
+                base / observe_args.evidence_out,
+                base / observe_args.cwd if observe_args.cwd is not None else None,
+                observe_args.child[1:],
+            )
+        repo, deps = open_command()
         return cli.dispatch(repo, base, args, deps)
     except FrontendDepsError as error:
         print(f"meizel: {error}", file=sys.stderr)

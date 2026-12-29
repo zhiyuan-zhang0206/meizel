@@ -15,6 +15,7 @@ from meizel.test_graph.cache_store import (
     decode_pass,
     encode_pass,
     is_fresh,
+    parse_utc_day,
     pass_key,
     pass_schema,
 )
@@ -54,6 +55,7 @@ __all__ = [
     "is_test_config_file",
     "normalize_pytest_args",
     "outcomes_from_junit",
+    "parse_utc_day",
     "pass_key",
     "pass_schema",
     "plan_tests",

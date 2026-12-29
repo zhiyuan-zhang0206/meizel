@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import date
@@ -21,6 +22,7 @@ _STATUS = _INCOMPLETE | {"passed", "failed"}
 class ParsedReports:
     outcomes: dict[str, str]
     diagnostics: tuple[str, ...] = ()
+    durations: dict[str, float] = field(default_factory=dict[str, float])
 
 
 @dataclass(frozen=True, slots=True)
@@ -49,6 +51,7 @@ class _ReportReader:
     pytest_modules: dict[str, set[str]] | None
     outcomes: dict[str, str] = field(default_factory=dict[str, str])
     diagnostics: set[str] = field(default_factory=set[str])
+    durations: dict[str, float] = field(default_factory=dict[str, float])
 
     def put(self, path: str, outcome: str) -> None:
         if path in self.outcomes:
@@ -230,6 +233,16 @@ def _junit_case_verdict(case: ElementTree.Element, *, vitest: bool) -> str:
     return "passed"
 
 
+def _add_case_duration(reader: _ReportReader, path: str, text: str) -> None:
+    try:
+        seconds = float(text)
+    except ValueError:
+        return
+    total = reader.durations.get(path, 0.0) + seconds
+    if math.isfinite(seconds) and seconds >= 0 and math.isfinite(total):
+        reader.durations[path] = total
+
+
 def _junit(reader: _ReportReader, text: str) -> None:
     if "<!DOCTYPE" in text:
         raise ValueError("Unsupported JUnit document type")
@@ -271,6 +284,7 @@ def _junit(reader: _ReportReader, text: str) -> None:
                 continue
             if case.get("name") is None:
                 raise ValueError("Invalid JUnit testcase name")
+            _add_case_duration(reader, path, case.get("time", "0"))
             verdicts.setdefault(path, set()).add(verdict)
         if unhandled:
             global_failures.update(verdicts)
@@ -332,7 +346,9 @@ def parse_reports(
             parse(reader, text)
         except (TypeError, ValueError, RecursionError, ElementTree.ParseError):
             reader.diagnostics.add("invalid-report")
-    return ParsedReports(dict(sorted(reader.outcomes.items())), tuple(sorted(reader.diagnostics)))
+    return ParsedReports(
+        dict(sorted(reader.outcomes.items())), tuple(sorted(reader.diagnostics)), reader.durations
+    )
 
 
 @dataclass(frozen=True, slots=True)
