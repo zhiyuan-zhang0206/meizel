@@ -628,23 +628,13 @@ pub fn patch_diagnostics(
     found
 }
 
-const GOVERNED_ROLES: &[&str] = &[
-    "application",
-    "standalone",
-    "templates",
-    "tooling",
-    "frontend",
-];
-
 pub fn in_ambient_scope(path: &str, manifests: &BTreeMap<String, Manifest>) -> bool {
     let Some(root) = manifests.get("") else {
         return false;
     };
     let top = crate::model::first_component(path);
-    GOVERNED_ROLES.iter().any(|r| {
-        root.roles
-            .get(*r)
-            .is_some_and(|vs| vs.iter().any(|v| v == top))
+    root.roles.iter().any(|(role, members)| {
+        role != "tests" && role != "examples" && members.iter().any(|member| member == top)
     })
 }
 
@@ -715,7 +705,7 @@ pub fn ambient_diagnostics(
                     hints: vec![
                         "why: code that reads the world itself cannot be tested by handing it a value, and it answers differently on another machine or at another time; the world is read once, in the process's composition root, and passed down".to_string(),
                         instead.to_string(),
-                        "see: docs/conventions/python-conventions.md#composition-roots-and-required-dependencies; a file is declared a root under [roots] in its directory's meizel.toml, and only if it is one".to_string(),
+                        "see: [roots] in the directory manifest for composition roots and the kinds they may read".to_string(),
                     ],
                     debt,
                 });

@@ -5,7 +5,7 @@ A command whose first element is the current interpreter (`sys.executable`), a l
 exactly one of:
 
 - `-m <module>` with a literal module name: for a first-party module an import-like fact edge to its file;
-- a literal path of a tracked file (`"scripts/x.py"`, `Path(__file__).with_name("x.py")`,
+- a literal path of a tracked file (`"tools/task.py"`, `Path(__file__).with_name("x.py")`,
   `Path(__file__).parent / "x.py"`, `.parents[n]`, `.resolve()`, `str(...)`, or a name bound once to
   such an expression): an edge to that file. A path that resolves to nothing tracked is an error.
 

@@ -23,7 +23,9 @@ __all__ = ["emit"]
 def _source_rows(
     repo: Checkout, roles: Mapping[str, tuple[str, ...]], changed: Collection[str]
 ) -> list[BudgetRow]:
-    scopes = select_packages(roles, "application", "standalone", "tests", "tooling")
+    scopes = select_packages(
+        roles, "application", "standalone", "tests", "tooling", include_custom=True
+    )
     texts = candidates_of(repo.universe(), "python")
     judged_texts = {
         repo.root / name: repo.load_text(name)

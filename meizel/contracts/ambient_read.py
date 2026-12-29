@@ -40,8 +40,6 @@ __all__ = [
 _NO_POLICY = Policy()
 _CALL_MARK = READER_CALL_MARK
 _READERS = READERS_RULE
-# The roles whose source code is governed: what ships, the runnable templates and the tooling.
-_GOVERNED_ROLES = ("application", "standalone", "templates", "tooling", "frontend")
 _WHAT: dict[str, str] = {
     AmbientKind.ENVIRON: "the environment",
     AmbientKind.CLOCK: "the clock",
@@ -69,10 +67,7 @@ _INSTEAD_STDLIB = (
     "instead: read it in the composition root and pass the value down; a decision in the middle "
     "becomes a pure function of its inputs"
 )
-_SEE = (
-    "see: docs/conventions/python-conventions.md#composition-roots-and-required-dependencies; "
-    "a file is declared a root under [roots] in its directory's meizel.toml, and only if it is one"
-)
+_SEE = "see: [roots] in the directory manifest for composition roots and the kinds they may read"
 
 
 # The state a repository keeps (the modules that declare `[state]`) and the readers its policy lists,
@@ -88,7 +83,9 @@ def in_scope(path: str, manifests: Mapping[str, Manifest]) -> bool:
     if root is None:
         return False
     top = path.split("/", 1)[0]
-    return any(top in root.roles.get(role, ()) for role in _GOVERNED_ROLES)
+    return any(
+        top in members for role, members in root.roles.items() if role not in {"tests", "examples"}
+    )
 
 
 def _diagnostic(scan: FileScan, acquisition: Acquisition, mode: str, owner: str) -> Diagnostic:

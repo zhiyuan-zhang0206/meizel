@@ -36,17 +36,12 @@ from meizel.language.python.restricted import const_str
 from meizel.lint_common import is_test_path
 
 __all__ = [
-    "TYPE_CHECKING_DOC",
     "TYPE_CHECKING_MESSAGE",
     "TYPE_CHECKING_WHY",
     "scan_file",
     "scan_source",
     "scan_tree",
 ]
-
-# The document that states the rule against type-only guards; the diagnostic of every face that
-# reports one points here.
-TYPE_CHECKING_DOC = "docs/conventions/python-conventions.md (no `if TYPE_CHECKING:`)"
 
 # Why a direct `typing.TYPE_CHECKING` guard is a violation here, written beside the scanner that
 # records one so the guard and its cost share an owner: an application loads every dependency on the
@@ -58,14 +53,14 @@ TYPE_CHECKING_WHY = (
     "produce"
 )
 
-# The one sentence a direct guard owes its reader: the fact, the repair, why the rule exists, what
-# the guarded file now owns, and the document that states it. `meizel check` and the standalone
+# The one sentence a direct guard owes its reader: the fact, the repair, why the rule exists, and what
+# the guarded file now owns. `meizel check` and the standalone
 # adapter both print it, so the reason is written once.
 TYPE_CHECKING_MESSAGE = (
     "`if TYPE_CHECKING:` is banned — import the real type at its light owner. "
     "Runtime type-hint introspection cannot resolve a type-only import; "
     "keep heavy construction in its factory rather than hiding its type. "
-    f"Why: {TYPE_CHECKING_WHY}. See {TYPE_CHECKING_DOC}."
+    f"Why: {TYPE_CHECKING_WHY}."
 )
 
 # The calls that start a process, with where the argument list is: the index of the list argument,

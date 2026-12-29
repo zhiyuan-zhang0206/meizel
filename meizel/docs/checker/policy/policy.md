@@ -56,7 +56,7 @@ section name is `policy-syntax`, not an exemption that silently allows nothing.
 | `test-cache` | what the test result cache (`meizel test-cache`, [docs](../../meizel.md#test-result-cache)) may reuse | `env` (variables whose values join a key), `uncacheable-markers` (tests holding one are never cached; `flaky` always is) — lists |
 | `type-checking` | `if TYPE_CHECKING:` | `files` |
 | `languages` | which language frontends a run uses (`meizel/language/frontends.py`, [language frontends](../../meizel.md#language-frontends)) | `enabled` (list of frontend names, `python` and `typescript`; absent means every built-in frontend; an unknown name is refused) |
-| `typescript` | TypeScript/TSX scanning (`meizel/language/typescript/`) | `scopes`, `import-sources`, `aliases`, `extensions`, `impure-calls`, `impure-hooks`, `inlined-env-roots`, `package-dir` (lists) |
+| `typescript` | TypeScript/TSX scanning (`meizel/language/typescript/`) | `scopes`, `import-sources`, `aliases`, `extensions`, `impure-calls`, `impure-hooks`, `inlined-env-roots`, `package-dir`, `toolchain-dir` (lists) |
 
 ## Host rules
 

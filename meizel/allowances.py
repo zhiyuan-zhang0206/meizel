@@ -100,6 +100,7 @@ RULES: dict[str, dict[str, str]] = {
         "impure-hooks": NAMES,
         "inlined-env-roots": NAMES,
         "package-dir": NAMES,
+        "toolchain-dir": NAMES,
     },
     "comments": {
         "mode": NAMES,

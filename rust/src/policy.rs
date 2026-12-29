@@ -94,6 +94,7 @@ fn builtin_rule_sections(rule: &str) -> Option<BTreeMap<String, Shape>> {
                 "impure-hooks",
                 "inlined-env-roots",
                 "package-dir",
+                "toolchain-dir",
             ] {
                 m.insert(s.to_string(), Shape::Names);
             }

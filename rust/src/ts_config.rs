@@ -83,6 +83,7 @@ pub const INLINED_ENV_PREFIX: &str = "NEXT_PUBLIC_";
 
 #[derive(Debug, Clone)]
 pub struct TsConfig {
+    pub package_dirs: Vec<String>,
     pub scopes: Vec<String>,
     pub import_sources: Vec<String>,
     pub aliases: Vec<(String, String)>,
@@ -174,6 +175,7 @@ pub fn load_ts_config(policy: &Policy) -> Result<TsConfig, String> {
         exts_raw
     };
     Ok(TsConfig {
+        package_dirs: policy.names("typescript", "package-dir"),
         scopes: policy.names("typescript", "scopes"),
         import_sources: policy.names("typescript", "import-sources"),
         aliases: parse_aliases(&policy.names("typescript", "aliases"))?,

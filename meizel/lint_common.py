@@ -240,7 +240,7 @@ def _missing_frontend_dependencies(stderr: str) -> str | None:
     return (
         "the installation's TypeScript toolchain has no installed dependencies, so the analyzer "
         "cannot load the `typescript` the lockfile pins. Run `pnpm install --frozen-lockfile` "
-        "in the toolchain directory (`[typescript] package-dir` of the installing project)"
+        "in the installing project's TypeScript toolchain directory"
     )
 
 

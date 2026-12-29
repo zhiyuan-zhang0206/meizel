@@ -36,7 +36,6 @@ def test_a_hidden_directory_is_not_a_package(make_repo: RepoFactory) -> None:
 @pytest.mark.parametrize(
     ("manifest", "fragment"),
     [
-        ('[roles]\nmystery = ["a"]\n', "unknown role 'mystery'"),
         ('[roles]\napplication = ["a", "b"]\ntests = ["t", "a"]\n', "'a' is in role 'application'"),
         ('[roles]\napplication = ["a", "b", "ghost"]\ntests = ["t"]\n', "'ghost' is not a tracked"),
         ('[roles]\napplication = "a"\n', "must be a list of strings"),
@@ -76,7 +75,7 @@ def test_the_model_reads_no_file_of_its_own() -> None:
         assert name not in source, name
 
 
-@pytest.mark.parametrize("manifest", ["[uses]\n", "[roles]\nmystery = []\n", "not toml ["])
+@pytest.mark.parametrize("manifest", ["[uses]\n", "[roles]\nmystery = 1\n", "not toml ["])
 def test_the_api_fails_fast_on_an_invalid_declaration(
     make_repo: RepoFactory, manifest: str
 ) -> None:
@@ -163,7 +162,6 @@ def test_native_alias_does_not_bypass_private_module_governance(make_repo: RepoF
 @pytest.mark.parametrize(
     ("project", "extra", "fragment"),
     [
-        ('[build-system]\nbuild-backend = "setuptools.build_meta"\n', {}, "explicit Hatch"),
         ('[build-system]\nbuild-backend = "hatchling.build"\n', {}, "nonempty Hatch"),
         (
             STANDALONE_PROJECT.replace("src/meiva_embedding_service", "../escape"),
@@ -303,24 +301,16 @@ def test_standalone_project_listing_is_the_validated_metadata_owner(
     assert capsys.readouterr().out == "runtimes/embedding\n"
 
 
-@pytest.mark.parametrize(
-    ("old", "new", "fragment"),
-    [
-        ("cpu = []", "gpu = []", "CI ownership"),
-        ('typeCheckingMode = "strict"', 'typeCheckingMode = "basic"', "CI ownership"),
-        ('include = ["src", "tests"]', 'include = ["tests"]', "does not include"),
-        ('testpaths = ["tests"]', 'testpaths = ["../tests"]', "relative directory"),
-        ('testpaths = ["tests"]', 'testpaths = ["missing"]', "does not include"),
-    ],
-)
-def test_standalone_project_cannot_silently_drop_its_check_ownership(
-    make_repo: RepoFactory, old: str, new: str, fragment: str
-) -> None:
-
+def test_standalone_project_does_not_require_ci_configuration(make_repo: RepoFactory) -> None:
     files = standalone_files()
-    files["runtimes/embedding/pyproject.toml"] = STANDALONE_PROJECT.replace(old, new)
-    with pytest.raises(MeizelError, match=fragment):
-        python_modules(seat(make_repo(files)))
+    files.pop("runtimes/embedding/uv.lock")
+    files["runtimes/embedding/pyproject.toml"] = STANDALONE_PROJECT.split(
+        "[project.optional-dependencies]"
+    )[0]
+    assert (
+        python_modules(seat(make_repo(files))).standalone_projects[0].directory
+        == "runtimes/embedding"
+    )
 
 
 def test_standalone_python_outside_a_project_is_rejected(make_repo: RepoFactory) -> None:
@@ -329,17 +319,11 @@ def test_standalone_python_outside_a_project_is_rejected(make_repo: RepoFactory)
         python_modules(seat(make_repo({**standalone_files(), "runtimes/orphan.py": ""})))
 
 
-def test_project_python_outside_strict_includes_is_rejected(make_repo: RepoFactory) -> None:
-
-    with pytest.raises(MeizelError, match=r"does not include source 'helper\.py'"):
-        python_modules(seat(make_repo({**standalone_files(), "runtimes/embedding/helper.py": ""})))
-
-
-def test_project_listing_refuses_an_unknown_role(
+def test_project_listing_refuses_a_malformed_role(
     make_repo: RepoFactory, capsys: pytest.CaptureFixture[str]
 ) -> None:
     from meizel.tests.synthetic import run
 
-    root = make_repo({"meizel.toml": "[roles]\nmystery = []\n"})
+    root = make_repo({"meizel.toml": "[roles]\nmystery = 1\n"})
     assert run(root, "roles", "projects") == 2
-    assert "unknown role" in capsys.readouterr().err
+    assert "must be a list of strings" in capsys.readouterr().err

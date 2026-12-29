@@ -9,7 +9,7 @@ use crate::policy::{POLICY, load_policy};
 use crate::py_json::py_json_str;
 use crate::py_resolve::PythonModules;
 use crate::py_scanner::{ScannerShared, scan_python_source_with_deps, type_checking_message};
-use crate::roles::select_packages;
+use crate::roles::source_packages;
 use crate::scan_cache::{
     CachedPyScan, RACY_WINDOW_NS, SHARD_COUNT, ScanCacheContext, ScansIndexPayload, ScansShard,
     file_sig, load_scans, new_scans_index, now_ns, save_facts_out, save_scans_index,
@@ -54,7 +54,12 @@ pub fn hash_policy_and_manifests(universe: &Universe) -> (String, String) {
 pub fn hash_py_layout(universe: &Universe) -> String {
     let mut buf = Vec::new();
     for p in &universe.files_sorted {
-        if p.ends_with(".py") || p.ends_with("/pyproject.toml") || p == "meizel.toml" {
+        let name = basename(p);
+        if p.ends_with(".py")
+            || p.ends_with("/pyproject.toml")
+            || p == "meizel.toml"
+            || (name.starts_with("requirements") && name.ends_with(".txt"))
+        {
             buf.extend_from_slice(p.as_bytes());
             buf.push(0);
             if p.ends_with("/pyproject.toml") {
@@ -71,8 +76,8 @@ pub fn hash_ts_layout(universe: &Universe) -> String {
     for p in &universe.files_sorted {
         buf.extend_from_slice(p.as_bytes());
         buf.push(0);
-        let name = basename(p);
-        if (name.starts_with("tsconfig") && name.ends_with(".json")) || name == "package.json" {
+        // A referenced or extended config can use any JSON filename.
+        if p.ends_with(".json") || p.ends_with(".jsonc") {
             buf.extend_from_slice(universe.load_text(p).unwrap_or_default().as_bytes());
             buf.push(0);
         }
@@ -172,7 +177,7 @@ pub fn run_facts(
     let root_roles = manifests.get("").map(|m| &m.roles);
     let mut packages: Vec<String> = root_roles
         .map(|r| {
-            select_packages(
+            source_packages(
                 r,
                 &["application", "standalone", "tooling", "templates", "tests"],
             )

@@ -28,16 +28,18 @@ repository can narrow selection in its tracked `meizel.policy.toml`:
 
 ## Coverage today
 
-Wave 1 (2026-10-23) judged `src/lib`; Wave 2 (2026-10-28) expanded coverage
-across `ui/web`, and `src/components` subdirectories are listed one by one so
-every subdirectory is judged and any new subdirectory is visible.
+Each import uses the nearest `tsconfig.json`. Its `extends` chain and the
+referenced project owning the importer supply `paths` and `baseUrl`. Build and
+lint configs enter analysis when the active project extends or references them.
 
-The nearest `tsconfig.json`, its `extends`, `paths`, module-resolution mode and
-installed package exports govern imports. Project dependencies/config extensions
-must be available in the inspected checkout. No installation is attempted.
-Optional `aliases` override compiler paths for deliberate source mappings:
-`@pkg=packages/pkg/src/index.ts`, `@pkg/*=packages/pkg/src/*`, or `@/=src/`.
-The compiler performs extension substitution, including `.js` to `.ts`.
+`[typescript].package-dir` lists the source packages whose names participate in
+workspace resolution. Omit it to discover admitted `package.json` files. For
+example, `package-dir = ["packages/contracts", "apps/web"]` makes both package
+names available without installing a workspace. Package entry points and exports
+select the source, and extension substitution handles imports such as `.js` to
+`.ts`. If exports point only to build output, use an explicit source mapping via
+`aliases`, such as `@pkg=packages/pkg/src/index.ts` or
+`@pkg/*=packages/pkg/src/*`. The Rust engine resolves these imports without Node.
 Only tracked repository targets become first-party facts; unresolved relative,
 workspace-package and configured-alias imports are explicit `unresolved-import`
 diagnostics. Computed loaders require the same policy-approved `[loads]` or

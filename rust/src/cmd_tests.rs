@@ -17,7 +17,7 @@ use rusqlite::{Connection, Error as SqliteError, ErrorCode, params};
 use rustc_hash::{FxHashMap, FxHashSet};
 use sha2::{Digest, Sha256};
 
-use crate::roles::{check_table as check_roles_table, select_packages};
+use crate::roles::check_table as check_roles_table;
 use crate::universe::{Universe, walk_non_git_files};
 
 const FACT_DYNAMIC_FIXTURE: i64 = 1;
@@ -47,13 +47,6 @@ const CACHE_LIST_SQL: &str = "SELECT k, v FROM scan_cache WHERE substr(k, 1, ?) 
 const CACHE_DELETE_SQL: &str = "DELETE FROM scan_cache WHERE k = ?";
 const CACHE_EVICT_SQL: &str = "SELECT rowid, sz FROM scan_cache WHERE (substr(k, 1, 5) = 'pass:') = ? ORDER BY used_at, rowid LIMIT 256";
 
-const CODE_ROLE_NAMES: &[&str] = &[
-    "application",
-    "standalone",
-    "templates",
-    "examples",
-    "tooling",
-];
 const CONFIG_EXACT: &[&str] = &[
     "pyproject.toml",
     "pytest.ini",
@@ -3202,8 +3195,10 @@ fn discover_top_packages(
                 .join("; ");
             return Err(format!("meizel.toml: invalid [roles]: {joined}"));
         }
-        let mut tops: BTreeSet<String> = select_packages(&found, CODE_ROLE_NAMES)
+        let mut tops: BTreeSet<String> = found
             .into_iter()
+            .filter(|(role, _)| role != "frontend")
+            .flat_map(|(_, members)| members)
             .collect();
         tops.insert("tests".to_string());
         return Ok(tops);

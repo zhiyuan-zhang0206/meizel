@@ -410,7 +410,6 @@ PATCH_REASONING = {
         "instead: inject the dependency as a parameter; a name that is optional by design is "
         "asserted to exist before it is patched, or the test builds the object that lacks it. "
         "`missing-patch-target` is the same defect on a first-party module and cannot be recorded",
-        "see: docs/conventions/python-conventions.md#test-seams-in-another-shape",
     ),
     Code.TEST_SUBCLASS_OVERRIDE: (
         "why: a test class that overrides one method of production code replaces behavior by "
@@ -418,7 +417,6 @@ PATCH_REASONING = {
         "instead: give the production class the value it reads as a constructor field and build "
         "the real class with it; lift the overridden decision into a pure function; make the "
         "fault with a real resource; only a fault no real resource can make takes a narrow "
-        "Protocol in base/ with its fake in base's tests/",
-        "see: docs/conventions/python-conventions.md#test-seams-in-another-shape",
+        "Protocol with a fake in the owning module's tests",
     ),
 }

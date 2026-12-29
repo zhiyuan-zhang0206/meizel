@@ -7,7 +7,7 @@ from collections import deque
 from collections.abc import Callable, Iterable, Mapping
 from typing import TypeGuard
 
-from meizel.roles import parse_roles, pytest_test_hosts, select_packages
+from meizel.roles import parse_roles, pytest_test_hosts
 from meizel.source_text import object_mapping
 from meizel.test_graph.model import (
     FileTestFacts,
@@ -29,7 +29,6 @@ __all__ = [
     "resolve_test_checkout",
 ]
 
-_CODE_ROLE_NAMES = ("application", "standalone", "templates", "examples", "tooling")
 _CONFIG_EXACT = frozenset(
     {"pyproject.toml", "pytest.ini", "meizel.policy.toml", "meizel.toml", "path_scopes.toml"}
 )
@@ -70,8 +69,8 @@ def _discover_top_packages(
     root_manifest = manifests.get("meizel.toml")
     if root_manifest is not None and "[roles]" in root_manifest:
         roles = parse_roles(root_manifest, label="meizel.toml")
-        selected = select_packages(roles, *_CODE_ROLE_NAMES)
-        return frozenset((*selected, "tests"))
+        selected = {top for role, members in roles.items() if role != "frontend" for top in members}
+        return frozenset(selected | {"tests"})
     tops = {rel.split("/", 1)[0] for rel in python_files if "/" in rel}
     return frozenset(tops | {"tests"})
 

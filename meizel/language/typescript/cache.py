@@ -17,7 +17,18 @@ from meizel.language.typescript.compiler import load_ts_config
 
 __all__ = ["scan_typescript_cached"]
 
-_TS_WORLD_SUFFIXES = (".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", ".json")
+_TS_WORLD_SUFFIXES = (
+    ".ts",
+    ".tsx",
+    ".mts",
+    ".cts",
+    ".js",
+    ".jsx",
+    ".mjs",
+    ".cjs",
+    ".json",
+    ".jsonc",
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -43,6 +54,7 @@ def _ts_batch_key(
         "scanner": universe.repo.scanner_digest(),
         "paths": paths,
         "config": {
+            "package_dirs": list(cfg.package_dirs),
             "scopes": list(cfg.scopes),
             "import_sources": list(cfg.import_sources),
             "aliases": [[a, b] for a, b in cfg.aliases],

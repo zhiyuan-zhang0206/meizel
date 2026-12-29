@@ -8,7 +8,7 @@ use sha2::{Digest, Sha256};
 
 use crate::model::{py_repr, within};
 use crate::py_json::{PyJson, format_pretty};
-use crate::roles::select_packages;
+use crate::roles::source_packages;
 use crate::universe::{MANIFEST, Universe};
 
 pub const HARD_CEILING: usize = 1000;
@@ -361,7 +361,7 @@ fn source_snapshot(
     changed: &FxHashSet<String>,
     py_texts: &FxHashMap<String, String>,
 ) -> Snapshot {
-    let scopes = select_packages(roles, &["application", "standalone", "tests", "tooling"]);
+    let scopes = source_packages(roles, &["application", "standalone", "tests", "tooling"]);
     let py_files: Vec<&String> = universe
         .files_sorted
         .iter()
@@ -699,8 +699,6 @@ pub fn emit(
 
 const FILE_CEILING_GUIDANCE: &str = "the file budget leaves room for cohesive logic behind a small interface; review responsibility boundaries, separate pure decisions from I/O orchestration, and use one of 3 clean refactoring shapes instead of mechanical shallow splits (*_part[0-9].py or naked *_helpers.py): (1) extract pure data contracts to contracts.py, (2) extract strict Pure Core module, (3) create a cohesive subpackage with a narrow meizel.toml exports door";
 const DIRECTORY_CEILING_GUIDANCE: &str = "the entry cap bounds the concepts at one directory, not total project size; directory depth is unrestricted, so group related behavior into cohesive subpackages with narrow meizel.toml exports doors";
-const BUDGET_DOC: &str =
-    "docs/conventions/python-conventions.md (per-file line budget, directory budget)";
 const FILE_CEILING_WHY: &str = "a file's length is how much of it one reader, one diff and one test run have to hold at once, so past the ceiling every change to this file reopens the whole of it and nobody can say what its interface leaves out — whoever crosses the line owns finding that boundary, and a split that only shortens the file leaves the same boundary in two places";
 const DIRECTORY_CEILING_WHY: &str = "past the cap each addition buries another name a reader needs to find anything here, so whoever stays over it owns regrouping the behavior into a subpackage rather than adding one more sibling";
 const BINARY_WINDOW: usize = 8192;
@@ -920,7 +918,7 @@ pub fn run_budgets_check(
             if let Some((_, msg)) = problems.first() {
                 return Err(format!("{MANIFEST}: invalid [roles]: {msg}"));
             }
-            select_packages(&roles, &["application", "standalone", "tests", "tooling"])
+            source_packages(&roles, &["application", "standalone", "tests", "tooling"])
         } else {
             Vec::new()
         }
@@ -971,14 +969,14 @@ pub fn run_budgets_check(
     for (name, count) in &by_parts {
         if *count > HARD_CEILING {
             violations.push(format!(
-                "{name}:{count}: file is {count} lines, over the {HARD_CEILING}-line hard ceiling — {FILE_CEILING_GUIDANCE}; {FILE_CEILING_WHY}. See {BUDGET_DOC}."
+                "{name}:{count}: file is {count} lines, over the {HARD_CEILING}-line hard ceiling — {FILE_CEILING_GUIDANCE}; {FILE_CEILING_WHY}."
             ));
         }
     }
     for (name, count) in &judged {
         if *count > DIRECTORY_CEILING {
             violations.push(format!(
-                "{name}: directory has {count} direct entries, over the {DIRECTORY_CEILING}-entry cap — {DIRECTORY_CEILING_GUIDANCE}; {DIRECTORY_CEILING_WHY}. See {BUDGET_DOC}."
+                "{name}: directory has {count} direct entries, over the {DIRECTORY_CEILING}-entry cap — {DIRECTORY_CEILING_GUIDANCE}; {DIRECTORY_CEILING_WHY}."
             ));
         }
     }

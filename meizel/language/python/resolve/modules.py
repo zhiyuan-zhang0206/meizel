@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from meizel.graph.universe import MANIFEST, Universe
 from meizel.language.python.resolve.layout import (
     StandaloneProject,
-    project_metadata_paths,
+    project_markers,
     standalone_projects,
 )
 
@@ -104,9 +104,15 @@ class PythonModules:
 
 def _build(universe: Universe) -> PythonModules:
     root_manifest = universe.repo.load_text(MANIFEST) if MANIFEST in universe.files else ""
-    names = project_metadata_paths(universe.files, root_manifest)
-    texts = {name: universe.repo.load_text(name) for name in names}
-    return PythonModules(universe, standalone_projects(universe.files, root_manifest, texts))
+    markers = project_markers(universe.files, root_manifest)
+    texts = {
+        path: universe.repo.load_text(path)
+        for path in markers.values()
+        if path.endswith("/pyproject.toml")
+    }
+    return PythonModules(
+        universe, standalone_projects(universe.files, root_manifest, markers, texts)
+    )
 
 
 # The module view of `universe`, built on first use: the metadata of independently packaged projects is

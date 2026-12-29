@@ -1,11 +1,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use oxc_allocator::Allocator;
 use oxc_ast::ast::*;
 use oxc_parser::Parser;
-use oxc_resolver::{AliasValue, ResolveOptions, Resolver, TsconfigOptions, TsconfigReferences};
+use oxc_resolver::{
+    ResolveOptions, ResolverGeneric, TsconfigDiscovery, TsconfigOptions, TsconfigReferences,
+};
 use oxc_semantic::{Scoping, SemanticBuilder, SymbolId};
 use oxc_span::{GetSpan, SourceType, Span};
 use rayon::prelude::*;
@@ -16,6 +18,7 @@ use crate::model::{
     Patch, Problem, PurityItem, Restricted, TypeCastSite, is_test_file,
 };
 use crate::ts_config::TsConfig;
+use crate::ts_workspace::Workspace;
 use crate::universe::Universe;
 
 const GLOBAL_OBJECTS: &[&str] = &["globalThis", "window", "self", "global"];
@@ -82,15 +85,14 @@ fn ts_call_kind(name: &str) -> Option<&'static str> {
     }
 }
 
-type ResolverCache = FxHashMap<Option<PathBuf>, (Resolver, Vec<String>)>;
+type TsResolver = ResolverGeneric<Workspace>;
 
 struct TsResolverCtx<'u> {
     universe: &'u Universe,
     root: PathBuf,
     canon_root: PathBuf,
-    packages: FxHashSet<String>,
-    tsconfig_paths: FxHashMap<String, Vec<String>>,
-    resolvers: Mutex<ResolverCache>,
+    workspace: Workspace,
+    resolvers: Mutex<FxHashMap<Option<PathBuf>, Arc<TsResolver>>>,
     config_aliases: Vec<(String, String)>,
 }
 
@@ -98,24 +100,23 @@ impl<'u> TsResolverCtx<'u> {
     fn new(universe: &'u Universe, config: &TsConfig) -> Self {
         let root = universe.root.clone();
         let canon_root = std::fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
-        let mut packages = FxHashSet::default();
-        for f in &universe.files_sorted {
-            if f.ends_with("package.json")
-                && let Ok(txt) = universe.load_text(f)
-                && let Ok(v) = serde_json::from_str::<serde_json::Value>(&txt)
-                && let Some(name) = v.get("name").and_then(|n| n.as_str())
-            {
-                packages.insert(name.to_string());
-            }
-        }
         Self {
             universe,
             root,
             canon_root,
-            packages,
-            tsconfig_paths: FxHashMap::default(),
-            resolvers: Mutex::new(FxHashMap::default()),
-            config_aliases: config.aliases.clone(),
+            workspace: Workspace::discover(universe, &config.package_dirs),
+            resolvers: Mutex::default(),
+            config_aliases: config
+                .aliases
+                .iter()
+                .map(|(pattern, target)| {
+                    if pattern.ends_with('/') {
+                        (format!("{pattern}*"), format!("{target}*"))
+                    } else {
+                        (pattern.clone(), target.clone())
+                    }
+                })
+                .collect(),
         }
     }
 
@@ -138,49 +139,24 @@ impl<'u> TsResolverCtx<'u> {
         None
     }
 
-    fn read_tsconfig_path_keys(tsconfig: &Path) -> Vec<String> {
-        let Ok(text) = std::fs::read_to_string(tsconfig) else {
-            return Vec::new();
-        };
-        let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
-            return Vec::new();
-        };
-        v.get("compilerOptions")
-            .and_then(|c| c.get("paths"))
-            .and_then(|p| p.as_object())
-            .map(|o| o.keys().cloned().collect())
-            .unwrap_or_default()
+    fn resolver(&self, importer: &Path) -> Arc<TsResolver> {
+        let tsconfig = self.nearest_tsconfig(importer);
+        let mut cache = self.resolvers.lock().unwrap();
+        Arc::clone(
+            cache
+                .entry(tsconfig.clone())
+                .or_insert_with(|| Arc::new(self.build_resolver(tsconfig))),
+        )
     }
 
-    fn build_resolver(&self, tsconfig: &Option<PathBuf>) -> (Resolver, Vec<String>) {
-        let mut alias = Vec::new();
-        let mut path_keys = Vec::new();
-        for (pat, target) in &self.config_aliases {
-            let key = if pat.ends_with('/') {
-                format!("{pat}*")
-            } else {
-                pat.clone()
-            };
-            path_keys.push(key);
-            let clean_pat = pat.trim_end_matches('/');
-            let abs_target = self.root.join(target.trim_end_matches('/'));
-            alias.push((
-                clean_pat.to_string(),
-                vec![AliasValue::Path(abs_target.to_string_lossy().to_string())],
-            ));
-        }
-        if let Some(tc) = tsconfig {
-            path_keys.extend(Self::read_tsconfig_path_keys(tc));
-        }
-        let tsconfig_opt = tsconfig.as_ref().map(|p| {
-            oxc_resolver::TsconfigDiscovery::Manual(TsconfigOptions {
-                config_file: p.clone(),
-                references: TsconfigReferences::Disabled,
-            })
-        });
+    fn build_resolver(&self, tsconfig: Option<PathBuf>) -> TsResolver {
         let opts = ResolveOptions {
-            alias,
-            tsconfig: tsconfig_opt,
+            tsconfig: tsconfig.map(|config_file| {
+                TsconfigDiscovery::Manual(TsconfigOptions {
+                    config_file,
+                    references: TsconfigReferences::Auto,
+                })
+            }),
             extensions: vec![
                 ".ts".to_string(),
                 ".tsx".to_string(),
@@ -226,73 +202,91 @@ impl<'u> TsResolverCtx<'u> {
             ],
             main_fields: vec![
                 "types".to_string(),
-                "module".to_string(),
+                "typings".to_string(),
                 "main".to_string(),
             ],
             ..ResolveOptions::default()
         };
-        (Resolver::new(opts), path_keys)
+        TsResolver::new_with_file_system(self.workspace.clone(), opts)
     }
 
     fn resolve(&self, spec: &str, importer_rel: &str) -> Option<String> {
-        let clean = spec.split(['?', '#']).next().unwrap_or(spec);
-        let importer_abs = self.root.join(importer_rel);
-        let importer_dir = importer_abs.parent()?;
-        let tc = self.nearest_tsconfig(&importer_abs);
-
-        let mut cache = self.resolvers.lock().unwrap();
-        let (resolver, _) = cache
-            .entry(tc.clone())
-            .or_insert_with(|| self.build_resolver(&tc));
-        if let Ok(res) = resolver.resolve(importer_dir, clean) {
-            let resolved_abs = res.full_path();
-            if let Ok(rel) = resolved_abs
-                .strip_prefix(&self.root)
-                .or_else(|_| resolved_abs.strip_prefix(&self.canon_root))
-            {
-                return Some(rel.to_string_lossy().replace('\\', "/"));
-            }
-            return None;
+        let clean = clean_specifier(spec);
+        let importer = self.root.join(importer_rel);
+        let resolver = self.resolver(&importer);
+        let alias = self
+            .config_aliases
+            .iter()
+            .filter_map(|(pattern, target)| {
+                alias_match(pattern, clean)
+                    .map(|(priority, matched)| (priority, target.replace('*', matched)))
+            })
+            .max_by_key(|(priority, _)| *priority);
+        let resolved = alias
+            .and_then(|(_, target)| {
+                resolver
+                    .resolve_file(&importer, self.root.join(target).to_str()?)
+                    .ok()
+            })
+            .or_else(|| resolver.resolve_file(&importer, clean).ok());
+        if let Some(resolved) = resolved {
+            return self.relative(&resolved.full_path());
         }
-        // Fallback: relative tracked non-code asset
+        // Non-code assets are graph targets too.
         if clean.starts_with('.') {
-            let cand = normalize_join(importer_dir, clean);
-            if let Ok(rel) = cand
-                .strip_prefix(&self.root)
-                .or_else(|_| cand.strip_prefix(&self.canon_root))
-            {
-                let rs = rel.to_string_lossy().replace('\\', "/");
-                if self.universe.files.contains(&rs) {
-                    return Some(rs);
-                }
-            }
+            let relative = self.relative(&normalize_join(importer.parent()?, clean))?;
+            return self.universe.files.contains(&relative).then_some(relative);
         }
         None
     }
 
+    fn relative(&self, path: &Path) -> Option<String> {
+        path.strip_prefix(&self.root)
+            .or_else(|_| path.strip_prefix(&self.canon_root))
+            .ok()
+            .map(|path| path.to_string_lossy().replace('\\', "/"))
+    }
+
     fn local_specifier(&self, spec: &str, importer_rel: &str) -> bool {
-        if spec.starts_with('.') {
+        let spec = clean_specifier(spec);
+        if spec.starts_with(['.', '#']) || self.workspace.owns(spec) {
             return true;
         }
         if self
-            .packages
+            .config_aliases
             .iter()
-            .any(|name| spec == name || spec.starts_with(&format!("{name}/")))
+            .any(|(pattern, _)| alias_match(pattern, spec).is_some())
         {
             return true;
         }
-        let importer_abs = self.root.join(importer_rel);
-        let tc = self.nearest_tsconfig(&importer_abs);
-        let mut cache = self.resolvers.lock().unwrap();
-        let (_, path_keys) = cache
-            .entry(tc.clone())
-            .or_insert_with(|| self.build_resolver(&tc));
-        let _ = &self.tsconfig_paths;
-        path_keys.iter().any(|pat| match pat.split_once('*') {
-            None => spec == pat,
-            Some((pre, suf)) => spec.starts_with(pre) && spec.ends_with(suf),
-        })
+        let importer = self.root.join(importer_rel);
+        self.resolver(&importer)
+            .find_tsconfig(importer)
+            .ok()
+            .flatten()
+            .and_then(|config| config.compiler_options.paths.clone())
+            .is_some_and(|paths| {
+                paths
+                    .keys()
+                    .any(|pattern| alias_match(pattern, spec).is_some())
+            })
     }
+}
+
+fn clean_specifier(spec: &str) -> &str {
+    let offset = usize::from(spec.starts_with('#'));
+    let suffix = spec[offset..]
+        .find(['?', '#'])
+        .map_or(spec.len(), |index| offset + index);
+    &spec[..suffix]
+}
+
+fn alias_match<'a>(pattern: &str, spec: &'a str) -> Option<(usize, &'a str)> {
+    if let Some((prefix, suffix)) = pattern.split_once('*') {
+        let matched = spec.strip_prefix(prefix)?.strip_suffix(suffix)?;
+        return Some((prefix.len(), matched));
+    }
+    (pattern == spec).then_some((usize::MAX, ""))
 }
 
 fn normalize_join(base: &Path, rel: &str) -> PathBuf {

@@ -7,7 +7,7 @@ directory, the platform, a process id, randomness or the state the repository ke
 an event bus: whatever its policy declares) instead of being handed it cannot be tested by handing
 it a value, and answers differently on another
 machine or at another time. The rule is the red line of
-[the conventions](../../../docs/conventions/python-conventions.md#composition-roots-and-required-dependencies):
+[the ambient kind reference](../ambient-kinds.md):
 the world is read once, in a composition root, and passed down. Meizel makes that checkable by
 recording each point where a file reaches the world and asking its directory manifest whether the
 file is allowed to.
