@@ -29,7 +29,6 @@ from meizel.test_graph.dependency_paths import (
     local_path,
     path_owner,
     scope_node,
-    within,
 )
 from meizel.test_graph.lanes import derive_test_lanes
 from meizel.test_graph.model import TestGraphState
@@ -147,12 +146,20 @@ def _is_profile_enabled(profile: RunnerProfile, languages: set[str]) -> bool:
     return ("python" if profile.runner == "pytest" else "typescript") in languages
 
 
-def _test_reasons(test: str, view: Consumption, inputs: set[str]) -> set[str]:
-    reasons = set(view.native_reasons.get(test, ()))
-    for path in inputs:
-        if (facts := view.ts_facts.get(path)) is not None:
-            reasons.update(facts.native_reasons)
-    return reasons
+def _inherited_native_reasons(graph: Consumption, view: Consumption) -> dict[str, str]:
+    sources: dict[str, list[str]] = defaultdict(list)
+    for source, facts in view.ts_facts.items():
+        if facts.native_reasons:
+            sources[min(facts.native_reasons)].append(source)
+    inherited: dict[str, str] = {}
+    for reason, pending in sorted(sources.items()):
+        while pending:
+            path = pending.pop()
+            if path in inherited:
+                continue
+            inherited[path] = reason
+            pending.extend(graph.reverse.get(path, ()))
+    return inherited
 
 
 def query_tests(
@@ -175,30 +182,39 @@ def query_tests(
             graph.problem(
                 profile.config or profile.package or ".", profile.incomplete_reason, profile.package
             )
-    affected, scopes, global_change = affected_paths(graph, query.changed)
-    forward = graph.forward_inputs()
+    listed = tests | {runner_profile_node(profile) for profile in profiles} if listing else set()
+    affected, scopes, global_change, diagnostics = affected_paths(graph, query.changed, listed)
+    # Dynamic imports already consume every admitted input in their package scope.
+    opaque = graph.consumers_of(
+        {
+            path
+            for path, reason in head_view.opaque.items()
+            if not reason.startswith("dynamic-import:")
+        },
+        include_dynamic=False,
+    )
+    inherited = _inherited_native_reasons(graph, head_view)
     native: dict[str, str] = {}
     selected: list[str] = []
     for test in sorted(tests):
-        inputs = input_paths(forward, test)
-        held = _test_reasons(test, head_view, inputs)
-        if held:
-            native[test] = min(held)
+        reasons = set(head_view.native_reasons.get(test, ()))
+        if test in inherited:
+            reasons.add(inherited[test])
+        if reasons:
+            native[test] = min(reasons)
         if (
             listing
             or global_change
             or test in affected
             or test in head_view.pytest_unbounded
-            or any(p in head_view.opaque for p in inputs)
+            or test in opaque
         ):
             selected.append(test)
     decision = "FULL" if scopes else "SELECTED"
     reason = (
         "incomplete-dependencies" if scopes else "affected" if selected else "no-affected-tests"
     )
-    return TestQuery(
-        decision, reason, tuple(selected), native, tuple(sorted(graph.problems)), scopes
-    )
+    return TestQuery(decision, reason, tuple(selected), native, diagnostics, scopes)
 
 
 def _run_profiles(
@@ -274,6 +290,8 @@ def prepare_run(
     readers: DependencyReaders,
     request: RunRequest,
     digests: Mapping[str, str],
+    *,
+    use_cache: bool = True,
 ) -> PreparedRun:
     query = ImpactQuery(
         (),
@@ -283,14 +301,19 @@ def prepare_run(
         include_tests=True,
         package=request.package,
         config=request.config,
+        use_cache=use_cache,
+        digests=digests,
     )
     graph, _, _ = dependency_graph(head, None, query, readers)
     profiles, package, config, error = _run_profiles(graph.profiles, request)
+    relevant = graph.relevant_problems(
+        {path for profile in profiles for path in (*profile.files, runner_profile_node(profile))},
+        include_inputs=True,
+    )
     issues = {
-        RunIssue(issue.code, issue.path, scope or ".")
-        for issue, scopes in graph.problems.items()
+        RunIssue(issue.code, issue.path, scope)
+        for issue, scopes in relevant.items()
         for scope in scopes
-        if within(package, scope) or within(scope, package)
     }
     if error is not None:
         issues.add(RunIssue(error, config or ".", package or "."))

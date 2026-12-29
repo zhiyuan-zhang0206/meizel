@@ -9,8 +9,10 @@ use serde_json::Value;
 use crate::cmd_query::python_reverse_edges;
 use crate::model::parent_of;
 use crate::policy::{Policy, parse_policy_text};
+use crate::scan_cache::ScanCacheContext;
 use crate::ts_config::is_project;
-use crate::ts_scanner::{discover_typescript_tests, scan_dependencies};
+use crate::ts_dependency_cache::scan_dependencies_cached;
+use crate::ts_scanner::discover_typescript_tests;
 use crate::ts_workspace::package_name;
 use crate::universe::{Universe, path_glob};
 
@@ -28,10 +30,17 @@ struct GraphQuery<'a> {
     include_tests: bool,
     package: Option<&'a str>,
     config: Option<&'a str>,
+    cache: &'a ScanCacheContext,
+    digests: Option<&'a BTreeMap<String, String>>,
 }
 
 impl<'a> GraphQuery<'a> {
-    fn impact(changed: &'a [String], language: &'a str, base_ref: Option<&'a str>) -> Self {
+    fn impact(
+        changed: &'a [String],
+        language: &'a str,
+        base_ref: Option<&'a str>,
+        cache: &'a ScanCacheContext,
+    ) -> Self {
         Self {
             changed,
             language,
@@ -39,6 +48,8 @@ impl<'a> GraphQuery<'a> {
             include_tests: false,
             package: None,
             config: None,
+            cache,
+            digests: None,
         }
     }
 }
@@ -222,6 +233,16 @@ impl Consumption {
     }
 
     fn problem(&mut self, path: &str, code: &str, scope: &str) {
+        let scope = if scope.is_empty() {
+            let directory = parent_of(path);
+            if directory.is_empty() {
+                path
+            } else {
+                directory
+            }
+        } else {
+            scope
+        };
         self.problems
             .entry(Issue {
                 path: path.to_owned(),
@@ -244,24 +265,91 @@ impl Consumption {
         forward
     }
 
-    fn reachable(&self, seeds: BTreeSet<String>) -> BTreeSet<String> {
+    fn reachable(&self, seeds: BTreeSet<String>, include_dynamic: bool) -> BTreeSet<String> {
         let mut reached: BTreeSet<_> = seeds
             .iter()
             .map(|path| node("bytes", path))
             .filter(|path| self.reverse.contains_key(path))
             .collect();
         reached.extend(seeds);
+        self.consumers_of(reached, include_dynamic)
+    }
+
+    fn consumers_of(
+        &self,
+        mut reached: BTreeSet<String>,
+        include_dynamic: bool,
+    ) -> BTreeSet<String> {
         let mut pending: VecDeque<_> = reached.iter().cloned().collect();
         while let Some(path) = pending.pop_front() {
             if let Some(consumers) = self.reverse.get(&path) {
                 for consumer in consumers {
-                    if reached.insert(consumer.clone()) {
+                    if (include_dynamic || !consumer.starts_with("\0ts-dynamic-inputs:"))
+                        && reached.insert(consumer.clone())
+                    {
                         pending.push_back(consumer.clone());
                     }
                 }
             }
         }
         reached
+    }
+
+    fn local_scopes<'a>(&'a self, path: &'a str) -> impl Iterator<Item = &'a str> {
+        std::iter::successors((!path.is_empty()).then_some(path), move |current| {
+            let parent = parent_of(current);
+            (!parent.is_empty() && !self.execution_roots.contains(*current)).then_some(parent)
+        })
+    }
+
+    fn relevant_problems(
+        &self,
+        paths: BTreeSet<String>,
+        include_inputs: bool,
+    ) -> BTreeMap<Issue, BTreeSet<String>> {
+        if self.problems.is_empty() {
+            return BTreeMap::new();
+        }
+        let mut forward = if include_inputs {
+            self.forward()
+        } else {
+            BTreeMap::new()
+        };
+        // Dynamic candidates are possible inputs to an already unbounded file.
+        forward.retain(|path, _| !path.starts_with("\0ts-dynamic-inputs:"));
+        let inputs = if include_inputs {
+            runner_queries::inputs(&forward, "", Some(paths))
+        } else {
+            paths
+        };
+        let mut scopes = BTreeSet::from(["."]);
+        for path in &inputs {
+            if path.starts_with("\0contract:") {
+                for source in forward.get(path).into_iter().flatten() {
+                    if let Some(source) = source.strip_prefix("\0bytes:") {
+                        scopes.extend(self.local_scopes(source));
+                    }
+                }
+            } else if let Some(source) = ["\0py-pins:", "\0ts-pins:", "\0project:"]
+                .iter()
+                .find_map(|prefix| path.strip_prefix(prefix))
+            {
+                scopes.extend(self.local_scopes(source));
+            } else if !path.starts_with('\0') {
+                scopes.extend(self.local_scopes(path));
+            }
+        }
+        self.problems
+            .iter()
+            .filter_map(|(issue, owners)| {
+                let selected: BTreeSet<_> = owners
+                    .iter()
+                    .filter(|scope| scopes.contains(scope.as_str()))
+                    .cloned()
+                    .collect();
+                (!selected.is_empty()).then(|| (issue.clone(), selected))
+            })
+            .collect()
     }
 }
 
@@ -652,10 +740,19 @@ fn add_typescript(
     graph: &mut Consumption,
     policy: &Policy,
     query: &GraphQuery<'_>,
+    digests: Option<&BTreeMap<String, String>>,
+    use_cache: bool,
 ) {
     let layout = typescript_layout(universe, graph, policy);
     let paths = universe.files_ending(SOURCE_EXTENSIONS);
-    let scan = scan_dependencies(universe, &paths, policy, query.include_tests);
+    let scan = scan_dependencies_cached(
+        universe,
+        &paths,
+        policy,
+        query.include_tests,
+        digests,
+        use_cache,
+    );
     if query.include_tests {
         let explicit_configs = query
             .config
@@ -745,21 +842,32 @@ fn add_typescript(
     for path in universe.files_ending(&[".css"]) {
         add_css(universe, graph, &path, &layout);
     }
-    let mut import_providers: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    let mut providers_by_package = BTreeMap::<String, BTreeSet<String>>::new();
+    let mut dynamic = BTreeSet::new();
     for (src, facts) in scan.sources {
         let package = owners[src.as_str()];
         if let Some(config) = facts.config {
             graph.consumes(&src, [config]);
         }
         if facts.dynamic {
-            graph.problem(&src, "dynamic-import", "");
+            dynamic.insert(src.clone());
         }
         for import in facts.imports {
             let clean = crate::ts_scanner::clean_specifier(&import.specifier);
             let name = package_name(clean).unwrap_or("");
             let suffix = &import.specifier[clean.len()..];
-            if !matches!(suffix, "" | "?raw" | "?url") {
-                graph.problem(&src, "unknown-typescript-loader", "");
+            if !matches!(
+                suffix,
+                "" | "?raw"
+                    | "?url"
+                    | "?inline"
+                    | "?react"
+                    | "?worker"
+                    | "?sharedworker"
+                    | "?worker&url"
+                    | "?worker&inline"
+            ) {
+                graph.problem(&src, "unknown-typescript-loader", package);
             }
             if !import.targets.is_empty() {
                 if matches!(suffix, "?raw" | "?url") {
@@ -770,11 +878,11 @@ fn add_typescript(
                 for target in &import.targets {
                     let provider = owner(target, &layout.roots);
                     if provider != package {
-                        import_providers
-                            .entry(package)
+                        providers_by_package
+                            .entry(package.to_owned())
                             .or_default()
-                            .insert(provider);
-                        graph.consumes(&node("ts-pins", package), [node("ts-pins", provider)]);
+                            .insert(provider.to_owned());
+                        graph.consumes(&src, [node("ts-pins", provider)]);
                     }
                 }
             } else if !NODE_BUILTINS
@@ -784,25 +892,7 @@ fn add_typescript(
                 && (import.local || layout.providers.contains_key(name))
             {
                 let providers = layout.providers.get(name);
-                let target = clean
-                    .starts_with('.')
-                    .then(|| local_path(parent_of(&src), clean))
-                    .flatten();
-                let scope = providers
-                    .filter(|providers| providers.len() == 1)
-                    .and_then(BTreeSet::first)
-                    .map_or_else(
-                        || {
-                            target
-                                .as_ref()
-                                .map_or(package, |path| owner(path, &layout.roots))
-                        },
-                        String::as_str,
-                    );
                 graph.problem(&src, "unresolved-typescript-import", package);
-                if !scope.is_empty() && scope != package {
-                    graph.problem(&src, "unresolved-typescript-import", scope);
-                }
                 for provider in providers.into_iter().flatten() {
                     graph.consumes(
                         &src,
@@ -813,6 +903,10 @@ fn add_typescript(
         }
     }
     for package in packages {
+        let observed = providers_by_package
+            .get(package)
+            .cloned()
+            .unwrap_or_default();
         for (name, version) in layout.dependencies(package) {
             let mut providers = layout.providers.get(&name).cloned().unwrap_or_default();
             if let Some(target) = version.as_str().and_then(|spec| {
@@ -847,10 +941,11 @@ fn add_typescript(
                 .filter(|provider| provider.as_str() != package)
             {
                 graph.consumes(&node("ts-pins", package), [node("ts-pins", provider)]);
-                if !import_providers
-                    .get(package)
-                    .is_some_and(|inputs| inputs.contains(provider.as_str()))
-                {
+                providers_by_package
+                    .entry(package.to_owned())
+                    .or_default()
+                    .insert(provider.clone());
+                if !observed.contains(provider) {
                     graph.consumes(&node("ts-pins", package), [node("ts-contents", provider)]);
                 }
             }
@@ -881,8 +976,62 @@ fn add_typescript(
             let target = owner(&reference, &layout.roots);
             if package != target {
                 graph.consumes(&node("ts-pins", package), [node("ts-pins", target)]);
+                providers_by_package
+                    .entry(package.to_owned())
+                    .or_default()
+                    .insert(target.to_owned());
             }
         }
+    }
+    if !dynamic.is_empty() {
+        add_dynamic_imports(universe, graph, &layout, dynamic, &providers_by_package);
+    }
+}
+
+fn add_dynamic_imports(
+    universe: &Universe,
+    graph: &mut Consumption,
+    layout: &TypeScriptLayout,
+    dynamic: BTreeSet<String>,
+    providers: &BTreeMap<String, BTreeSet<String>>,
+) {
+    let mut packages: BTreeSet<_> = dynamic
+        .iter()
+        .map(|path| owner(path, &layout.roots))
+        .collect();
+    let mut pending: VecDeque<_> = packages.iter().copied().collect();
+    while let Some(package) = pending.pop_front() {
+        for provider in providers.get(package).into_iter().flatten() {
+            if packages.insert(provider) {
+                pending.push_back(provider);
+            }
+        }
+    }
+    for package in &packages {
+        let marker = node("ts-dynamic-inputs", package);
+        graph.consumes(&marker, [node("ts-pins", package)]);
+        graph.consumes(
+            &marker,
+            providers
+                .get(*package)
+                .into_iter()
+                .flatten()
+                .map(|provider| node("ts-dynamic-inputs", provider)),
+        );
+    }
+    for path in &universe.files_sorted {
+        let package = owner(path, &layout.roots);
+        if packages.contains(package) {
+            graph.consumes_bytes(&node("ts-dynamic-inputs", package), [path]);
+        }
+    }
+    for path in dynamic {
+        let package = owner(&path, &layout.roots);
+        graph.consumes(&path, [node("ts-dynamic-inputs", package)]);
+        graph
+            .opaque
+            .entry(path.clone())
+            .or_insert_with(|| format!("dynamic-import:{path}"));
     }
 }
 
@@ -892,6 +1041,85 @@ static CSS_IMPORT: LazyLock<Regex> = LazyLock::new(|| {
 });
 static CSS_COMMENT: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?s)/\*.*?\*/").expect("CSS comment pattern"));
+
+fn css_export_targets(value: &Value, targets: &mut Vec<String>) {
+    match value {
+        Value::String(path) => targets.push(path.clone()),
+        Value::Array(entries) => {
+            for entry in entries {
+                css_export_targets(entry, targets);
+            }
+        }
+        Value::Object(conditions) => {
+            for name in ["style", "sass", "import", "require", "default"] {
+                if let Some(entry) = conditions.get(name) {
+                    css_export_targets(entry, targets);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn workspace_css_targets(
+    universe: &Universe,
+    layout: &TypeScriptLayout,
+    spec: &str,
+) -> BTreeSet<String> {
+    let Some(name) = package_name(spec) else {
+        return BTreeSet::new();
+    };
+    let subpath = spec[name.len()..].trim_start_matches('/');
+    let requested = if subpath.is_empty() {
+        ".".to_owned()
+    } else {
+        format!("./{subpath}")
+    };
+    let mut targets = BTreeSet::new();
+    for provider in layout.providers.get(name).into_iter().flatten() {
+        let manifest = &layout.packages[provider];
+        let mut relative = Vec::new();
+        if let Some(exports) = manifest.get("exports").filter(|value| !value.is_null()) {
+            if let Some(entries) = exports
+                .as_object()
+                .filter(|entries| entries.keys().any(|key| key.starts_with('.')))
+            {
+                if let Some(value) = entries.get(&requested) {
+                    css_export_targets(value, &mut relative);
+                } else {
+                    for (key, value) in entries {
+                        if let Some((prefix, suffix)) = key.split_once('*')
+                            && let Some(matched) = requested
+                                .strip_prefix(prefix)
+                                .and_then(|rest| rest.strip_suffix(suffix))
+                        {
+                            let mut matches = Vec::new();
+                            css_export_targets(value, &mut matches);
+                            relative.extend(
+                                matches
+                                    .into_iter()
+                                    .map(|target| target.replace('*', matched)),
+                            );
+                        }
+                    }
+                }
+            } else if requested == "." {
+                css_export_targets(exports, &mut relative);
+            }
+        } else if !subpath.is_empty() {
+            relative.push(subpath.to_owned());
+        } else if let Some(style) = manifest.get("style") {
+            css_export_targets(style, &mut relative);
+        }
+        targets.extend(
+            relative
+                .iter()
+                .filter_map(|path| local_path(provider, path))
+                .filter(|target| universe.files.contains(target) && within(target, provider)),
+        );
+    }
+    targets
+}
 
 fn add_css(universe: &Universe, graph: &mut Consumption, path: &str, layout: &TypeScriptLayout) {
     let package = owner(path, &layout.roots);
@@ -911,10 +1139,13 @@ fn add_css(universe: &Universe, graph: &mut Consumption, path: &str, layout: &Ty
             continue;
         }
         let clean = spec.split(['?', '#']).next().unwrap_or(spec);
+        let workspace = workspace_css_targets(universe, layout, clean);
         if let Some(target) =
             local_path(parent_of(path), clean).filter(|name| universe.files.contains(name))
         {
             graph.consumes(path, [target]);
+        } else if !workspace.is_empty() {
+            graph.consumes(path, &workspace);
         } else if import.get(2).is_some()
             || clean.starts_with(['.', '/'])
             || package_name(clean).is_some_and(|name| layout.providers.contains_key(name))
@@ -1016,7 +1247,7 @@ fn add_python(universe: &Universe, graph: &mut Consumption, changed: &[String]) 
             graph.reverse.entry(path).or_default().extend(consumers);
         }
     } else {
-        graph.problem(".", "invalid-python-source", "");
+        graph.problem(".", "invalid-python-source", ".");
     }
 }
 
@@ -1076,7 +1307,7 @@ fn validate_contracts(graph: &mut Consumption, head: &Snapshot<'_>, base: Option
             .iter()
             .any(|snapshot| snapshot.unavailable.iter().any(|name| matches(name, &path)))
         {
-            graph.problem(&path, "unavailable-contract-path", "");
+            graph.problem(&path, "unavailable-contract-path", ".");
         }
         if !snapshots.iter().any(|snapshot| {
             if input {
@@ -1089,7 +1320,7 @@ fn validate_contracts(graph: &mut Consumption, head: &Snapshot<'_>, base: Option
                 snapshot.tracked.iter().any(|name| matches(name, &path))
             }
         }) {
-            graph.problem(&path, "missing-contract-path", "");
+            graph.problem(&path, "missing-contract-path", ".");
         }
     }
 }
@@ -1119,7 +1350,10 @@ fn record_snapshot(
     if languages.contains("python") && enabled.iter().any(|lang| lang == "python") {
         add_python(universe, graph, query.changed);
         if query.include_tests {
-            let inventory = crate::cmd_tests::python_test_inputs(universe, true)?;
+            let inventory = crate::cmd_tests::python_test_inputs(
+                universe,
+                query.cache.enabled && !snapshot.base,
+            )?;
             graph.add_profiles(inventory.profiles);
             for (path, facts) in inventory.sources {
                 graph.consumes(&path, &facts.imports);
@@ -1153,7 +1387,18 @@ fn record_snapshot(
         }
     }
     if languages.contains("typescript") && enabled.iter().any(|lang| lang == "typescript") {
-        add_typescript(universe, graph, policy, query);
+        let use_cache = query.cache.enabled && !snapshot.base;
+        let scan_digests = if use_cache && query.digests.is_none() {
+            runner_queries::hash_snapshot(snapshot, query.cache).ok()
+        } else {
+            None
+        };
+        let digests = if snapshot.base {
+            None
+        } else {
+            query.digests.or(scan_digests.as_ref())
+        };
+        add_typescript(universe, graph, policy, query, digests, use_cache);
     }
     add_contracts(snapshot, graph, policy);
     for path in snapshot.unavailable.iter().copied().chain(
@@ -1163,7 +1408,8 @@ fn record_snapshot(
             .copied()
             .filter(|path| query.changed.iter().any(|changed| changed == path)),
     ) {
-        graph.problem(path, "unavailable-snapshot-path", "");
+        let scope = owner(path, &graph.execution_roots).to_owned();
+        graph.problem(path, "unavailable-snapshot-path", &scope);
     }
     Ok(())
 }
@@ -1173,6 +1419,7 @@ pub(crate) fn impacted_files(
     changed: &[String],
     language: &str,
     base_ref: Option<&str>,
+    cache: &ScanCacheContext,
 ) -> Result<ImpactedFiles, String> {
     if changed.is_empty() {
         return Ok(ImpactedFiles {
@@ -1189,9 +1436,10 @@ pub(crate) fn impacted_files(
     let (mut graph, head_graph, selected) = dependency_graph(
         tracked,
         &head_universe,
-        &GraphQuery::impact(changed, language, base_ref),
+        &GraphQuery::impact(changed, language, base_ref, cache),
     )?;
-    let (mut affected, scopes, global) = affected_paths(&mut graph, changed);
+    let (mut affected, scopes, global, diagnostics) =
+        affected_paths(&mut graph, changed, BTreeSet::new());
     if global {
         affected.extend(head_graph.output.keys().cloned());
         affected.extend(
@@ -1227,7 +1475,7 @@ pub(crate) fn impacted_files(
         files,
         projects,
         full_scopes: scopes,
-        diagnostics: graph.problems.into_keys().collect(),
+        diagnostics,
     })
 }
 
@@ -1253,12 +1501,12 @@ fn dependency_graph(
     let (head_policy, head_invalid) = head.policy();
     let (base_policy, base_invalid) = base.as_ref().map(Snapshot::policy).unwrap_or_default();
     if head_invalid || base_invalid {
-        graph.problem(POLICY, "invalid-policy", "");
+        graph.problem(POLICY, "invalid-policy", ".");
     }
     let head_enabled = head_policy.enabled_languages()?;
     let language = query.language;
     if language != "all" && !head_enabled.iter().any(|enabled| enabled == language) {
-        graph.problem(POLICY, "language-disabled", "");
+        graph.problem(POLICY, "language-disabled", ".");
     }
     let languages = if language == "all"
         || !head_policy.contract_edges.is_empty()
@@ -1285,7 +1533,7 @@ fn dependency_graph(
         record_snapshot(base, &mut graph, &base_policy, query, &languages)?;
         graph.attach_runner_inputs(old_profiles);
     } else if query.base_ref.is_some() {
-        graph.problem(".", "base-unavailable", "");
+        graph.problem(".", "base-unavailable", ".");
     }
     validate_contracts(&mut graph, &head, base.as_ref());
     let selected = head_enabled
@@ -1298,7 +1546,8 @@ fn dependency_graph(
 fn affected_paths(
     graph: &mut Consumption,
     changed: &[String],
-) -> (BTreeSet<String>, Vec<String>, bool) {
+    listing: BTreeSet<String>,
+) -> (BTreeSet<String>, Vec<String>, bool, Vec<Issue>) {
     let mut seeds: BTreeSet<_> = changed.iter().cloned().collect();
     for target in changed {
         let mut members = graph
@@ -1308,7 +1557,12 @@ fn affected_paths(
             .peekable();
         if members.peek().is_some() {
             seeds.extend(members.cloned());
-        } else if !graph.global_files.contains(target) {
+        } else if !graph.global_files.contains(target)
+            && !graph.problems.contains_key(&Issue {
+                path: target.clone(),
+                code: "unavailable-snapshot-path".to_owned(),
+            })
+        {
             let scope = owner(target, &graph.execution_roots).to_owned();
             graph.problem(target, "unknown-changed-path", &scope);
         }
@@ -1320,34 +1574,38 @@ fn affected_paths(
                 .iter()
                 .any(|prefix| path.starts_with(prefix))
     });
-    let mut affected = graph.reachable(seeds);
-    let scopes: BTreeSet<_> = graph.problems.values().flatten().cloned().collect();
-    let scopes: BTreeSet<_> = scopes
-        .iter()
-        .filter(|scope| {
-            !scopes
-                .iter()
-                .any(|other| other != *scope && within(scope, other))
-        })
-        .collect();
-    if !scopes.is_empty() {
+    let mut affected = graph.reachable(seeds.clone(), true);
+    // Speculative reachability selects unbounded consumers without widening structural fallback.
+    let requested = if global {
+        graph.available.clone()
+    } else {
+        let mut confirmed = graph.reachable(seeds.clone(), false);
+        confirmed.extend(listing);
+        confirmed
+    };
+    let mut problems = graph.relevant_problems(requested, false);
+    if !global {
+        for (issue, owners) in graph.relevant_problems(seeds, true) {
+            problems.entry(issue).or_default().extend(owners);
+        }
+    }
+    let mut scopes: BTreeSet<_> = problems.values().flatten().cloned().collect();
+    if scopes.contains(".") {
+        scopes = BTreeSet::from([".".to_owned()]);
+        affected.extend(graph.reachable(graph.available.clone(), true));
+    } else if !scopes.is_empty() {
         let scope_paths = graph
             .available
             .iter()
-            .filter(|path| scopes.iter().any(|scope| within(path, scope)))
+            .filter(|path| graph.local_scopes(path).any(|scope| scopes.contains(scope)))
             .cloned()
             .collect();
-        affected.extend(graph.reachable(scope_paths));
+        affected.extend(graph.reachable(scope_paths, true));
     }
-    let scopes = scopes
-        .into_iter()
-        .map(|scope| {
-            if scope.is_empty() {
-                ".".to_owned()
-            } else {
-                scope.clone()
-            }
-        })
-        .collect();
-    (affected, scopes, global)
+    (
+        affected,
+        scopes.into_iter().collect(),
+        global,
+        problems.into_keys().collect(),
+    )
 }

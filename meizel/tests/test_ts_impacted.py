@@ -161,16 +161,32 @@ def test_base_retains_removed_export(
     ]
 
 
-def test_incomplete_input_fails_closed(
+def test_incomplete_input_is_isolated_to_the_related_packages(
     make_repo: RepoFactory, capsys: pytest.CaptureFixture[str]
 ) -> None:
     root = make_repo(FIXTURE)
-    (root / "apps/b/index.ts").write_text("import(globalThis.modulePath);", encoding="utf-8")
+    write(
+        root,
+        {
+            "apps/b/index.ts": 'import "./missing";',
+            "apps/b/package.json": '{"name":"b","exports":"./index.ts"}',
+            "apps/down/package.json": '{"name":"down","dependencies":{"b":"link:../b"}}',
+            "apps/down/index.ts": 'import "b";',
+        },
+    )
     result = query(root, capsys, "--lang", "typescript", "apps/a/src/api.ts")
+    assert result["decision"] == "SELECTED"
+    assert result["diagnostics"] == []
+    result = query(root, capsys, "--lang", "typescript", "apps/b/index.ts")
     assert result["decision"] == "FULL"
-    assert result["full_scopes"] == ["."]
-    assert result["diagnostics"] == [{"code": "dynamic-import", "path": "apps/b/index.ts"}]
-    assert run(root, "impacted", "--lang", "typescript", "apps/a/src/api.ts") == 2
+    assert result["full_scopes"] == ["apps/b"]
+    assert result["files"] == ["apps/b/index.ts", "apps/down/index.ts"]
+    assert result["diagnostics"] == [
+        {"code": "unresolved-typescript-import", "path": "apps/b/index.ts"}
+    ]
+    result = query(root, capsys, "--lang", "typescript", "apps/down/index.ts")
+    assert result["full_scopes"] == ["apps/b"]
+    assert run(root, "impacted", "--lang", "typescript", "apps/b/index.ts") == 2
     assert not capsys.readouterr().out
 
 
@@ -351,7 +367,7 @@ def test_tracked_directory_link_uses_the_admitted_target(
     }
     changed_link = query(root, capsys, "--lang", "typescript", "alias")
     assert changed_link["decision"] == "FULL"
-    assert changed_link["full_scopes"] == ["."]
+    assert changed_link["full_scopes"] == ["alias"]
     assert changed_link["diagnostics"] == [{"path": "alias", "code": "unavailable-snapshot-path"}]
 
 
@@ -363,7 +379,11 @@ def test_broken_or_escaping_directory_link_fails_closed(
     (root / "alias").symlink_to(target, target_is_directory=True)
     git(root, "add", "alias")
     result = query(root, capsys, "--lang", "typescript", "app/src/index.ts")
+    assert result["decision"] == "SELECTED"
+    assert result["diagnostics"] == []
+    result = query(root, capsys, "--lang", "typescript", "alias")
     assert result["decision"] == "FULL"
+    assert result["full_scopes"] == ["alias"]
     assert result["diagnostics"] == [{"path": "alias", "code": "unavailable-snapshot-path"}]
 
 
@@ -450,3 +470,102 @@ def test_missing_local_stylesheet_asset_expands_only_its_package(
     assert result["diagnostics"] == [
         {"path": "web/site.css", "code": "unresolved-stylesheet-input"}
     ]
+
+
+def test_snapshot_resolves_declared_external_paths_and_local_config_inputs(
+    make_repo: RepoFactory, capsys: pytest.CaptureFixture[str]
+) -> None:
+    root = make_repo(
+        {
+            ".gitignore": "node_modules/\n",
+            "web/package.json": '{"name":"web","dependencies":{"external-config":"1.0.0","ui-kit":"1.0.0"}}',
+            "web/pnpm-lock.yaml": 'lockfileVersion: "9.0"\n',
+            "web/tsconfig.json": """
+                {
+                  "extends": ["external-config/base.json", "./settings/shared.json"],
+                  "compilerOptions": {
+                    "paths": {"@external/*": ["./node_modules/ui-kit/*"]},
+                  },
+                }
+            """,
+            "web/settings/shared.json": '{"include":["../src"]}',
+            "web/src/index.ts": """
+                import "../node_modules/ui-kit/ui.js";
+                import "@external/ui";
+                export const fixtures = new URL("../fixtures/", import.meta.url);
+            """,
+            "web/fixtures/data.json": "{}",
+        }
+    )
+    result = query(root, capsys, "--lang", "typescript", "web/settings/shared.json")
+    write(root, {"web/node_modules/external-config/base.json": '{"extends":"./missing.json"}'})
+    assert query(root, capsys, "--lang", "typescript", "web/settings/shared.json") == result
+    assert result["decision"] == "SELECTED"
+    assert result["files"] == ["web/src/index.ts"]
+    assert result["projects"] == ["web/tsconfig.json"]
+    assert result["diagnostics"] == []
+
+    assets = query(root, capsys, "--lang", "typescript", "web/fixtures/data.json")
+    assert "web/src/index.ts" not in assets["files"]
+
+
+def test_source_only_workspace_entry_preserves_exports_boundaries(
+    make_repo: RepoFactory, capsys: pytest.CaptureFixture[str]
+) -> None:
+    root = make_repo(
+        {
+            "web/package.json": '{"name":"web","dependencies":{"@demo/core":"workspace:*","legacy":"workspace:*"}}',
+            "pnpm-workspace.yaml": "packages: ['web', 'packages/*']\n",
+            "pnpm-lock.yaml": "lockfileVersion: '9.0'\nimporters:\n  web: {}\n  packages/core: {}\n  packages/legacy: {}\n",
+            "web/core.ts": 'import "@demo/core/sub";',
+            "web/legacy.ts": 'import "legacy";',
+            "packages/core/package.json": """
+                {
+                    "name": "@demo/core",
+                    "exports": {
+                      "./sub": {"types": "./dist/sub.d.ts", "import": "./dist/sub.js"},
+                      "./active": "./src/active.ts"
+                    }
+                }
+            """,
+            "packages/core/src/sub.ts": "export const selected = 1;",
+            "packages/core/src/active.ts": "export const active = 1;",
+            "packages/core/src/private.ts": "export const privateValue = 1;",
+            "packages/legacy/package.json": '{"name":"legacy","main":"dist/index.js"}',
+            "packages/legacy/src/index.ts": "export const selected = 1;",
+        }
+    )
+    core = query(root, capsys, "--lang", "typescript", "packages/core/src/sub.ts")
+    assert core["decision"] == "SELECTED"
+    assert core["files"] == ["packages/core/src/sub.ts", "web/core.ts"]
+    legacy = query(root, capsys, "--lang", "typescript", "packages/legacy/src/index.ts")
+    assert legacy["decision"] == "SELECTED"
+    assert legacy["files"] == ["packages/legacy/src/index.ts", "web/legacy.ts"]
+    private = query(root, capsys, "--lang", "typescript", "packages/core/src/private.ts")
+    assert private["files"] == ["packages/core/src/private.ts"]
+
+
+def test_workspace_stylesheets_and_resource_queries(
+    make_repo: RepoFactory, capsys: pytest.CaptureFixture[str]
+) -> None:
+    root = make_repo(
+        {
+            "packages/ui/package.json": '{"name":"@example/ui","exports":{"./styles/*":{"style":"./css/*"}}}',
+            "packages/ui/css/fonts.css": "@font-face {}",
+            "web/package.json": '{"name":"web","dependencies":{"@example/ui":"link:../packages/ui"}}',
+            "web/index.ts": (
+                'import "./base.css";\n'
+                'import "./icon.svg?inline"; import "./icon.svg?react";\n'
+                'import "./job.ts?worker"; import "./job.ts?sharedworker";\n'
+                'import "./job.ts?worker&url"; import "./job.ts?worker&inline";\n'
+            ),
+            "web/base.css": '@import "@example/ui/styles/fonts.css";',
+            "web/icon.svg": "<svg/>",
+            "web/job.ts": "export const job = 1;",
+        }
+    )
+    for changed in ("packages/ui/css/fonts.css", "web/icon.svg", "web/job.ts"):
+        result = query(root, capsys, "--lang", "typescript", changed)
+        assert result["decision"] == "SELECTED"
+        assert "web/index.ts" in result["files"]
+        assert result["diagnostics"] == []

@@ -3,21 +3,60 @@ use oxc_ast::{AstKind, ast::*};
 use oxc_semantic::{Semantic, SymbolId};
 use oxc_span::{GetSpan, Span};
 use oxc_syntax::node::NodeId;
+use serde::{Deserialize, Deserializer, Serialize, de};
 use serde_json::{Map, Value, json};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) const VITEST_EXCLUDES: [&str; 2] = ["**/node_modules/**", "**/.git/**"];
 
-#[derive(Default)]
+// The decoder interns validated names as static labels.
+type RunnerName = &'static str;
+
+#[derive(Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct SourceTestFacts {
-    pub runner: Option<&'static str>,
+    #[serde(default, deserialize_with = "read_runner")]
+    pub runner: Option<RunnerName>,
+    #[serde(deserialize_with = "read_reasons")]
     pub native_reasons: Vec<&'static str>,
     pub source_inputs: Vec<String>,
     pub cwd_inputs: Vec<String>,
+    #[serde(deserialize_with = "read_reasons")]
     pub opaque_inputs: Vec<&'static str>,
-    pub config_runner: Option<&'static str>,
+    #[serde(default, deserialize_with = "read_runner")]
+    pub config_runner: Option<RunnerName>,
     pub config_options: Option<Map<String, Value>>,
+}
+
+fn read_runner<'de, D: Deserializer<'de>>(decoder: D) -> Result<Option<&'static str>, D::Error> {
+    Option::<String>::deserialize(decoder)?
+        .map(|runner| match runner.as_str() {
+            "playwright" => Ok("playwright"),
+            "vite" => Ok("vite"),
+            "vitest" => Ok("vitest"),
+            _ => Err(de::Error::custom("unknown cached TypeScript runner")),
+        })
+        .transpose()
+}
+
+fn read_reasons<'de, D: Deserializer<'de>>(decoder: D) -> Result<Vec<&'static str>, D::Error> {
+    Vec::<String>::deserialize(decoder)?
+        .into_iter()
+        .map(|code| match code.as_str() {
+            "dynamic-test-registration" => Ok("dynamic-test-registration"),
+            "environment-input" => Ok("environment-input"),
+            "network-input" => Ok("network-input"),
+            "playwright" => Ok("playwright"),
+            "process-input" => Ok("process-input"),
+            "test-only" => Ok("test-only"),
+            "test-skip" => Ok("test-skip"),
+            "test-todo" => Ok("test-todo"),
+            "typescript-unanchored-read" => Ok("typescript-unanchored-read"),
+            "typescript-unavailable-file-input" => Ok("typescript-unavailable-file-input"),
+            _ => Err(de::Error::custom("unknown cached TypeScript test reason")),
+        })
+        .collect()
 }
 
 fn playwright(module: &str) -> bool {

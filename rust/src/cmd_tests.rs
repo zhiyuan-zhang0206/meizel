@@ -121,6 +121,7 @@ pub fn run_tests_fast(
             &opts.lang,
             opts.base_ref.as_deref(),
             listing,
+            cache,
         )?;
         return Ok(format_runner_query(result, opts, listing));
     }

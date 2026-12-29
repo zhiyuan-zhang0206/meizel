@@ -221,7 +221,7 @@ export function testFacts(ts, tree, checker) {
         native.add('dynamic-test-registration');
       }
     }
-    if (ts.isIdentifier(node) && declarations.has(symbol(node)) && !ts.isImportSpecifier(node.parent)) {
+    if (ts.isIdentifier(node) && !ts.isImportSpecifier(node.parent)) {
       const imported = declarations.get(symbol(node));
       if (imported?.module === 'vitest' && REGISTRATIONS.has(imported.member) && registrationUsedAsValue(node)) {
         native.add('dynamic-test-registration');

@@ -2,6 +2,7 @@
 use super::*;
 use oxc_ast::AstKind;
 use regex::Regex;
+use serde::{Deserialize, Deserializer, Serialize, de};
 use std::sync::LazyLock;
 
 use crate::model::parent_of;
@@ -18,30 +19,55 @@ mod ts_test_facts;
 pub(crate) use ts_test_discovery::discover_typescript_tests;
 use ts_test_facts::SourceTestFacts;
 
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct ModuleImport {
     pub specifier: String,
     pub targets: BTreeSet<String>,
     pub local: bool,
 }
 
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct SourceDependencies {
     pub imports: Vec<ModuleImport>,
     pub config: Option<String>,
     pub dynamic: bool,
 }
 
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct CompilerProject {
     pub sources: Vec<String>,
     pub references: Vec<String>,
     pub inputs: Vec<String>,
 }
 
-#[derive(Default)]
+#[derive(Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct TypeScriptDependencies {
     pub sources: BTreeMap<String, SourceDependencies>,
     pub projects: BTreeMap<String, CompilerProject>,
+    #[serde(deserialize_with = "read_problems")]
     pub problems: Vec<(String, &'static str)>,
     pub runner_facts: BTreeMap<String, SourceTestFacts>,
+}
+
+fn read_problems<'de, D: Deserializer<'de>>(
+    decoder: D,
+) -> Result<Vec<(String, &'static str)>, D::Error> {
+    Vec::<(String, String)>::deserialize(decoder)?
+        .into_iter()
+        .map(|(path, code)| {
+            let code = match code.as_str() {
+                "invalid-tsconfig" => "invalid-tsconfig",
+                "invalid-typescript-source" => "invalid-typescript-source",
+                "typescript-scanner-unavailable" => "typescript-scanner-unavailable",
+                _ => return Err(de::Error::custom("unknown cached TypeScript diagnostic")),
+            };
+            Ok((path, code))
+        })
+        .collect()
 }
 
 fn project_patterns(patterns: &[PathBuf]) -> Vec<Regex> {
@@ -103,11 +129,23 @@ fn project_sources(config: &oxc_resolver::TsConfig, root: &Path, paths: &[String
         .collect()
 }
 
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RawSourceFacts {
+    imports: BTreeSet<String>,
+    asset_urls: BTreeSet<String>,
+    dynamic: bool,
+    runner_facts: Option<SourceTestFacts>,
+}
+
+pub(crate) type RawSources = Vec<(String, Option<RawSourceFacts>)>;
+
 pub(crate) fn scan_dependencies(
     universe: &Universe,
     paths: &[String],
     policy: &Policy,
     include_tests: bool,
+    raw_sources: Option<RawSources>,
 ) -> TypeScriptDependencies {
     let mut result = TypeScriptDependencies::default();
     let Ok(config) = load_ts_config(policy) else {
@@ -186,14 +224,23 @@ pub(crate) fn scan_dependencies(
         });
     }
 
-    let parsed: Vec<_> = paths
-        .par_iter()
-        .map(|path| {
-            let facts = universe
-                .load_text(path)
-                .ok()
-                .and_then(|text| scan_source(path, &text, &resolver, include_tests));
-            (path, facts)
+    let parsed = raw_sources.unwrap_or_else(|| {
+        paths
+            .par_iter()
+            .map(|path| {
+                let facts = universe
+                    .load_text(path)
+                    .ok()
+                    .and_then(|text| scan_source(path, &text, include_tests));
+                (path.clone(), facts)
+            })
+            .collect()
+    });
+    let parsed: Vec<_> = parsed
+        .into_par_iter()
+        .map(|(path, facts)| {
+            let resolved = facts.and_then(|facts| resolve_source(&path, facts, &resolver));
+            (path, resolved)
         })
         .collect();
     for (path, source) in parsed {
@@ -335,12 +382,7 @@ static REFERENCE: LazyLock<Regex> = LazyLock::new(|| {
         .expect("reference pattern")
 });
 
-fn scan_source(
-    path: &str,
-    source: &str,
-    resolver: &TsResolverCtx<'_>,
-    include_tests: bool,
-) -> Option<(SourceDependencies, Option<SourceTestFacts>)> {
+pub(crate) fn scan_source(path: &str, source: &str, include_tests: bool) -> Option<RawSourceFacts> {
     let alloc = Allocator::default();
     let language = SourceType::from_path(path).ok()?;
     let parsed = Parser::new(&alloc, source, language).parse();
@@ -352,6 +394,7 @@ fn scan_source(
         .build(&parsed.program)
         .semantic;
     let mut imports = BTreeSet::new();
+    let mut asset_urls = BTreeSet::new();
     let mut vitest = FxHashSet::default();
     for stmt in &parsed.program.body {
         if let Statement::ImportDeclaration(import) = stmt
@@ -393,7 +436,7 @@ fn scan_source(
                 None
             }
             AstKind::NewExpression(url) => {
-                collect_asset_url(url, semantic.scoping(), &mut imports, &mut dynamic);
+                collect_asset_url(url, semantic.scoping(), &mut asset_urls, &mut dynamic);
                 None
             }
             _ => None,
@@ -420,6 +463,27 @@ fn scan_source(
             imports.insert(spec);
         }
     }
+    let runner_facts =
+        include_tests.then(|| ts_test_facts::scan_test_facts(&parsed.program, &semantic));
+    Some(RawSourceFacts {
+        imports,
+        asset_urls,
+        dynamic,
+        runner_facts,
+    })
+}
+
+fn resolve_source(
+    path: &str,
+    facts: RawSourceFacts,
+    resolver: &TsResolverCtx<'_>,
+) -> Option<(SourceDependencies, Option<SourceTestFacts>)> {
+    let RawSourceFacts {
+        mut imports,
+        asset_urls,
+        dynamic,
+        runner_facts,
+    } = facts;
     let absolute = resolver.root.join(path);
     let project_owners = resolver.project_owners.get(path).into_iter().flatten();
     let type_resolvers: Vec<_> =
@@ -428,6 +492,24 @@ fn scan_source(
                 resolver.resolver_for_config(Some(config.clone()), ModuleConditions::Types)
             }))
             .collect();
+    let mut directories = Vec::new();
+    for specifier in asset_urls {
+        let is_directory = resolver
+            .relative(&normalize_join(
+                absolute.parent()?,
+                clean_specifier(&specifier),
+            ))
+            .is_some_and(|path| resolver.universe.dirs.contains(&path));
+        if !is_directory {
+            imports.insert(specifier);
+        } else if !imports.contains(&specifier) {
+            directories.push(ModuleImport {
+                specifier,
+                targets: BTreeSet::new(),
+                local: false,
+            });
+        }
+    }
     let imports: Vec<_> = imports
         .into_iter()
         .map(|specifier| {
@@ -468,6 +550,7 @@ fn scan_source(
                 local,
             }
         })
+        .chain(directories)
         .collect();
     let config = resolver
         .resolver_for(&absolute, ModuleConditions::Types)
@@ -475,8 +558,7 @@ fn scan_source(
         .ok()
         .flatten()
         .and_then(|project| resolver.relative(project.path()));
-    let runner_facts = include_tests.then(|| {
-        let mut facts = ts_test_facts::scan_test_facts(&parsed.program, &semantic);
+    let runner_facts = runner_facts.map(|mut facts| {
         if facts.source_inputs.iter().any(|value| {
             resolver
                 .relative(&normalize_join(&resolver.root.join(parent_of(path)), value))

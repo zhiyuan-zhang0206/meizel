@@ -202,6 +202,7 @@ def apply_plan(plan: EditPlan) -> None:
 @dataclass(frozen=True, slots=True)
 class GitRepo:
     root: Path
+    use_scan_cache: bool = True
     _memo: dict[str, object] = field(default_factory=dict[str, object], repr=False, compare=False)
 
     def has_file(self, rel: str) -> bool:
@@ -479,7 +480,12 @@ class GitRepo:
                         base=True
                     )
             return impacted_files(
-                head, old, ImpactQuery(changed, language, jobs, base_ref is not None), readers
+                head,
+                old,
+                ImpactQuery(
+                    changed, language, jobs, base_ref is not None, use_cache=self.use_scan_cache
+                ),
+                readers,
             )
 
     def has_test_contracts(self, base_ref: str | None) -> bool:
@@ -491,7 +497,7 @@ class GitRepo:
         )
 
     def _python_test_inputs(self, universe: Universe) -> PythonTestInputs:
-        repo = self if universe.root == self.root else GitRepo(universe.root)
+        repo = self if universe.root == self.root else GitRepo(universe.root, use_scan_cache=False)
         return python_test_inputs(universe, repo.test_graph_state())
 
     def query_runner_tests(
@@ -508,7 +514,7 @@ class GitRepo:
             return query_tests(
                 head,
                 old,
-                query,
+                replace(query, use_cache=self.use_scan_cache),
                 replace(readers, python_tests=self._python_test_inputs),
                 listing=listing,
             )
@@ -522,6 +528,7 @@ class GitRepo:
             replace(readers, python_tests=self._python_test_inputs),
             request,
             self.snapshot_digests(head),
+            use_cache=self.use_scan_cache,
         )
 
     def snapshot_digests(self, snapshot: DependencySnapshot | None = None) -> dict[str, str]:
@@ -1104,11 +1111,12 @@ def _load_test_graph_state(
     keys = fact_cache_keys(_process_scanner_digest(root), py_files, tree_digests)
     raw_map, updates = resolve_cached_raw_facts(
         keys,
-        repo.cache_get_many(keys.values()),
+        repo.cache_get_many(keys.values()) if repo.use_scan_cache else {},
         partial(read_text, root),
         graph.pytester_native_tokens,
     )
-    repo.cache_put_many(updates)
+    if repo.use_scan_cache:
+        repo.cache_put_many(updates)
     return resolve_test_checkout(all_files, configs, raw_map)
 
 

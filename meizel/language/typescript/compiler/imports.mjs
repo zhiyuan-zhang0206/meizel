@@ -93,7 +93,7 @@ export function imports(ts, context, tree, result, dependencies) {
         const arg = node.arguments?.[0];
         if (!arg || !ts.isStringLiteralLike(arg)) dependencies.dynamic = true;
         else if (!/^[a-z][a-z0-9+.-]*:/i.test(arg.text) && !arg.text.startsWith('//')) {
-          dependencies.specifiers.add(arg.text.startsWith('.') || arg.text.startsWith('/') ? arg.text : './' + arg.text);
+          dependencies.assetUrls.add(arg.text.startsWith('.') || arg.text.startsWith('/') ? arg.text : './' + arg.text);
         }
       }
     }
