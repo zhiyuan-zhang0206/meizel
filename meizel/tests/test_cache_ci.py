@@ -12,7 +12,7 @@ from pathlib import Path
 import pytest
 
 from meizel.entry import main
-from meizel.tests.synthetic import RepoFactory, commit
+from meizel.tests.synthetic import RepoFactory, commit, git
 
 PYTEST_A = "tests/test_a.py"
 PYTEST_B = "tests/test_b.py"
@@ -21,9 +21,6 @@ PYTEST_B = "tests/test_b.py"
 def _commands() -> list[list[str]]:
     python = [sys.executable, str(Path(__file__).resolve())]
     binary = os.environ.get("MEIZEL_RS_BIN")
-    if os.environ.get("MEIZEL_ENGINE") == "rust":
-        assert binary is not None
-        return [[binary]]
     return [python, [binary]] if binary else [python]
 
 
@@ -75,6 +72,10 @@ def test_ci_artifacts_round_trip_across_engines(  # noqa: PLR0915
             '<testsuites><testsuite><testcase file="a.test.ts" name="ok" time="2.5"/></testsuite>'
             '<testsuite><testcase file="b.test.ts" name="ok" time="2"/></testsuite></testsuites>',
         ]
+    (root / "meizel.policy.toml").write_text(
+        '[test-cache]\nenv = ["CACHE_SETTING", "ABSENT_CACHE_SETTING"]\n', encoding="utf-8"
+    )
+    git(root, "add", "meizel.policy.toml")
     commit(root)
     scope = ["--runner", runner, "--package", package, "--config", config]
     execution, inventory, run_files, plan_path, receipt, summary = (
@@ -94,7 +95,8 @@ def test_ci_artifacts_round_trip_across_engines(  # noqa: PLR0915
         ),
         encoding="utf-8",
     )
-    env = _fixture_environment()
+    env = _fixture_environment() | {"CACHE_SETTING": "present"}
+    env.pop("ABSENT_CACHE_SETTING", None)
 
     def call(*args: str | Path, status: int = 0) -> subprocess.CompletedProcess[bytes]:
         results: list[subprocess.CompletedProcess[bytes]] = []
@@ -132,6 +134,11 @@ def test_ci_artifacts_round_trip_across_engines(  # noqa: PLR0915
         "--out",
         execution,
     )
+    generated = json.loads(execution.read_bytes())
+    assert generated["environment"] == {"CACHE_SETTING": "present", "ABSENT_CACHE_SETTING": None}
+    lock_digest = hashlib.sha256((root / lock).read_bytes()).hexdigest()
+    encoded_locks = json.dumps({lock: lock_digest}, separators=(",", ":")).encode()
+    assert generated["dependency_identity"] == hashlib.sha256(encoded_locks).hexdigest()
     bound = [*scope, *args, "--lane", "all", "--execution", str(execution)]
     plan_args = [*bound, "--inventory", str(inventory), "--run-files-out", str(run_files)]
     initial = call("plan", *plan_args)
