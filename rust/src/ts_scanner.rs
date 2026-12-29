@@ -2774,10 +2774,7 @@ impl<'a, 'u> TsCtx<'a, 'u> {
 
     fn inspect_callee_access(&mut self, expr: &Expression<'_>, is_call: bool) {
         let inner = strip_transparent(expr);
-        if matches!(
-            inner,
-            Expression::StaticMemberExpression(_) | Expression::ComputedMemberExpression(_)
-        ) {
+        if member_expression(inner).is_some() {
             self.inspect_outer_access_inner(inner, false, is_call);
         }
     }
@@ -2978,23 +2975,30 @@ fn strip_transparent<'a>(mut expr: &'a Expression<'a>) -> &'a Expression<'a> {
     }
 }
 
+fn member_expression<'a>(expr: &'a Expression<'a>) -> Option<&'a MemberExpression<'a>> {
+    match expr {
+        Expression::ChainExpression(chain) => chain.expression.as_member_expression(),
+        _ => expr.as_member_expression(),
+    }
+}
+
 fn access_chain<'a>(mut expr: &'a Expression<'a>) -> Option<(&'a Expression<'a>, Vec<String>)> {
-    expr = strip_transparent(expr);
     let mut parts = Vec::new();
     loop {
-        match expr {
-            Expression::StaticMemberExpression(m) => {
-                parts.push(m.property.name.to_string());
-                expr = strip_transparent(&m.object);
+        expr = strip_transparent(expr);
+        match member_expression(expr) {
+            Some(MemberExpression::StaticMemberExpression(member)) => {
+                parts.push(member.property.name.to_string());
+                expr = &member.object;
             }
-            Expression::ComputedMemberExpression(m) => {
-                let name = match &m.expression {
-                    Expression::StringLiteral(sl) => sl.value.to_string(),
-                    Expression::NumericLiteral(nl) => nl.raw.as_ref().map(|r| r.to_string())?,
+            Some(MemberExpression::ComputedMemberExpression(member)) => {
+                let name = match &member.expression {
+                    Expression::StringLiteral(literal) => literal.value.to_string(),
+                    Expression::NumericLiteral(literal) => literal.raw.as_ref()?.to_string(),
                     _ => return None,
                 };
                 parts.push(name);
-                expr = strip_transparent(&m.object);
+                expr = &member.object;
             }
             _ => break,
         }

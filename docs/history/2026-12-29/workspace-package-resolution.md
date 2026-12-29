@@ -14,3 +14,8 @@ disagree about private subpaths.
 Standalone Python ownership is a source-graph concern. Release environments,
 dependency extras, lockfiles, typing and test runners are CI concerns, so those
 settings are no longer prerequisites for discovering Python source.
+
+Cross-repository verification exposed a pre-existing Rust discrepancy for optional
+property access on namespace imports. Rust now follows those accesses through its
+chain-expression wrapper, preserving the same workspace edge as ordinary property
+access.

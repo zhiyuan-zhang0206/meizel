@@ -401,14 +401,7 @@ fn project_markers<'a>(files: &'a [String], roots: &[&str]) -> BTreeMap<&'a str,
 fn wheel_packages(path: &str, text: &str) -> Result<Option<Vec<String>>, String> {
     let doc: toml::Value = toml::from_str(text)
         .map_err(|e| format!("{path}: invalid standalone project metadata: {e}"))?;
-    if doc
-        .get("build-system")
-        .and_then(|v| v.get("build-backend"))
-        .and_then(toml::Value::as_str)
-        != Some("hatchling.build")
-    {
-        return Ok(None);
-    }
+    let backend = doc.get("build-system").and_then(|v| v.get("build-backend"));
     let build = doc
         .get("tool")
         .and_then(|v| v.get("hatch"))
@@ -416,6 +409,11 @@ fn wheel_packages(path: &str, text: &str) -> Result<Option<Vec<String>>, String>
     let wheel = build
         .and_then(|v| v.get("targets"))
         .and_then(|v| v.get("wheel"));
+    if backend.and_then(toml::Value::as_str) != Some("hatchling.build")
+        && (backend.is_some() || wheel.is_none())
+    {
+        return Ok(None);
+    }
     if [build, wheel]
         .into_iter()
         .flatten()

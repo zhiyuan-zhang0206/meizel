@@ -53,11 +53,12 @@ def _wheel_packages(path: str, text: str) -> list[str] | None:
         document = tomllib.loads(text)
     except tomllib.TOMLDecodeError as error:
         raise MeizelError(f"{path}: invalid standalone project metadata: {error}") from error
-    if _table(_table(document, "build-system"), "build-backend") != "hatchling.build":
-        return None
+    backend = _table(_table(document, "build-system"), "build-backend")
     build = _table(_table(document, "tool"), "hatch")
     build = _table(build, "build")
     wheel = _table(_table(build, "targets"), "wheel")
+    if backend != "hatchling.build" and (backend is not None or wheel is None):
+        return None
     for options in (build, wheel):
         if _is_table(options) and any(
             key in options for key in ("sources", "force-include", "only-include")

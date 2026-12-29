@@ -158,3 +158,25 @@ def test_custom_roles_govern_ambient_reads(
     stdout = capsys.readouterr().out
     assert "clients/entry.py:3: [ambient-read]" in stdout
     assert "sandbox/entry.py:3: [ambient-read]" not in stdout
+
+
+def test_optional_access_keeps_the_workspace_dependency(
+    make_repo: RepoFactory, capsys: pytest.CaptureFixture[str]
+) -> None:
+    root = make_repo(
+        {
+            "apps/client/package.json": '{"name": "client"}',
+            "apps/client/read.ts": (
+                'import * as api from "@demo/api";\n'
+                "export const dotted = api.record?.items?.[0]?.value;\n"
+                'export const computed = api?.["record"];\n'
+            ),
+            "packages/api/package.json": '{"name": "@demo/api", "types": "./index.ts"}',
+            "packages/api/index.ts": "export const record = {items: [{value: 1}]};",
+        }
+    )
+    assert run(root, "explain", "apps/client/read.ts") == 0
+    stdout = capsys.readouterr().out
+    assert "apps/client/read.ts:1 import" in stdout
+    assert "apps/client/read.ts:2 attribute" in stdout
+    assert "apps/client/read.ts:3 attribute" in stdout
