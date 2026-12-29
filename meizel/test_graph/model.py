@@ -108,6 +108,8 @@ class RawFileTestFacts:
     plugins: tuple[str, ...]
     unknown_sites: tuple[tuple[int, str, str], ...]
     flags: int
+    unanchored_sites: tuple[tuple[int, str], ...] = ()
+    imported_members: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -122,6 +124,8 @@ class FileTestFacts:
     plugins: tuple[str, ...]
     unknown_sites: tuple[tuple[int, str, str], ...]
     flags: int
+    unanchored_sites: tuple[tuple[int, str], ...] = ()
+    unsafe_external_packages: tuple[str, ...] = ()
 
 
 # What a repository says about its own tests under `[test-graph]` in `meizel.policy.toml`: the
@@ -231,6 +235,8 @@ def encode_raw_facts(facts: RawFileTestFacts) -> str:
             "pl": list(facts.plugins),
             "uk": [[ln, rsn, expr] for ln, rsn, expr in facts.unknown_sites],
             "fl": facts.flags,
+            "ur": facts.unanchored_sites,
+            "im": facts.imported_members,
         },
         separators=(",", ":"),
     )
@@ -296,6 +302,8 @@ def decode_raw_facts(payload: str) -> RawFileTestFacts:
     pl = obj.get("pl")
     uk = obj.get("uk")
     fl = obj.get("fl")
+    ur = obj.get("ur")
+    im = obj.get("im")
     if (
         not isinstance(path, str)
         or not _is_str_list(di)
@@ -308,6 +316,8 @@ def decode_raw_facts(payload: str) -> RawFileTestFacts:
         or not _is_str_list(pl)
         or not _is_array(uk)
         or not isinstance(fl, int)
+        or not _is_array(ur)
+        or not _is_str_list(im)
     ):
         raise ValueError("invalid RawFileTestFacts fields")
     return RawFileTestFacts(
@@ -322,6 +332,15 @@ def decode_raw_facts(payload: str) -> RawFileTestFacts:
         plugins=tuple(pl),
         unknown_sites=_decode_unknown_sites(uk),
         flags=fl,
+        unanchored_sites=tuple(
+            (site[0], site[1])
+            for site in ur
+            if _is_array(site)
+            and len(site) == 2
+            and isinstance(site[0], int)
+            and isinstance(site[1], str)
+        ),
+        imported_members=tuple(im),
     )
 
 

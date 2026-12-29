@@ -9,6 +9,7 @@ from typing import TypeGuard
 
 from meizel.roles import parse_roles, pytest_test_hosts
 from meizel.source_text import object_mapping
+from meizel.test_graph.cache_key import CachePolicy
 from meizel.test_graph.model import (
     FileTestFacts,
     ModuleTable,
@@ -308,7 +309,7 @@ def build_test_checkout(
 def fact_cache_keys(
     scanner_ver: str, py_files: Iterable[str], digests: Mapping[str, str]
 ) -> dict[str, str]:
-    return {rel: f"pytest-facts:v1:{scanner_ver}:{rel}:{digests[rel]}" for rel in py_files}
+    return {rel: f"pytest-facts:v2:{scanner_ver}:{rel}:{digests[rel]}" for rel in py_files}
 
 
 def resolve_cached_raw_facts(
@@ -337,4 +338,5 @@ def resolve_test_checkout(
 ) -> tuple[TestCheckout, dict[str, FileTestFacts]]:
     checkout = build_test_checkout(all_files, config_texts, raw_by_file)
     table = ModuleTable.build(checkout.python_files, checkout.top_packages)
-    return checkout, resolve_test_facts(checkout, raw_by_file, table)
+    policy = CachePolicy.from_policy_text(config_texts.get("meizel.policy.toml"))
+    return checkout, resolve_test_facts(checkout, raw_by_file, table, policy)

@@ -21,6 +21,22 @@ SCHEMA = "v1"
 class CachePolicy:
     env: tuple[str, ...] = ()
     uncacheable_markers: frozenset[str] = frozenset({"flaky"})
+    unknown_external: str = "assume-clean"
+    external_effects: tuple[tuple[str, str], ...] = ()
+
+    def external_is_unsafe(self, name: str) -> bool:
+        effects = dict(self.external_effects)
+        if name.endswith(".*"):
+            name = name.removesuffix(".*")
+            if any(
+                key.startswith(f"{name}.") and effect == "unsafe" for key, effect in effects.items()
+            ):
+                return True
+        while name:
+            if name in effects:
+                return effects[name] == "unsafe"
+            name = name.rpartition(".")[0]
+        return self.unknown_external == "unsafe"
 
     @classmethod
     def from_policy_text(cls, policy_text: str | None) -> CachePolicy:
@@ -40,7 +56,18 @@ class CachePolicy:
                 else ()
             )
 
+        external = table.get("external-effects")
+        unknown = table.get("unknown-external", "assume-clean")
         return cls(
+            unknown_external="assume-clean" if unknown == "assume-clean" else "unsafe",
+            external_effects=tuple(
+                sorted(
+                    (name, "clean" if effect == "clean" else "unsafe")
+                    for name, effect in external.items()
+                )
+            )
+            if isinstance(external, dict)
+            else (),
             env=tuple(sorted(names("env"))),
             uncacheable_markers=frozenset({"flaky", *names("uncacheable-markers")}),
         )

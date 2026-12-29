@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import ast
+import sys
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import TypeGuard
 
 from meizel.source_text import object_of
+from meizel.test_graph.cache_key import CachePolicy
 from meizel.test_graph.model import (
     FACT_DYNAMIC_FIXTURE,
     FACT_DYNAMIC_IMPORT,
@@ -18,6 +20,7 @@ from meizel.test_graph.model import (
     RawFileTestFacts,
     TestCheckout,
 )
+from meizel.test_graph.path_origins import scan_path_origins
 
 __all__ = [
     "resolve_test_facts",
@@ -53,7 +56,6 @@ def _is_str_seq(value: object) -> TypeGuard[list[str] | tuple[str, ...]]:
 
 @dataclass(frozen=True, slots=True)
 class _Collector:
-    path: str
     direct_imports: set[str] = field(default_factory=set[str])
     from_imports: list[tuple[int, str, tuple[tuple[str, str], ...]]] = field(
         default_factory=list[tuple[int, str, tuple[tuple[str, str], ...]]]
@@ -67,8 +69,6 @@ class _Collector:
     markers: set[str] = field(default_factory=set[str])
     plugins: list[str] = field(default_factory=list[str])
     unknown_sites: list[tuple[int, str, str]] = field(default_factory=list[tuple[int, str, str]])
-    root_vars: dict[str, str] = field(default_factory=dict[str, str])
-    tmp_names: set[str] = field(default_factory=set[str])
 
 
 def _call_name(func: ast.expr) -> str:
@@ -258,60 +258,6 @@ def _parse_inline_imports(code: str) -> list[str]:
     return found
 
 
-# Resolves `Path(__file__).resolve().parents[k]` or `Path(__file__).parents[k]` to a repo-relative
-# directory prefix so downstream `/` path expressions record exact anchored resource edges.
-def _resolve_file_parents_anchor(path: str, expr: ast.expr) -> str | None:
-    parts = path.split("/")[:-1]
-    if (
-        isinstance(expr, ast.Subscript)
-        and isinstance(expr.value, ast.Attribute)
-        and expr.value.attr == "parents"
-        and isinstance(expr.slice, ast.Constant)
-        and isinstance(expr.slice.value, int)
-    ):
-        idx = expr.slice.value
-        base_call = expr.value.value
-        if _is_dunder_file_path(base_call) and 0 <= idx <= len(parts):
-            kept = parts[: len(parts) - idx]
-            return "/".join(kept)
-    return None
-
-
-def _is_dunder_file_path(expr: ast.expr) -> bool:
-    curr = expr
-    if (
-        isinstance(curr, ast.Call)
-        and isinstance(curr.func, ast.Attribute)
-        and curr.func.attr == "resolve"
-    ):
-        curr = curr.func.value
-    return (
-        isinstance(curr, ast.Call)
-        and _call_name(curr.func) in {"Path", "pathlib.Path"}
-        and len(curr.args) == 1
-        and isinstance(curr.args[0], ast.Name)
-        and curr.args[0].id == "__file__"
-    )
-
-
-def _resolve_anchored_path(expr: ast.expr, roots: dict[str, str]) -> str | None:
-    if isinstance(expr, ast.Name) and expr.id in roots:
-        return roots[expr.id]
-    if (
-        isinstance(expr, ast.BinOp)
-        and isinstance(expr.op, ast.Div)
-        and isinstance(expr.right, ast.Constant)
-        and isinstance(expr.right.value, str)
-    ):
-        left = _resolve_anchored_path(expr.left, roots)
-        if left is not None:
-            seg = expr.right.value.strip("/")
-            if not seg:
-                return left
-            return f"{left}/{seg}" if left else seg
-    return None
-
-
 def _scan_module_globals(tree: ast.Module, collector: _Collector) -> int:
     flags = 0
     mod_usefx: set[str] = set()
@@ -329,9 +275,6 @@ def _scan_module_globals(tree: ast.Module, collector: _Collector) -> int:
         for target in targets:
             if not isinstance(target, ast.Name):
                 continue
-            anchor = _resolve_file_parents_anchor(collector.path, val)
-            if anchor is not None:
-                collector.root_vars[target.id] = anchor
             if target.id == "pytestmark":
                 _extract_mark(val, collector.markers, mod_usefx)
             elif target.id == "pytest_plugins":
@@ -502,76 +445,6 @@ def _walk_expressions(
     return flags
 
 
-_ANCHORED_READ_ATTRS = frozenset({"read_text", "read_bytes", "open", "rglob", "glob", "iterdir"})
-
-# What reads a path the file does not anchor: a method on a path value, or a function of one. A read
-# whose path is `__file__`-anchored is a resource the dependency graph already carries; one whose path
-# derives from a temporary directory reads what the test just wrote. Any other read can open a file
-# the graph does not know, which only the cache closure acts on (`FACT_UNANCHORED_READ`).
-_UNANCHORED_READ_ATTRS = _ANCHORED_READ_ATTRS | {"listdir", "scandir", "walk", "iterglob"}
-_UNANCHORED_READ_FUNCTIONS = frozenset(
-    {
-        "open",
-        "io.open",
-        "os.listdir",
-        "os.scandir",
-        "os.walk",
-        "glob.glob",
-        "glob.iglob",
-        "shutil.copy",
-        "shutil.copy2",
-        "shutil.copyfile",
-        "shutil.copytree",
-    }
-)
-_CWD_READS = frozenset({"os.getcwd", "Path.cwd", "pathlib.Path.cwd"})
-_TMP_ROOTS = frozenset({"tmp_path", "tmp_path_factory", "tmpdir", "tmpdir_factory", "tmp"})
-
-
-def _names_in(expr: ast.AST) -> set[str]:
-    return {node.id for node in ast.walk(expr) if isinstance(node, ast.Name)}
-
-
-# The names that hold a temporary directory: the pytest fixtures and what is assigned from them.
-def _tmp_names(tree: ast.Module) -> set[str]:
-    names = set(_TMP_ROOTS)
-    assigns = [
-        (target.id, node.value)
-        for node in ast.walk(tree)
-        if isinstance(node, ast.Assign)
-        for target in node.targets
-        if isinstance(target, ast.Name)
-    ]
-    grew = True
-    while grew:
-        grew = False
-        for name, value in assigns:
-            if name not in names and _names_in(value) & names:
-                names.add(name)
-                grew = True
-    return names
-
-
-def _reads_unanchored_path(node: ast.Call, collector: _Collector) -> bool:
-    cname = _call_name(node.func)
-    if cname in _CWD_READS:
-        return True
-    if isinstance(node.func, ast.Attribute) and node.func.attr in _UNANCHORED_READ_ATTRS:
-        subject: ast.expr | None = node.func.value
-    elif cname in _UNANCHORED_READ_FUNCTIONS:
-        subject = node.args[0] if node.args else None
-    else:
-        return False
-    if subject is None:
-        return True
-    if _names_in(subject) & collector.tmp_names:
-        return False
-    return (
-        _resolve_anchored_path(subject, collector.root_vars) is None
-        and _resolve_file_parents_anchor(collector.path, subject) is None
-    )
-
-
 def _resolve_dynamic_mod_targets(
     node: ast.Call, env: dict[str, tuple[str, ...]]
 ) -> tuple[str, ...] | None:
@@ -607,11 +480,7 @@ def _inspect_call(
     if cname in _DYN_FILE_CALLS:
         collector.unknown_sites.append((node.lineno, "opaque dynamic file load", ast.unparse(node)))
         return FACT_DYNAMIC_IMPORT
-    if isinstance(node.func, ast.Attribute) and collector.root_vars:
-        anchored = _resolve_anchored_path(node.func.value, collector.root_vars)
-        if anchored is not None and node.func.attr in _ANCHORED_READ_ATTRS:
-            collector.anchored_resources.add(anchored)
-    return FACT_UNANCHORED_READ if _reads_unanchored_path(node, collector) else 0
+    return 0
 
 
 def _inspect_argv_sequence(elts: list[ast.expr], collector: _Collector) -> None:
@@ -650,13 +519,16 @@ def scan_raw_test_facts(
             unknown_sites=((1, "syntax error", path),),
             flags=FACT_SYNTAX_ERROR,
         )
-    collector = _Collector(path=path)
-    collector.tmp_names.update(_tmp_names(tree))
+    collector = _Collector()
+    paths = scan_path_origins(path, tree)
+    collector.anchored_resources.update(paths.resources)
     flags = FACT_IMPORT_ONLY if _is_import_only_module(tree) else 0
     flags |= _scan_module_globals(tree, collector)
     def_flags, fn_envs = _walk_definitions(tree.body, set(), collector)
     flags |= def_flags
     flags |= _walk_expressions(tree, fn_envs, collector)
+    if paths.sites:
+        flags |= FACT_UNANCHORED_READ
     all_fx_reqs = set(collector.test_requests)
     for _, reqs in collector.fixtures.values():
         all_fx_reqs.update(reqs)
@@ -674,6 +546,8 @@ def scan_raw_test_facts(
         plugins=tuple(dict.fromkeys(collector.plugins)),
         unknown_sites=tuple(collector.unknown_sites),
         flags=flags,
+        unanchored_sites=tuple(sorted(paths.sites)),
+        imported_members=tuple(sorted(paths.imported_members)),
     )
 
 
@@ -756,13 +630,37 @@ def _preliminary_file_imports(
     return imps, reexp, sym_uses
 
 
+def _unsafe_external_packages(
+    raw: RawFileTestFacts, roots: frozenset[str], policy: CachePolicy
+) -> tuple[str, ...]:
+    if not policy.external_effects and policy.unknown_external == "assume-clean":
+        return ()
+    names = {*raw.direct_imports, *raw.dynamic_modules, *raw.plugins, *raw.imported_members}
+    for level, module, pairs in raw.from_imports:
+        if level == 0 and module:
+            names.update(f"{module}.{name}" for name, _ in pairs)
+    unsafe: set[str] = set()
+    for name in names:
+        package = name.split(".", 1)[0]
+        if (
+            package
+            and package not in roots
+            and package not in sys.stdlib_module_names
+            and policy.external_is_unsafe(name)
+        ):
+            unsafe.add(package)
+    return tuple(sorted(unsafe))
+
+
 # Resolves raw per-file AST facts against the checkout's module table, `[loads]` rules, and
 # two-hop re-export chains.
 def resolve_test_facts(
     checkout: TestCheckout,
     raw_by_file: Mapping[str, RawFileTestFacts],
     table: ModuleTable,
+    policy: CachePolicy | None = None,
 ) -> dict[str, FileTestFacts]:
+    policy = policy if policy is not None else CachePolicy()
     loads_map = dict(checkout.policy_loads)
     prelim_imports: dict[str, set[str]] = {}
     reexports_by_file: dict[str, dict[str, str]] = {}
@@ -810,5 +708,7 @@ def resolve_test_facts(
             plugins=raw.plugins,
             unknown_sites=unknowns,
             flags=flags,
+            unanchored_sites=raw.unanchored_sites,
+            unsafe_external_packages=_unsafe_external_packages(raw, checkout.top_packages, policy),
         )
     return resolved_out
