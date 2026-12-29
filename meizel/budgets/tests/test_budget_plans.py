@@ -39,7 +39,7 @@ def test_a_file_is_counted_in_the_lines_it_has_not_the_newline_it_ends_with() ->
 
 
 # The line names the file, the count and the repair; the reason the ceiling exists, what the author
-# now owns and the document that states it follow, so the number arrives with its argument.
+# now owns follow, so the number arrives with its argument.
 def test_a_file_violation_names_the_path_the_count_and_the_guidance() -> None:
     [error] = _report({_PACKAGE / "big.py": _text(1001)})
     assert error.startswith(
@@ -48,7 +48,6 @@ def test_a_file_violation_names_the_path_the_count_and_the_guidance() -> None:
     assert "cohesive subpackage" in error
     assert "one reader, one diff and one test run have to hold" in error
     assert "owns finding that boundary" in error
-    assert "docs/conventions/python-conventions.md" in error
 
 
 @pytest.mark.parametrize(("entries", "flagged"), [(20, False), (21, True)])
@@ -68,7 +67,6 @@ def test_a_directory_violation_names_the_path_the_count_and_the_guidance() -> No
         "owns regrouping the behavior into a subpackage rather than adding one more sibling"
         in error
     )
-    assert "docs/conventions/python-conventions.md" in error
 
 
 def test_the_report_orders_files_by_path_parts_then_directories_by_name() -> None:

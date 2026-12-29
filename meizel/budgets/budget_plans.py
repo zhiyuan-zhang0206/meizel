@@ -48,7 +48,6 @@ _DIRECTORY_CEILING_GUIDANCE = (
 )
 
 # The document that states both ceilings; every message of this module points here.
-_DOC = "docs/conventions/python-conventions.md (per-file line budget, directory budget)"
 
 # Why the file ceiling exists and what the author of a file over it owns: length decides how much of
 # a module one reader, one diff and one test run have to hold at once, and the boundary that fixes
@@ -165,13 +164,13 @@ def ceiling_report(
     violations = [
         *(
             f"{name}:{count}: file is {count} lines, over the {HARD_CEILING}-line hard ceiling"
-            f" — {_FILE_CEILING_GUIDANCE}; {_FILE_CEILING_WHY}. See {_DOC}."
+            f" — {_FILE_CEILING_GUIDANCE}; {_FILE_CEILING_WHY}."
             for name, count in files
             if count > HARD_CEILING
         ),
         *(
             f"{name}: directory has {count} direct entries, over the {DIRECTORY_CEILING}-entry cap"
-            f" — {_DIRECTORY_CEILING_GUIDANCE}; {_DIRECTORY_CEILING_WHY}. See {_DOC}."
+            f" — {_DIRECTORY_CEILING_GUIDANCE}; {_DIRECTORY_CEILING_WHY}."
             for name, count in sorted(judged.items())
             if count > DIRECTORY_CEILING
         ),

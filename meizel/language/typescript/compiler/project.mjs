@@ -1,7 +1,25 @@
-// One compiler context owns lexical binding; each importing file's project options own resolution.
-// See meizel/docs/checker/typescript.md.
-import fs from 'node:fs';
+// Each source resolves imports using the project that owns it.
 import path from 'node:path';
+import {workspace} from './workspace.mjs';
+
+const configName = 'tsconfig.json';
+const ignoredConfigDiagnostics = new Set([6053, 18002, 18003]); // Missing dependencies or empty inputs.
+
+function cleanSpecifier(spec) {
+  const start = spec.startsWith('#') ? 1 : 0;
+  const end = spec.slice(start).search(/[?#]/);
+  return end === -1 ? spec : spec.slice(0, start + end);
+}
+
+function aliasMatch(pattern, specifier) {
+  const star = pattern.indexOf('*');
+  if (star < 0) return pattern === specifier ? [Infinity, ''] : undefined;
+  const prefix = pattern.slice(0, star);
+  const suffix = pattern.slice(star + 1);
+  if (specifier.length < prefix.length + suffix.length ||
+    !specifier.startsWith(prefix) || !specifier.endsWith(suffix)) return undefined;
+  return [prefix.length, specifier.slice(prefix.length, specifier.length - suffix.length)];
+}
 
 export function project(ts, input) {
   const root = path.resolve(input.root);
@@ -10,69 +28,109 @@ export function project(ts, input) {
   const tracked = new Set(input.files);
   const provided = new Map(Object.entries(input.sources).map(([file, text]) => [absolute(file), text]));
   const directories = new Set([root]);
+  const inside = dir => dir === root || dir.startsWith(root + path.sep);
   for (const file of [...input.files, ...Object.keys(input.sources)]) {
     let directory = path.dirname(absolute(file));
-    while (directory === root || directory.startsWith(root + path.sep)) {
+    while (inside(directory) && !directories.has(directory)) {
       directories.add(directory);
-      if (directory === root) break;
       directory = path.dirname(directory);
     }
   }
+  const {workspacePath, virtualDirectory, owns} = workspace(ts, root, input.files, input.config.package_dirs);
   const optionsCache = new Map();
+  const projects = new Map();
   const extendedConfigCache = new Map();
   const resolutionCache = new Map();
-  const packages = new Set();
-  for (const file of input.files.filter(file => file.endsWith('package.json'))) {
-    const full = absolute(file);
-    if (fs.existsSync(full)) {
-      const manifest = JSON.parse(fs.readFileSync(full, 'utf8'));
-      if (typeof manifest.name === 'string') packages.add(manifest.name);
-    }
-  }
+  const defaults = {target: ts.ScriptTarget.ESNext, module: ts.ModuleKind.ESNext, moduleResolution: ts.ModuleResolutionKind.Bundler, jsx: ts.JsxEmit.Preserve};
+  const aliases = input.config.aliases.map(([pattern, target]) =>
+    pattern.endsWith('/') ? [pattern + '*', target + '*'] : [pattern, target]);
   const host = {
     ...ts.sys,
-    directoryExists: directory => directories.has(path.resolve(directory)) || ts.sys.directoryExists(directory),
-    fileExists: file => provided.has(path.resolve(file)) || tracked.has(relative(file)) || ts.sys.fileExists(file),
-    readFile: file => provided.get(path.resolve(file)) ?? ts.sys.readFile(file),
+    directoryExists: directory => {
+      const physical = workspacePath(path.resolve(directory));
+      return directories.has(physical) || virtualDirectory(directory) || ts.sys.directoryExists(physical);
+    },
+    fileExists: file => {
+      const physical = workspacePath(path.resolve(file));
+      return provided.has(physical) || tracked.has(relative(physical)) || ts.sys.fileExists(physical);
+    },
+    readFile: file => {
+      const physical = workspacePath(path.resolve(file));
+      return provided.get(physical) ?? ts.sys.readFile(physical);
+    },
+    realpath: file => ts.sys.realpath(workspacePath(file)),
   };
-  function optionsFor(file) {
-    let dir = path.dirname(file), config;
-    while (dir === root || dir.startsWith(root + path.sep)) {
-      const candidate = path.join(dir, 'tsconfig.json');
-      if (host.fileExists(candidate)) { config = candidate; break; }
+  function nearestConfig(file) {
+    for (let dir = path.dirname(file); inside(dir); dir = path.dirname(dir)) {
+      const candidate = path.join(dir, configName);
+      if (host.fileExists(candidate)) return candidate;
       if (dir === root) break;
-      dir = path.dirname(dir);
     }
-    const key = config ?? '<default>';
-    if (!optionsCache.has(key)) {
-      let options = {target: ts.ScriptTarget.ESNext, module: ts.ModuleKind.ESNext, moduleResolution: ts.ModuleResolutionKind.Bundler, jsx: ts.JsxEmit.Preserve};
-      if (config) {
-        const read = ts.readConfigFile(config, host.readFile);
-        if (read.error) throw new Error(ts.flattenDiagnosticMessageText(read.error.messageText, '\n'));
-        const parsed = ts.parseJsonConfigFileContent(read.config, host, path.dirname(config), {}, config, undefined, undefined, extendedConfigCache);
-        const errors = parsed.errors.filter(error => ![18002, 18003].includes(error.code));
-        if (errors.length) throw new Error(`${relative(config)}: ${errors.map(error => ts.flattenDiagnosticMessageText(error.messageText, '\n')).join('; ')}`);
-        options = {...options, ...parsed.options};
-      }
-      const paths = {...options.paths};
-      for (const [pattern, target] of input.config.aliases) {
-        paths[pattern.endsWith('/') ? pattern + '*' : pattern] = [absolute(target + (pattern.endsWith('/') ? '*' : ''))];
-      }
-      if (Object.keys(paths).length) options.paths = paths;
-      optionsCache.set(key, options);
-    }
-    return optionsCache.get(key);
+    return undefined;
   }
+
+  function readConfig(config) {
+    if (!projects.has(config)) {
+      const read = ts.readConfigFile(config, host.readFile);
+      if (read.error) throw new Error(ts.flattenDiagnosticMessageText(read.error.messageText, '\n'));
+      const parsed = ts.parseJsonConfigFileContent(read.config, host, path.dirname(config), {}, config, undefined, undefined, extendedConfigCache);
+      const errors = parsed.errors.filter(error => !ignoredConfigDiagnostics.has(error.code));
+      if (errors.length) throw new Error(`${relative(config)}: ${errors.map(error => ts.flattenDiagnosticMessageText(error.messageText, '\n')).join('; ')}`);
+      projects.set(config, {
+        options: {...defaults, ...parsed.options},
+        sources: new Set(parsed.fileNames.map(file => path.resolve(file))),
+        references: (parsed.projectReferences ?? []).map(reference => ts.resolveProjectReferencePath(reference)),
+      });
+    }
+    return projects.get(config);
+  }
+
+  function owningProject(config, importer, visited) {
+    if (visited.has(config) || !host.fileExists(config)) return undefined;
+    visited.add(config);
+    const project = readConfig(config);
+    for (const reference of project.references) {
+      const owner = owningProject(reference, importer, visited);
+      if (owner) return owner;
+    }
+    return project.sources.has(importer) ? project : undefined;
+  }
+
+  function optionsFor(importer) {
+    if (!optionsCache.has(importer)) {
+      const config = nearestConfig(importer);
+      const options = config
+        ? (owningProject(config, importer, new Set()) ?? readConfig(config)).options
+        : defaults;
+      optionsCache.set(importer, options);
+    }
+    return optionsCache.get(importer);
+  }
+
+  function configuredAlias(specifier) {
+    let best = -1, mapped;
+    for (const [pattern, target] of aliases) {
+      const match = aliasMatch(pattern, specifier);
+      if (match && match[0] >= best) {
+        best = match[0];
+        mapped = absolute(target.replace('*', () => match[1]));
+      }
+    }
+    return mapped;
+  }
+
   function resolve(specifier, importer) {
-    const clean = specifier.split(/[?#]/, 1)[0];
+    const clean = cleanSpecifier(specifier);
     const options = optionsFor(importer);
     let cache = resolutionCache.get(options);
     if (!cache) {
       cache = ts.createModuleResolutionCache(root, name => name, options);
       resolutionCache.set(options, cache);
     }
-    const module = ts.resolveModuleName(clean, importer, options, host, cache).resolvedModule;
-    if (module) return module;
+    const alias = configuredAlias(clean);
+    const lookup = request => ts.resolveModuleName(request, importer, options, host, cache).resolvedModule;
+    const module = (alias && lookup(alias)) || lookup(clean);
+    if (module) return {...module, resolvedFileName: workspacePath(module.resolvedFileName)};
     // Non-code assets are still dependency facts, and cannot be compiler source files.
     if (clean.startsWith('.')) {
       const candidate = path.resolve(path.dirname(importer), clean);
@@ -80,7 +138,8 @@ export function project(ts, input) {
     }
     return undefined;
   }
-  const programOptions = {...optionsFor(absolute(Object.keys(input.sources)[0])), noEmit: true, noResolve: true, types: [], skipLibCheck: true};
+
+  const programOptions = {...defaults, noEmit: true, noResolve: true, types: [], skipLibCheck: true};
   const compilerHost = ts.createCompilerHost(programOptions);
   compilerHost.fileExists = host.fileExists;
   compilerHost.directoryExists = host.directoryExists;
@@ -93,12 +152,10 @@ export function project(ts, input) {
   const program = ts.createProgram([...provided.keys()], programOptions, compilerHost);
   const checker = program.getTypeChecker();
   function localSpecifier(spec, importer) {
-    if (spec.startsWith('.')) return true;
-    if ([...packages].some(name => spec === name || spec.startsWith(name + '/'))) return true;
-    return Object.keys(optionsFor(importer).paths ?? {}).some(pattern => {
-      const [prefix, suffix] = pattern.split('*');
-      return suffix === undefined ? spec === pattern : spec.startsWith(prefix) && spec.endsWith(suffix);
-    });
+    const clean = cleanSpecifier(spec);
+    return clean.startsWith('.') || clean.startsWith('#') || owns(clean) ||
+      configuredAlias(clean) !== undefined ||
+      Object.keys(optionsFor(importer).paths ?? {}).some(pattern => aliasMatch(pattern, clean));
   }
   return {program, checker, tracked, absolute, relative, resolve, localSpecifier};
 }

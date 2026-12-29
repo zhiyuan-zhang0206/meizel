@@ -28,7 +28,7 @@ use crate::py_resolve::{
 };
 use crate::tables::tables;
 
-const TYPE_CHECKING_MESSAGE: &str = "`if TYPE_CHECKING:` is banned — import the real type at its light owner. Runtime type-hint introspection cannot resolve a type-only import; keep heavy construction in its factory rather than hiding its type. Why: this is an application, not a library: every dependency loads on the runtime path anyway, so the guard saves no work here and costs the annotations — the checker reads a type the running process never imported, and whoever guards here owns a type nothing outside the checker can produce. See docs/conventions/python-conventions.md (no `if TYPE_CHECKING:`).";
+const TYPE_CHECKING_MESSAGE: &str = "`if TYPE_CHECKING:` is banned — import the real type at its light owner. Runtime type-hint introspection cannot resolve a type-only import; keep heavy construction in its factory rather than hiding its type. Why: this is an application, not a library: every dependency loads on the runtime path anyway, so the guard saves no work here and costs the annotations — the checker reads a type the running process never imported, and whoever guards here owns a type nothing outside the checker can produce.";
 const OBJECT_OF: &str = "base.host.boundary.untyped.object_of";
 const ENVIRONMENT: &str = "os.environ";
 const REEXPORT_HOPS: usize = 6;

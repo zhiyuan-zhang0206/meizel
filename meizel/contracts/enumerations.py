@@ -1,4 +1,4 @@
-# Backstop: nothing outside `meizel/` re-lists the packages of a role.
+# Backstop: source and configuration read role members from the root manifest.
 #
 # A Python tuple, list or set, or a TOML array, whose strings name every top-level directory
 # of one role (of three or more directories) is a copy of the declaration in the root
@@ -7,8 +7,7 @@
 # `python -m meizel roles list`, or a generated region, the only exception.
 # Partial lists (a deliberate subset of a role) are not copies and are not reported.
 #
-# Tests, documentation and `meizel/` itself are outside the rule: a fixture lists packages on
-# purpose, and meizel is where the declaration is read.
+# Test directories and conftest.py are exempt so fixtures can list packages on purpose.
 #
 # A file that needs the list in a form only text can hold (a TOML array, a regular expression in
 # YAML, a Python literal the application cannot import `meizel` for) carries a marked region:
@@ -19,8 +18,7 @@
 #     # meizel:roles END
 #
 # `write` regenerates every region from the root manifest and `check` reports a region that is
-# out of date. A file with a region is a generated output, and the only file outside `meizel/`
-# that may list the packages of a role.
+# out of date. A marked region is the generated form of a role list.
 
 from __future__ import annotations
 
@@ -124,7 +122,7 @@ def _candidate_texts(universe: Universe) -> dict[str, str]:
     return {path: universe.repo.load_text(path) for path in _candidates(universe)}
 
 
-# Every marked region of every tracked file outside `meizel/`.
+# Every marked region of every tracked candidate.
 def regions(universe: Universe, texts: Mapping[str, str] | None = None) -> list[Region]:
     source = _candidate_texts(universe) if texts is None else texts
     return parse_regions(source)
@@ -188,11 +186,7 @@ _TESTS_DIR = re.compile(r"(^|/)tests?/")
 
 
 def _outside_rule(path: str) -> bool:
-    return (
-        path.startswith(("meizel/", "docs/"))
-        or _TESTS_DIR.search(path) is not None
-        or path.rsplit("/", 1)[-1] == "conftest.py"
-    )
+    return _TESTS_DIR.search(path) is not None or path.rsplit("/", 1)[-1] == "conftest.py"
 
 
 def _listed(strings: Iterable[str]) -> set[str]:

@@ -61,21 +61,11 @@ def _is_first_party_module(
     top = name.split(".", 1)[0]
     if universe.is_first_party_name(top) or universe.resolve_module(top) is not None:
         return True
-    if not current_path:
-        return False
-    dir_path = current_path.rpartition("/")[0]
-    if dir_path:
-        if (
-            f"{dir_path}/{top}.py" in universe.files
-            or f"{dir_path}/{top}/__init__.py" in universe.files
-        ):
-            return True
-        parts = dir_path.split("/")
-        for i in range(len(parts)):
-            candidate = "/".join(parts[: i + 1]) + f"/scripts/{top}.py"
-            if candidate in universe.files:
-                return True
-    return False
+    directory = current_path.rpartition("/")[0]
+    return bool(directory) and (
+        f"{directory}/{top}.py" in universe.files
+        or f"{directory}/{top}/__init__.py" in universe.files
+    )
 
 
 def _is_impure_import(

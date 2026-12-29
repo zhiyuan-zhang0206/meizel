@@ -30,6 +30,7 @@ mod tables;
 mod tables_gen;
 mod ts_config;
 mod ts_scanner;
+mod ts_workspace;
 mod universe;
 
 use std::collections::BTreeMap;

@@ -2,7 +2,7 @@
 # the installation its tests run from, the Node package that supplies the TypeScript compiler.
 
 [typescript]
-package-dir = ["toolchain"]
+toolchain-dir = ["toolchain"]
 
 
 # injected-calls (meizel/language/python/scanner): a call whose receiver is a parameter holding a callable, not a

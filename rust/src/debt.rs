@@ -271,12 +271,10 @@ pub fn patch_hints(code: Code, imported: bool) -> Vec<String> {
         Code::PatchRaisingFalse => vec![
             "why: `raising=False` turns a patch of a name that no longer exists into a silent no-op, so the test keeps passing while it stops testing what it claims".to_string(),
             "instead: inject the dependency as a parameter; a name that is optional by design is asserted to exist before it is patched, or the test builds the object that lacks it. `missing-patch-target` is the same defect on a first-party module and cannot be recorded".to_string(),
-            "see: docs/conventions/python-conventions.md#test-seams-in-another-shape".to_string(),
         ],
         Code::TestSubclassOverride => vec![
             "why: a test class that overrides one method of production code replaces behavior by name, a patch in another spelling; later changes of the base silently stop being tested".to_string(),
-            "instead: give the production class the value it reads as a constructor field and build the real class with it; lift the overridden decision into a pure function; make the fault with a real resource; only a fault no real resource can make takes a narrow Protocol in base/ with its fake in base's tests/".to_string(),
-            "see: docs/conventions/python-conventions.md#test-seams-in-another-shape".to_string(),
+            "instead: give the production class the value it reads as a constructor field and build the real class with it; lift the overridden decision into a pure function; make the fault with a real resource; only a fault no real resource can make takes a narrow Protocol with a fake in the owning module's tests".to_string(),
         ],
         Code::FirstPartyPatch => vec![
             "do not patch first-party code: split the code under test into a public facade and an implementation whose dependencies are explicit parameters, and let the test pass the fake in directly".to_string(),

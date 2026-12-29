@@ -95,7 +95,13 @@ def _type_checking_diagnostics(
     scans: Iterable[FileScan], roles: dict[str, tuple[str, ...]] | None, policy: Policy
 ) -> list[Diagnostic]:
     packages = select_packages(
-        roles or {}, "application", "standalone", "tooling", "templates", "tests"
+        roles or {},
+        "application",
+        "standalone",
+        "tooling",
+        "templates",
+        "tests",
+        include_custom=True,
     )
     allowed = policy.reasons("type-checking", "files")
     return [

@@ -84,7 +84,7 @@ lives in tests are not recorded.
 
 Both targets are zero, not a long-term debt: the recorded sites are there so that none is
 added. What to do instead is in
-[test seams in another shape](../../../../docs/conventions/python-conventions.md#test-seams-in-another-shape).
+[test seam guidance](../test-code.md).
 
 ## Approved files
 

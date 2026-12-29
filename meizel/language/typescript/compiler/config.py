@@ -96,6 +96,7 @@ INLINED_ENV_ROOTS: tuple[str, ...] = ()
 
 @dataclass(frozen=True, slots=True)
 class TsConfig:
+    package_dirs: tuple[str, ...]
     scopes: tuple[str, ...]
     import_sources: tuple[str, ...]
     aliases: tuple[tuple[str, str], ...]
@@ -134,6 +135,7 @@ def load_ts_config(policy: Policy) -> TsConfig:
     hooks = frozenset(policy.names("typescript", "impure-hooks")) or DEFAULT_TS_IMPURE_HOOKS
     exts = policy.names("typescript", "extensions") or (".ts", ".tsx", ".mts", ".cts")
     return TsConfig(
+        package_dirs=policy.names("typescript", "package-dir"),
         scopes=policy.names("typescript", "scopes"),
         import_sources=policy.names("typescript", "import-sources"),
         aliases=_parse_aliases(policy.names("typescript", "aliases")),

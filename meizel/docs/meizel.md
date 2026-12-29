@@ -13,8 +13,7 @@ itself (the keys of `[ambient]`), the functions that read the world for their ca
 (`[ambient-readers.<kind>]`), and every exemption. The checker's own vocabulary is the standard
 library's (`argv`, `environ`, `clock`, `home`, `cwd`, `platform`, `pid`, `random`), so a repository
 with a cache or a queue declares it in its policy and a manifest may name it from then on
-([ambient kinds](ambient-kinds.md)). Some tables still name this repository;
-they are listed in [the host-coupling node](host-coupling.md).
+([ambient kinds](ambient-kinds.md)).
 
 ## Language frontends
 
@@ -116,10 +115,10 @@ diagnostic), byte for byte.
 ## Top-level packages and their roles
 
 The root `meizel.toml` declares which top-level directories exist and what each is,
-once: `[roles]` maps `application`, `standalone`, `templates`, `examples`, `tooling`, `tests` and
-`frontend` to directories. Every top-level directory that holds Python (hidden
-directories aside) must be listed under exactly one role, and every listed name must
-exist; the manifest parser enforces both, and `[roles]` is accepted in the root manifest
+once. `[roles]` maps role names to directories. Repositories can add their own
+labels for production code alongside built-in roles such as `standalone`,
+`examples` and `tests`. Every visible top-level directory with Python or TypeScript
+source must be listed under exactly one role, and every listed directory must exist; the manifest parser enforces both, and `[roles]` is accepted in the root manifest
 only. The read and the decision are separate modules: `meizel.checkout` reads the table
 (`read_roles(repo)`, `roles_at(root)`) once per process, at the entry that knows the
 repository, and passes the parsed role -> directories mapping down as a value; `meizel.roles`

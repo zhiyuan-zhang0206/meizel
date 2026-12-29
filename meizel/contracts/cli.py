@@ -753,7 +753,12 @@ def _run_budgets(repo: Repository, base: Path, args: argparse.Namespace, deps: C
         structure_dirs = tuple(opts.structure_dir)
     elif repo.has_file("meizel.toml") and "roles" in tomllib.loads(repo.load_text("meizel.toml")):
         structure_dirs = select_packages(
-            deps.read_roles(repo), "application", "standalone", "tests", "tooling"
+            deps.read_roles(repo),
+            "application",
+            "standalone",
+            "tests",
+            "tooling",
+            include_custom=True,
         )
     else:
         structure_dirs = ()
@@ -800,6 +805,7 @@ def _run_facts(repo: Repository, args: argparse.Namespace, deps: CommandDeps) ->
         "tooling",
         "templates",
         "tests",
+        include_custom=True,
     )
     payload = facts_report(
         universe, opts.lang, targets, policy=policy, type_checking_packages=packages, jobs=opts.jobs

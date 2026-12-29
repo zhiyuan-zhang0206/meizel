@@ -273,11 +273,7 @@ class GitRepo:
         )
         if done.returncode not in (0, 1):
             raise MeizelError(f"git grep failed: {done.stderr.strip()}")
-        return sorted(
-            p
-            for p in done.stdout.splitlines()
-            if p.endswith(suffixes) and not p.startswith("meizel/")
-        )
+        return sorted(p for p in done.stdout.splitlines() if p.endswith(suffixes))
 
     def grep_words(self, words: Collection[str], suffix: str) -> list[str]:
         # Lists tracked files with the given suffix that contain any of the words as a whole word,

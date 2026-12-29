@@ -4,9 +4,10 @@ The analyzer is a node process that loads the compiler from the installation's o
 the checked repository's: the checker runs against repositories with no frontend at all, and a tree
 next to the inspected code is one more thing that code could change under the analysis. The
 installation is the project whose environment installed `meizel` (`<project>/.venv` → `<project>`), and
-its `meizel.policy.toml` names the Node package under `[typescript] package-dir` (a project that names
-none is its own Node package); `meizel.installation.typescript_toolchain` resolves it once per process
-and the node runner hands it to the child as the absolute `MEIZEL_TS_PACKAGE_DIR`. Node says
+its `meizel.policy.toml` can name the compiler package with `[typescript] toolchain-dir`
+(a one-element list), or provide it at the installation root. A legacy single
+`package-dir` in the installation policy still locates the compiler. The repository
+under analysis uses `package-dir` for source package resolution. Node says
 `Cannot find module 'typescript'` when that tree is absent, and says nothing at all when the tree is
 present but was installed for a different lockfile — the second case is the dangerous one: `tsc` and
 every checker built on it answer from a dependency graph the lockfile does not describe, so both a red
@@ -15,8 +16,8 @@ and a green are untrustworthy.
 A tree installed by npm has no `node_modules/.modules.yaml`, which is how one is recognized without
 asking pnpm. A pnpm install copies the lockfile it installed into `node_modules/.pnpm/lock.yaml`, so
 "was this tree installed for the lockfile the package has" is a byte comparison rather than a
-heuristic. The package is installed hoisted (`nodeLinker: hoisted`), so compiler files keep the paths
-the analyzer names them by.
+heuristic. The analyzer checks the compiler's real path and version against the installation package
+and lockfile. Both hoisted and isolated pnpm installations provide that evidence.
 
 ```toml
 id = "frontend-deps-verdict"

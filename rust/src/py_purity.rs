@@ -194,19 +194,8 @@ impl<'a> PurityState<'a> {
             return false;
         }
         let files = &ctx.modules.universe.files;
-        if files.contains(&format!("{dir}/{top}.py"))
+        files.contains(&format!("{dir}/{top}.py"))
             || files.contains(&format!("{dir}/{top}/__init__.py"))
-        {
-            return true;
-        }
-        let parts: Vec<&str> = dir.split('/').collect();
-        for i in 0..parts.len() {
-            let cand = format!("{}/scripts/{top}.py", parts[..=i].join("/"));
-            if files.contains(&cand) {
-                return true;
-            }
-        }
-        false
     }
 
     fn is_impure_import(&self, ctx: &ModuleContext<'_, '_>, name: &str) -> (bool, String) {

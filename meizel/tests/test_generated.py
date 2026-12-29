@@ -139,7 +139,9 @@ def test_a_partial_list_is_not_a_copy(make_repo: RepoFactory, literal: str) -> N
     assert findings(repo(make_repo, {"tool/scan.py": f"DIRS = {literal}\n"})) == []
 
 
-def test_tests_docs_and_meizel_are_outside_the_rule(make_repo: RepoFactory) -> None:
+def test_only_test_paths_are_outside_the_rule(
+    make_repo: RepoFactory, capsys: pytest.CaptureFixture[str]
+) -> None:
     listing = 'DIRS = ("a", "b", "c")\n'
     root = repo(
         make_repo,
@@ -150,7 +152,13 @@ def test_tests_docs_and_meizel_are_outside_the_rule(make_repo: RepoFactory) -> N
             "conftest.py": listing,
         },
     )
-    assert findings(root) == []
+    assert [d.path for d in findings(root)] == ["docs/x.py", "meizel/x.py"]
+    assert run(root, "roles", "check") == 1
+    stdout = capsys.readouterr().out
+    assert "docs/x.py:1:" in stdout
+    assert "meizel/x.py:1:" in stdout
+    assert "test_x.py:" not in stdout
+    assert "conftest.py:" not in stdout
 
 
 def test_a_toml_array_is_reported_unless_generated(

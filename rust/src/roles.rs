@@ -11,7 +11,6 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::model::{Code, Diagnostic, format_py_list, is_test_path, py_repr};
 use crate::policy::load_policy;
-use crate::tables::tables;
 use crate::universe::{MANIFEST, Universe};
 
 pub const ROLE_NAMES: &[&str] = &[
@@ -40,17 +39,6 @@ pub fn check_table(table: &toml::Value) -> RoleCheck {
     let mut problems = Vec::new();
     let mut owner: BTreeMap<String, String> = BTreeMap::new();
     for (role, value) in tbl {
-        if !ROLE_NAMES.contains(&role.as_str()) {
-            problems.push((
-                role.clone(),
-                format!(
-                    "unknown role {}; the roles are {}",
-                    py_repr(role),
-                    ROLE_NAMES.join(", ")
-                ),
-            ));
-            continue;
-        }
         let Some(arr) = value.as_array() else {
             problems.push((
                 role.clone(),
@@ -109,6 +97,20 @@ pub fn select_packages(
     out
 }
 
+pub fn source_packages(declared: &BTreeMap<String, Vec<String>>, builtins: &[&str]) -> Vec<String> {
+    let roles: Vec<&str> = builtins
+        .iter()
+        .copied()
+        .chain(
+            declared
+                .keys()
+                .map(String::as_str)
+                .filter(|role| !ROLE_NAMES.contains(role)),
+        )
+        .collect();
+    select_packages(declared, &roles)
+}
+
 fn select_packages_checked(
     declared: &BTreeMap<String, Vec<String>>,
     role_names: &[&str],
@@ -116,7 +118,7 @@ fn select_packages_checked(
     let unknown: Vec<&str> = role_names
         .iter()
         .copied()
-        .filter(|name| !ROLE_NAMES.contains(name))
+        .filter(|name| !ROLE_NAMES.contains(name) && !declared.contains_key(*name))
         .collect();
     if !unknown.is_empty() {
         return Err(format!(
@@ -183,10 +185,7 @@ impl Region {
 }
 
 fn outside_rule(path: &str) -> bool {
-    path.starts_with("meizel/")
-        || path.starts_with("docs/")
-        || is_test_path(path)
-        || path.rsplit('/').next() == Some("conftest.py")
+    is_test_path(path) || path.rsplit('/').next() == Some("conftest.py")
 }
 
 fn first_token(text: &str) -> &str {
@@ -635,290 +634,6 @@ fn write_regions(
     Ok(changed)
 }
 
-const PY_KEYWORDS: &[&str] = &[
-    "False", "None", "True", "and", "as", "assert", "async", "await", "break", "class", "continue",
-    "def", "del", "elif", "else", "except", "finally", "for", "from", "global", "if", "import",
-    "in", "is", "lambda", "nonlocal", "not", "or", "pass", "raise", "return", "try", "while",
-    "with", "yield",
-];
-
-fn is_str_list(val: Option<&toml::Value>) -> Option<Vec<&str>> {
-    let arr = val?.as_array()?;
-    let mut out = Vec::with_capacity(arr.len());
-    for item in arr {
-        out.push(item.as_str()?);
-    }
-    Some(out)
-}
-
-fn is_valid_relative_posix(value: &str) -> bool {
-    !value.is_empty()
-        && !value.starts_with('/')
-        && !value.ends_with('/')
-        && !value.contains('\\')
-        && value
-            .split('/')
-            .all(|part| !part.is_empty() && part != "." && part != "..")
-}
-
-fn is_valid_py_ident(name: &str) -> bool {
-    let mut bytes = name.bytes();
-    let Some(first) = bytes.next() else {
-        return false;
-    };
-    (first.is_ascii_alphabetic() || first == b'_')
-        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
-        && !PY_KEYWORDS.contains(&name)
-}
-
-fn validate_relative_dir(project: &str, value: &str) -> Result<String, String> {
-    if !is_valid_relative_posix(value)
-        || value
-            .bytes()
-            .any(|b| matches!(b, b'*' | b'?' | b'[' | b']' | b'\\'))
-    {
-        return Err(format!(
-            "{project}: standalone checks require relative directory paths"
-        ));
-    }
-    Ok(value.to_string())
-}
-
-fn standalone_project_dirs(universe: &Universe) -> Result<Vec<String>, String> {
-    let (policy, _) = load_policy(universe);
-    let enabled = policy.enabled_languages()?;
-    if !enabled.iter().any(|lang| lang == "python") {
-        return Ok(Vec::new());
-    }
-    let root_text = universe.load_text(MANIFEST).unwrap_or_default();
-    let roots: Vec<String> = toml::from_str::<toml::Value>(&root_text)
-        .ok()
-        .and_then(|doc| {
-            is_str_list(doc.get("roles").and_then(|v| v.get("standalone")))
-                .map(|v| v.into_iter().map(|s| s.to_string()).collect())
-        })
-        .unwrap_or_default();
-
-    let mut projects: Vec<String> = universe
-        .files_sorted
-        .iter()
-        .filter(|p| {
-            p.ends_with("/pyproject.toml") && roots.iter().any(|r| p.starts_with(&format!("{r}/")))
-        })
-        .filter_map(|p| p.strip_suffix("/pyproject.toml").map(|s| s.to_string()))
-        .collect();
-    projects.sort();
-    projects.dedup();
-
-    for root in &roots {
-        let prefix = format!("{root}/");
-        if !projects.iter().any(|p| p == root || p.starts_with(&prefix)) {
-            return Err(format!(
-                "{root}: standalone source has no explicit project metadata"
-            ));
-        }
-    }
-    for project in &projects {
-        if projects
-            .iter()
-            .any(|other| other != project && project.starts_with(&format!("{other}/")))
-        {
-            return Err(format!(
-                "{project}: nested standalone project ownership is ambiguous"
-            ));
-        }
-    }
-    for path in &universe.files_sorted {
-        if path.ends_with(".py")
-            && roots.iter().any(|r| path.starts_with(&format!("{r}/")))
-            && !projects.iter().any(|p| path.starts_with(&format!("{p}/")))
-        {
-            return Err(format!("{path}: standalone source has no owning project"));
-        }
-    }
-
-    let top_names: FxHashSet<String> = universe
-        .files_sorted
-        .iter()
-        .map(|p| {
-            let head = p.split('/').next().unwrap_or(p);
-            head.strip_suffix(".py").unwrap_or(head).to_string()
-        })
-        .collect();
-    let stdlib = &tables().stdlib_modules;
-    let mut aliases: BTreeMap<String, String> = BTreeMap::new();
-
-    for project in &projects {
-        let ppath = format!("{project}/pyproject.toml");
-        let text = universe
-            .load_text(&ppath)
-            .map_err(|e| format!("{ppath}: {e}"))?;
-        let doc: toml::Value = toml::from_str(&text)
-            .map_err(|e| format!("{ppath}: invalid standalone project metadata: {e}"))?;
-
-        if doc
-            .get("build-system")
-            .and_then(|v| v.get("build-backend"))
-            .and_then(|v| v.as_str())
-            != Some("hatchling.build")
-        {
-            return Err(format!(
-                "{ppath}: standalone source requires explicit Hatch wheel.packages"
-            ));
-        }
-        let build = doc
-            .get("tool")
-            .and_then(|v| v.get("hatch"))
-            .and_then(|v| v.get("build"));
-        let wheel = build
-            .and_then(|v| v.get("targets"))
-            .and_then(|v| v.get("wheel"));
-        for opts in [build, wheel].into_iter().flatten() {
-            if let Some(tbl) = opts.as_table()
-                && ["sources", "force-include", "only-include"]
-                    .iter()
-                    .any(|k| tbl.contains_key(*k))
-            {
-                return Err(format!(
-                    "{ppath}: standalone wheel source rewrites are unsupported"
-                ));
-            }
-        }
-        let packages: Vec<String> = match is_str_list(wheel.and_then(|v| v.get("packages"))) {
-            Some(list) if !list.is_empty() => list.into_iter().map(|s| s.to_string()).collect(),
-            _ => {
-                return Err(format!(
-                    "{ppath}: standalone source requires nonempty Hatch wheel.packages"
-                ));
-            }
-        };
-
-        for pkg in &packages {
-            let name = pkg.rsplit('/').next().unwrap_or(pkg);
-            if !is_valid_relative_posix(pkg) || !is_valid_py_ident(name) {
-                return Err(format!(
-                    "{ppath}: invalid wheel package path {}",
-                    py_repr(pkg)
-                ));
-            }
-            if stdlib.contains(name) {
-                return Err(format!(
-                    "{project}: native package alias {} collides with the standard library",
-                    py_repr(name)
-                ));
-            }
-            let phys = format!("{project}/{pkg}/");
-            if !universe
-                .files_sorted
-                .iter()
-                .any(|f| f.starts_with(&phys) && f.ends_with(".py"))
-            {
-                return Err(format!(
-                    "{ppath}: wheel package {} has no Python source",
-                    py_repr(pkg)
-                ));
-            }
-            if top_names.contains(name) || aliases.contains_key(name) {
-                return Err(format!(
-                    "{project}: native package alias {} collides with another owner",
-                    py_repr(name)
-                ));
-            }
-            aliases.insert(name.to_string(), format!("{project}/{pkg}"));
-        }
-
-        let extras = doc
-            .get("project")
-            .and_then(|v| v.get("optional-dependencies"))
-            .and_then(|v| v.as_table());
-        let checker = doc.get("tool").and_then(|v| v.get("basedpyright"));
-        let strict = checker
-            .and_then(|v| v.get("typeCheckingMode"))
-            .and_then(|v| v.as_str())
-            == Some("strict");
-        let valid_ci = universe.files.contains(&format!("{project}/uv.lock"))
-            && extras.is_some_and(|tbl| is_str_list(tbl.get("cpu")).is_some())
-            && strict;
-        if !valid_ci {
-            return Err(format!(
-                "{project}: standalone CI ownership requires uv.lock, explicit cpu extra, strict basedpyright and pytest testpaths"
-            ));
-        }
-
-        let raw_tests = is_str_list(
-            doc.get("tool")
-                .and_then(|v| v.get("pytest"))
-                .and_then(|v| v.get("ini_options"))
-                .and_then(|v| v.get("testpaths")),
-        );
-        let raw_includes = is_str_list(checker.and_then(|v| v.get("include")));
-        let (Some(raw_tests), Some(raw_includes)) = (raw_tests, raw_includes) else {
-            return Err(format!(
-                "{project}: standalone checks require explicit include and testpaths"
-            ));
-        };
-        if raw_tests.is_empty() || raw_includes.is_empty() {
-            return Err(format!(
-                "{project}: standalone checks require explicit include and testpaths"
-            ));
-        }
-        let selected: Vec<String> = raw_includes
-            .iter()
-            .map(|item| validate_relative_dir(project, item))
-            .collect::<Result<_, _>>()?;
-        let tests: Vec<String> = raw_tests
-            .iter()
-            .map(|item| validate_relative_dir(project, item))
-            .collect::<Result<_, _>>()?;
-        for target in packages.iter().chain(tests.iter()) {
-            if !selected
-                .iter()
-                .any(|item| target == item || target.starts_with(&format!("{item}/")))
-            {
-                return Err(format!(
-                    "{project}: strict typing does not include {}",
-                    py_repr(target)
-                ));
-            }
-        }
-        let proj_prefix = format!("{project}/");
-        for path in &universe.files_sorted {
-            if let Some(local) = path.strip_prefix(&proj_prefix)
-                && local.ends_with(".py")
-                && !selected
-                    .iter()
-                    .any(|item| local.starts_with(&format!("{item}/")))
-            {
-                return Err(format!(
-                    "{project}: strict typing does not include source {}",
-                    py_repr(local)
-                ));
-            }
-        }
-        for target in &tests {
-            let prefix = format!("{project}/{target}/");
-            if !universe
-                .files_sorted
-                .iter()
-                .any(|name| name.starts_with(&prefix) && name.ends_with(".py"))
-            {
-                return Err(format!(
-                    "{project}: pytest testpath {} has no Python source",
-                    py_repr(target)
-                ));
-            }
-        }
-        if let Some(tbl) = checker.and_then(|v| v.as_table())
-            && (tbl.contains_key("exclude") || tbl.contains_key("ignore"))
-        {
-            return Err(format!(
-                "{project}: standalone typing exclusions are unsupported"
-            ));
-        }
-    }
-    Ok(projects)
-}
-
 /// Returns Ok((exit_code, stdout_lines, stderr_lines)) for `meizel roles {list,projects,check,write}`.
 pub fn run_roles_cmd(
     universe: &Universe,
@@ -933,7 +648,20 @@ pub fn run_roles_cmd(
             Ok((0, names, Vec::new()))
         }
         "projects" => {
-            let dirs = standalone_project_dirs(universe)?;
+            let (policy, _) = load_policy(universe);
+            let dirs = if policy
+                .enabled_languages()?
+                .iter()
+                .any(|lang| lang == "python")
+            {
+                crate::py_resolve::PythonModules::build(universe)?
+                    .standalone_projects
+                    .into_iter()
+                    .map(|project| project.directory)
+                    .collect()
+            } else {
+                Vec::new()
+            };
             Ok((0, dirs, Vec::new()))
         }
         "write" => {

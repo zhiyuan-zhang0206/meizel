@@ -13,7 +13,7 @@ use crate::model::{
 use crate::policy::{POLICY, Policy};
 use crate::py_resolve::{PythonModules, module_name_of_file, parse_module_imports};
 use crate::py_scanner::type_checking_message;
-use crate::roles::select_packages;
+use crate::roles::source_packages;
 use crate::rule::{in_ambient_scope, purity_debt, test_purity_mode};
 use crate::tables::tables;
 
@@ -808,7 +808,7 @@ pub fn python_rules(
     // 2. type_checking_diagnostics
     let packages: Vec<String> = root_roles
         .map(|r| {
-            select_packages(
+            source_packages(
                 r,
                 &["application", "standalone", "tooling", "templates", "tests"],
             )

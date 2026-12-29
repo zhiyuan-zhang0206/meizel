@@ -26,7 +26,7 @@ __all__ = [
     "select_packages",
 ]
 
-# The closed set of roles; an unknown role is an error, never a new category.
+# Built-in roles can be queried even when the repository has no members for them.
 ROLE_NAMES = (
     "application",
     "standalone",
@@ -68,9 +68,6 @@ def check_table(table: object) -> tuple[dict[str, tuple[str, ...]], list[tuple[s
     problems: list[tuple[str, str]] = []
     owner: dict[str, str] = {}
     for role, value in table.items():
-        if role not in ROLE_NAMES:
-            problems.append((role, f"unknown role {role!r}; the roles are {', '.join(ROLE_NAMES)}"))
-            continue
         if not _is_str_list(value):
             problems.append((role, f"role {role!r} must be a list of strings"))
             continue
@@ -82,7 +79,7 @@ def check_table(table: object) -> tuple[dict[str, tuple[str, ...]], list[tuple[s
     return found, problems
 
 
-# The roles a manifest's text declares: its `[roles]` table, checked against the closed set.
+# The roles a manifest's text declares: its `[roles]` table, validated for shape and ownership.
 # `label` names the manifest in every message, because the caller read the text somewhere
 # this module cannot see.
 def parse_roles(text: str, *, label: str) -> dict[str, tuple[str, ...]]:
@@ -101,23 +98,28 @@ def parse_roles(text: str, *, label: str) -> dict[str, tuple[str, ...]]:
 
 
 # Select known roles from validated declarations without rereading their source.
-def select_packages(declared: Roles, *role_names: str) -> tuple[str, ...]:
-    unknown = [name for name in role_names if name not in ROLE_NAMES]
+def select_packages(
+    declared: Roles, *role_names: str, include_custom: bool = False
+) -> tuple[str, ...]:
+    unknown = [name for name in role_names if name not in ROLE_NAMES and name not in declared]
     if unknown:
         raise MeizelError(f"unknown role(s) {unknown}; the roles are {', '.join(ROLE_NAMES)}")
-    return tuple(dict.fromkeys(p for name in role_names for p in declared.get(name, ())))
+    custom = sorted(set(declared) - set(ROLE_NAMES)) if include_custom else []
+    return tuple(
+        dict.fromkeys(p for name in (*role_names, *custom) for p in declared.get(name, ()))
+    )
 
 
 def all_packages(declared: Roles) -> tuple[str, ...]:
     """Every declared top-level directory, by role order."""
-    return select_packages(declared, *ROLE_NAMES)
+    return select_packages(declared, *ROLE_NAMES, include_custom=True)
 
 
 # The governed production code, including independently packaged projects. A lint whose scope is
 # "the framework" asks this instead of keeping its own copy, so a new or renamed package cannot
 # drift out of one lint's scope unnoticed.
 def framework_dirs(declared: Roles) -> tuple[str, ...]:
-    return select_packages(declared, "application", "standalone")
+    return select_packages(declared, "application", "standalone", include_custom=True)
 
 
 # Test hosts owned by pytest's required `testpaths`, without a second registry.

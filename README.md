@@ -101,6 +101,6 @@ uv run ruff check meizel && uv run ruff format --check meizel
 uv run python -m meizel check                      # meizel checks itself
 ```
 
-`meizel/docs/` holds the design notes for each rule. Some of them still point into the repository
-meizel was extracted from, and `meizel/docs/host-coupling.md` lists the code that still assumes
-that repository's layout.
+`meizel/docs/` holds the design notes for each rule. See the
+[TypeScript analysis guide](meizel/docs/checker/typescript.md) for package resolution
+and the [standalone Python guide](meizel/docs/standalone.md) for project ownership.

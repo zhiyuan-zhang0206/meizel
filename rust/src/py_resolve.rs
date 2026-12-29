@@ -7,6 +7,7 @@ use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
 use ruff_python_parser::parse_module;
 use rustc_hash::{FxHashMap, FxHashSet};
 
+use crate::model::{py_repr, within};
 use crate::tables::tables;
 use crate::universe::{MANIFEST, Universe};
 
@@ -89,12 +90,7 @@ impl<'u> PythonModules<'u> {
         } else {
             String::new()
         };
-        let projects = load_standalone_projects(
-            &universe.files_sorted,
-            &universe.files,
-            &root_manifest,
-            universe,
-        )?;
+        let projects = load_standalone_projects(&universe.files_sorted, &root_manifest, universe)?;
         Ok(Self {
             universe,
             python_files,
@@ -339,115 +335,224 @@ impl<'a, 'u> ModuleContext<'a, 'u> {
     }
 }
 
+const PY_KEYWORDS: &[&str] = &[
+    "False", "None", "True", "and", "as", "assert", "async", "await", "break", "class", "continue",
+    "def", "del", "elif", "else", "except", "finally", "for", "from", "global", "if", "import",
+    "in", "is", "lambda", "nonlocal", "not", "or", "pass", "raise", "return", "try", "while",
+    "with", "yield",
+];
+
+fn is_str_list(val: Option<&toml::Value>) -> Option<Vec<&str>> {
+    let arr = val?.as_array()?;
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        out.push(item.as_str()?);
+    }
+    Some(out)
+}
+
+fn is_valid_relative_posix(value: &str) -> bool {
+    !value.is_empty()
+        && !value.starts_with('/')
+        && !value.ends_with('/')
+        && !value.contains('\\')
+        && value
+            .split('/')
+            .all(|part| !part.is_empty() && part != "." && part != "..")
+}
+
+fn is_valid_py_ident(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == b'_')
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        && !PY_KEYWORDS.contains(&name)
+}
+
+fn project_markers<'a>(files: &'a [String], roots: &[&str]) -> BTreeMap<&'a str, &'a str> {
+    let mut markers = BTreeMap::new();
+    for path in files {
+        let Some((dir, name)) = path.rsplit_once('/') else {
+            continue;
+        };
+        if !roots.iter().any(|root| within(dir, root)) {
+            continue;
+        }
+        if name == "pyproject.toml" {
+            markers.insert(dir, path.as_str());
+        } else if name.starts_with("requirements") && name.ends_with(".txt") {
+            markers.entry(dir).or_insert(path.as_str());
+        }
+    }
+    markers
+        .iter()
+        .filter(|(project, marker)| {
+            marker.ends_with("/pyproject.toml")
+                || !markers
+                    .keys()
+                    .any(|other| other != *project && within(project, other))
+        })
+        .map(|(&project, &marker)| (project, marker))
+        .collect()
+}
+
+fn wheel_packages(path: &str, text: &str) -> Result<Option<Vec<String>>, String> {
+    let doc: toml::Value = toml::from_str(text)
+        .map_err(|e| format!("{path}: invalid standalone project metadata: {e}"))?;
+    let backend = doc.get("build-system").and_then(|v| v.get("build-backend"));
+    let build = doc
+        .get("tool")
+        .and_then(|v| v.get("hatch"))
+        .and_then(|v| v.get("build"));
+    let wheel = build
+        .and_then(|v| v.get("targets"))
+        .and_then(|v| v.get("wheel"));
+    if backend.and_then(toml::Value::as_str) != Some("hatchling.build")
+        && (backend.is_some() || wheel.is_none())
+    {
+        return Ok(None);
+    }
+    if [build, wheel]
+        .into_iter()
+        .flatten()
+        .filter_map(toml::Value::as_table)
+        .any(|opts| {
+            ["sources", "force-include", "only-include"]
+                .iter()
+                .any(|key| opts.contains_key(*key))
+        })
+    {
+        return Err(format!(
+            "{path}: standalone wheel source rewrites are unsupported"
+        ));
+    }
+    let packages = is_str_list(wheel.and_then(|v| v.get("packages")))
+        .filter(|paths| !paths.is_empty())
+        .ok_or_else(|| {
+            format!("{path}: standalone source requires nonempty Hatch wheel.packages")
+        })?;
+    Ok(Some(packages.into_iter().map(str::to_string).collect()))
+}
+
+fn source_packages(project: &str, files: &[String]) -> Vec<String> {
+    let prefix = format!("{project}/");
+    let packages: Vec<&str> = files
+        .iter()
+        .filter_map(|path| path.strip_prefix(&prefix)?.strip_suffix("/__init__.py"))
+        .collect();
+    let src: Vec<String> = packages
+        .iter()
+        .filter(|path| {
+            path.strip_prefix("src/")
+                .is_some_and(|name| !name.contains('/'))
+        })
+        .map(|path| (*path).to_string())
+        .collect();
+    if !src.is_empty() {
+        return src;
+    }
+    packages
+        .into_iter()
+        .filter(|path| !path.contains('/') && !matches!(*path, "src" | "tests" | "test"))
+        .map(str::to_string)
+        .collect()
+}
+
 fn load_standalone_projects(
-    files_sorted: &[String],
-    files: &FxHashSet<String>,
+    files: &[String],
     root_manifest: &str,
     universe: &Universe,
 ) -> Result<Vec<StandaloneProject>, String> {
     let Ok(doc) = toml::from_str::<toml::Value>(root_manifest) else {
         return Ok(Vec::new());
     };
-    let Some(roots_arr) = doc
-        .get("roles")
-        .and_then(|v| v.get("standalone"))
-        .and_then(|v| v.as_array())
-    else {
-        return Ok(Vec::new());
-    };
-    if !roots_arr.iter().all(|v| v.is_str()) {
-        return Ok(Vec::new());
-    }
-    let roots: Vec<String> = roots_arr
-        .iter()
-        .map(|v| v.as_str().unwrap().to_string())
-        .collect();
+    let roots = is_str_list(doc.get("roles").and_then(|v| v.get("standalone"))).unwrap_or_default();
     if roots.is_empty() {
         return Ok(Vec::new());
     }
-
-    let meta_paths: Vec<&String> = files_sorted
-        .iter()
-        .filter(|p| {
-            p.ends_with("/pyproject.toml") && roots.iter().any(|r| p.starts_with(&format!("{r}/")))
-        })
-        .collect();
-    let projects: Vec<String> = meta_paths
-        .iter()
-        .map(|p| p.strip_suffix("/pyproject.toml").unwrap().to_string())
-        .collect();
+    let projects = project_markers(files, &roots);
     for root in &roots {
-        if !projects
-            .iter()
-            .any(|p| p == root || p.starts_with(&format!("{root}/")))
-        {
+        if !projects.keys().any(|project| within(project, root)) {
             return Err(format!(
                 "{root}: standalone source has no explicit project metadata"
             ));
         }
     }
-    let mut found = Vec::new();
-    let mut aliases: BTreeMap<String, String> = BTreeMap::new();
-    let top_names: FxHashSet<String> = files_sorted
+    for project in projects.keys() {
+        if projects
+            .keys()
+            .any(|other| other != project && within(project, other))
+        {
+            return Err(format!(
+                "{project}: nested standalone project ownership is ambiguous"
+            ));
+        }
+    }
+    for path in files {
+        if path.ends_with(".py")
+            && roots.iter().any(|root| within(path, root))
+            && !projects.keys().any(|project| within(path, project))
+        {
+            return Err(format!("{path}: standalone source has no owning project"));
+        }
+    }
+
+    let top_names: FxHashSet<&str> = files
         .iter()
         .map(|p| {
-            p.split('/')
-                .next()
-                .unwrap_or(p)
-                .strip_suffix(".py")
-                .unwrap_or(p.split('/').next().unwrap_or(p))
-                .to_string()
+            let head = p.split('/').next().unwrap_or(p);
+            head.strip_suffix(".py").unwrap_or(head)
         })
         .collect();
-
-    for project in &projects {
-        let ppath = format!("{project}/pyproject.toml");
-        let text = universe
-            .load_text(&ppath)
-            .map_err(|e| format!("{ppath}: {e}"))?;
-        let pdoc: toml::Value = toml::from_str(&text)
-            .map_err(|e| format!("{ppath}: invalid standalone project metadata: {e}"))?;
-        let pkgs_val = pdoc
-            .get("tool")
-            .and_then(|v| v.get("hatch"))
-            .and_then(|v| v.get("build"))
-            .and_then(|v| v.get("targets"))
-            .and_then(|v| v.get("wheel"))
-            .and_then(|v| v.get("packages"))
-            .and_then(|v| v.as_array())
-            .ok_or_else(|| {
-                format!("{ppath}: standalone source requires nonempty Hatch wheel.packages")
-            })?;
+    let mut found = Vec::new();
+    let mut aliases = FxHashSet::default();
+    for (project, marker) in projects {
+        let wheel = if marker.ends_with("/pyproject.toml") {
+            let text = universe
+                .load_text(marker)
+                .map_err(|e| format!("{marker}: {e}"))?;
+            wheel_packages(marker, &text)?
+        } else {
+            None
+        };
         let mut owned = Vec::new();
-        for pv in pkgs_val {
-            let pkg = pv
-                .as_str()
-                .ok_or_else(|| format!("{ppath}: invalid wheel package path"))?;
-            let name = pkg.rsplit('/').next().unwrap_or(pkg);
+        for pkg in wheel.unwrap_or_else(|| source_packages(project, files)) {
+            let name = pkg.rsplit('/').next().unwrap_or(&pkg);
+            if !is_valid_relative_posix(&pkg) || !is_valid_py_ident(name) {
+                return Err(format!(
+                    "{marker}: invalid wheel package path {}",
+                    py_repr(&pkg)
+                ));
+            }
             if tables().stdlib_modules.contains(name) {
                 return Err(format!(
-                    "{project}: native package alias '{name}' collides with the standard library"
+                    "{project}: native package alias {} collides with the standard library",
+                    py_repr(name)
                 ));
             }
-            if top_names.contains(name) || aliases.contains_key(name) {
+            if top_names.contains(name) || !aliases.insert(name.to_string()) {
                 return Err(format!(
-                    "{project}: native package alias '{name}' collides with another owner"
+                    "{project}: native package alias {} collides with another owner",
+                    py_repr(name)
                 ));
             }
-            let phys = format!("{project}/{pkg}");
+            let physical = format!("{project}/{pkg}");
+            let prefix = format!("{physical}/");
             if !files
                 .iter()
-                .any(|f| f.starts_with(&format!("{phys}/")) && f.ends_with(".py"))
+                .any(|file| file.starts_with(&prefix) && file.ends_with(".py"))
             {
                 return Err(format!(
-                    "{ppath}: wheel package '{pkg}' has no Python source"
+                    "{marker}: wheel package {} has no Python source",
+                    py_repr(&pkg)
                 ));
             }
-            aliases.insert(name.to_string(), phys.clone());
-            owned.push((name.to_string(), phys));
+            owned.push((name.to_string(), physical));
         }
         found.push(StandaloneProject {
-            directory: project.clone(),
+            directory: project.to_string(),
             packages: owned,
         });
     }
