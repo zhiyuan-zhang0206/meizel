@@ -57,7 +57,10 @@ impl<'a> Scanner<'a, '_> {
             && call.is_some_and(|call| {
                 !call.optional
                     && matches!(call.arguments.as_slice(), [table] if
-                table.as_expression().is_some_and(|table| self.bounded_table(table)))
+                    table.as_expression().is_some_and(|table| {
+                        let require_primitive = found.suite && !self.zero_argument_suite(call);
+                        self.bounded_table(table, require_primitive)
+                    }))
             });
         found.factory = false;
         found.parameterized |= is_closed_table;
@@ -258,38 +261,47 @@ impl<'a> Scanner<'a, '_> {
             })
     }
 
+    fn zero_argument_suite(&self, factory: &CallExpression<'a>) -> bool {
+        let (parent, span) = self.outer_use(factory.node_id.get());
+        matches!(parent.kind(), AstKind::CallExpression(call)
+            if !call.optional && call.callee.span() == span
+                && matches!(call.arguments.as_slice(), [_, callback]
+                    if matches!(callback.as_expression().map(Expression::get_inner_expression),
+                        Some(Expression::ArrowFunctionExpression(arrow))
+                            if arrow.params.items.is_empty() && arrow.params.rest.is_none())))
+    }
+
     fn loop_binding(&self, loop_: &ForOfStatement<'a>) -> Option<(SymbolId, Shape)> {
-        let ForStatementLeft::VariableDeclaration(declaration) = &loop_.left else {
-            return None;
-        };
-        let [binding] = declaration.declarations.as_slice() else {
-            return None;
-        };
-        let BindingPattern::BindingIdentifier(binding) = &binding.id else {
-            return None;
-        };
-        if loop_.r#await || declaration.kind != VariableDeclarationKind::Const {
-            return None;
-        }
+        let symbol = loop_symbol(loop_)?;
         let mut fuel = EXPRESSION_BUDGET;
         if !self.closed_rows(&loop_.right, 32, &mut fuel) {
             return None;
         }
-        let mut table = &loop_.right;
-        while let Expression::Identifier(id) = table.get_inner_expression() {
-            (_, table) = self.constant_initializer(id)?;
-        }
-        let Expression::ArrayExpression(table) = table.get_inner_expression() else {
+        Some((symbol, self.primitive_table_shape(&loop_.right)?))
+    }
+
+    fn table_literal(&self, expr: &'a Expression<'a>) -> Option<&'a ArrayExpression<'a>> {
+        let expr = expr.get_inner_expression();
+        let table = if let Expression::Identifier(id) = expr {
+            self.constant_initializer(id)?.1.get_inner_expression()
+        } else {
+            expr
+        };
+        let Expression::ArrayExpression(table) = table else {
             return None;
         };
+        Some(table)
+    }
+
+    fn primitive_table_shape(&self, table: &'a Expression<'a>) -> Option<Shape> {
         let mut fuel = EXPRESSION_BUDGET;
-        let mut rows = table
-            .elements
-            .iter()
-            .map(|row| self.data_shape(row.as_expression()?, &Bindings::new(), 32, &mut fuel));
+        let bindings = Bindings::new();
+        let mut rows = self.table_literal(table)?.elements.iter().map(|row| {
+            self.data_shape(row.as_expression()?, &bindings, 32, &mut fuel)
+                .filter(|shape| shape.is_scalar())
+        });
         let first = rows.next()??;
-        let shape = rows.try_fold(first, |current, row| Some(combine(current, row?)))?;
-        Some((binding.symbol_id.get()?, shape))
+        rows.try_fold(first, |current, row| Some(combine(current, row?)))
     }
 
     fn registration_statement(
@@ -414,17 +426,20 @@ impl<'a> Scanner<'a, '_> {
         false
     }
 
-    fn bounded_table(&self, expr: &Expression<'a>) -> bool {
+    fn bounded_table(&self, expr: &'a Expression<'a>, require_primitive: bool) -> bool {
         let mut remaining = EXPRESSION_BUDGET;
         let expr = expr.get_inner_expression();
         if let Expression::CallExpression(call) = expr {
             let Some((receiver, Some("map"))) = member(call.callee.get_inner_expression()) else {
                 return false;
             };
-            return self.pure_mapper(call, &mut remaining)
+            return self
+                .mapper_shape(call, &mut remaining)
+                .is_some_and(|shape| !require_primitive || shape.is_scalar())
                 && self.closed_rows(receiver, 32, &mut remaining);
         }
         self.closed_rows(expr, 32, &mut remaining)
+            && (!require_primitive || self.primitive_table_shape(expr).is_some())
     }
 
     fn constant_initializer(
@@ -469,10 +484,12 @@ impl<'a> Scanner<'a, '_> {
                     let BindingPattern::BindingIdentifier(name) = &variable.id else {
                         return false;
                     };
-                    !self.exported(name, declaration.id())
+                    matches!(init.get_inner_expression(), Expression::ArrayExpression(_))
+                        && !self.exported(name, declaration.id())
                         && self.semantic.scoping().get_resolved_references(symbol).all(
                             |reference| {
-                                !reference.is_write() && self.table_reference(reference.node_id())
+                                !reference.is_write()
+                                    && self.table_reference(reference.node_id(), init)
                             },
                         )
                         && self.closed_rows(init, depth - 1, fuel)
@@ -482,7 +499,7 @@ impl<'a> Scanner<'a, '_> {
         }
     }
 
-    fn table_reference(&self, id: NodeId) -> bool {
+    fn table_reference(&self, id: NodeId, init: &'a Expression<'a>) -> bool {
         let nodes = self.semantic.nodes();
         let mut span = nodes.get_node(id).span();
         let mut parents = nodes.ancestors(id);
@@ -490,7 +507,10 @@ impl<'a> Scanner<'a, '_> {
             match node.kind() {
                 kind if transparent(kind) => span = node.span(),
                 AstKind::CallExpression(call) => return self.table_argument(call, span),
-                AstKind::ForOfStatement(loop_) => return loop_.right.span() == span,
+                AstKind::ForOfStatement(loop_) => {
+                    return loop_.right.span() == span
+                        && self.primitive_table_shape(init).is_some();
+                }
                 AstKind::StaticMemberExpression(part)
                     if part.object.span() == span
                         && part.property.name == "map"
@@ -503,7 +523,9 @@ impl<'a> Scanner<'a, '_> {
                         return false;
                     };
                     let mut fuel = EXPRESSION_BUDGET;
-                    if call.callee.span() != node.span() || !self.pure_mapper(call, &mut fuel) {
+                    if call.callee.span() != node.span()
+                        || self.mapper_shape(call, &mut fuel).is_none()
+                    {
                         return false;
                     }
                     span = call_node.span();
@@ -519,18 +541,61 @@ impl<'a> Scanner<'a, '_> {
                     return false;
                 }
                 AstKind::ComputedMemberExpression(part)
-                    if part.object.span() == span
-                        && !part.optional
-                        && numeric_index(&part.expression) =>
+                    if part.object.span() == span && !part.optional =>
                 {
-                    return !parents.any(|ancestor| {
-                        modifies(ancestor.kind(), node.span())
-                            || matches!(ancestor.kind(), AstKind::CallExpression(call)
-                            if contains(call.callee.span(), node.span()))
-                    });
+                    let Some(value) = element_at(init, &part.expression) else {
+                        return false;
+                    };
+                    return self.primitive_projection(node.id(), value);
                 }
                 _ => return false,
             }
+        }
+        false
+    }
+
+    fn primitive_projection(&self, id: NodeId, mut value: &Expression<'a>) -> bool {
+        let nodes = self.semantic.nodes();
+        let mut span = nodes.get_node(id).span();
+        let mut parents = nodes.ancestors(id).peekable();
+        for _ in 0..32 {
+            let Some(node) = parents.peek() else {
+                return false;
+            };
+            let selected = match node.kind() {
+                kind if transparent(kind) => Some(value),
+                AstKind::StaticMemberExpression(part) if part.object.span() == span => {
+                    if part.optional {
+                        return false;
+                    }
+                    field_at(value, part.property.name.as_str())
+                }
+                AstKind::ComputedMemberExpression(part) if part.object.span() == span => {
+                    if part.optional {
+                        return false;
+                    }
+                    element_at(value, &part.expression).or_else(|| {
+                        field_at(value, literal(part.expression.get_inner_expression())?)
+                    })
+                }
+                _ => {
+                    let mut fuel = EXPRESSION_BUDGET;
+                    return self
+                        .data_shape(value, &Bindings::new(), 32, &mut fuel)
+                        .is_some_and(Shape::is_scalar)
+                        && !parents.any(|ancestor| {
+                            modifies(ancestor.kind(), span)
+                                || matches!(ancestor.kind(), AstKind::CallExpression(call)
+                                    if contains(call.callee.span(), span))
+                        });
+                }
+            };
+            let Some(selected) = selected else {
+                return false;
+            };
+            value = selected;
+            span = node.span();
+            parents.next();
         }
         false
     }
@@ -544,15 +609,15 @@ impl<'a> Scanner<'a, '_> {
                 .is_some_and(|registration| registration.factory)
     }
 
-    fn pure_mapper(&self, call: &CallExpression<'a>, fuel: &mut usize) -> bool {
+    fn mapper_shape(&self, call: &CallExpression<'a>, fuel: &mut usize) -> Option<Shape> {
         let [callback] = call.arguments.as_slice() else {
-            return false;
+            return None;
         };
         let Some(Expression::ArrowFunctionExpression(mapper)) = callback
             .as_expression()
             .map(Expression::get_inner_expression)
         else {
-            return false;
+            return None;
         };
         if call.optional
             || mapper.r#async
@@ -560,17 +625,17 @@ impl<'a> Scanner<'a, '_> {
             || mapper.params.rest.is_some()
             || !(1..=2).contains(&mapper.params.items.len())
         {
-            return false;
+            return None;
         }
-        let Some(parameters) = self.parameter_symbols(&mapper.params) else {
-            return false;
-        };
+        let parameters = self.parameter_symbols(&mapper.params)?;
         let bindings = parameters
             .into_iter()
             .map(|symbol| (symbol, Shape::Data))
             .collect();
-        matches!(mapper.body.statements.as_slice(), [Statement::ExpressionStatement(statement)] if
-            self.data_shape(&statement.expression, &bindings, 32, fuel).is_some())
+        let [Statement::ExpressionStatement(statement)] = mapper.body.statements.as_slice() else {
+            return None;
+        };
+        self.data_shape(&statement.expression, &bindings, 32, fuel)
     }
 
     fn data_shape(
@@ -593,7 +658,9 @@ impl<'a> Scanner<'a, '_> {
                     Some(Shape::Scalar)
                 } else {
                     let (_, init) = self.constant_initializer(id)?;
+                    // Const protects the binding, not a structure reachable through it.
                     self.data_shape(init, bindings, depth, fuel)
+                        .filter(|shape| shape.is_scalar())
                 }
             }
             Expression::ArrayExpression(array) => array
@@ -718,9 +785,57 @@ fn consume(fuel: &mut usize) -> bool {
     true
 }
 
-fn numeric_index(expr: &Expression<'_>) -> bool {
-    matches!(expr.get_inner_expression(), Expression::NumericLiteral(index)
-        if index.value >= 0.0 && index.value.fract() == 0.0)
+fn loop_symbol(loop_: &ForOfStatement<'_>) -> Option<SymbolId> {
+    let ForStatementLeft::VariableDeclaration(declaration) = &loop_.left else {
+        return None;
+    };
+    let [binding] = declaration.declarations.as_slice() else {
+        return None;
+    };
+    let BindingPattern::BindingIdentifier(binding) = &binding.id else {
+        return None;
+    };
+    if loop_.r#await || declaration.kind != VariableDeclarationKind::Const {
+        return None;
+    }
+    binding.symbol_id.get()
+}
+
+fn element_at<'a, 'b>(
+    value: &'b Expression<'a>,
+    index: &Expression<'_>,
+) -> Option<&'b Expression<'a>> {
+    let Expression::ArrayExpression(array) = value.get_inner_expression() else {
+        return None;
+    };
+    let Expression::NumericLiteral(index) = index.get_inner_expression() else {
+        return None;
+    };
+    if index.value < 0.0 || index.value.fract() != 0.0 {
+        return None;
+    }
+    array.elements.get(index.value as usize)?.as_expression()
+}
+
+fn field_at<'a, 'b>(value: &'b Expression<'a>, name: &str) -> Option<&'b Expression<'a>> {
+    let Expression::ObjectExpression(object) = value.get_inner_expression() else {
+        return None;
+    };
+    let mut selected = None;
+    for property in &object.properties {
+        let ObjectPropertyKind::ObjectProperty(property) = property else {
+            return None;
+        };
+        let matches = match &property.key {
+            PropertyKey::StaticIdentifier(key) => key.name == name,
+            PropertyKey::StringLiteral(key) => key.value == name,
+            _ => return None,
+        };
+        if matches && !property.computed {
+            selected = Some(&property.value);
+        }
+    }
+    selected
 }
 
 fn modifies(kind: AstKind<'_>, access: Span) -> bool {

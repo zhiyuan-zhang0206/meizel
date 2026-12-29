@@ -127,6 +127,8 @@ export function testFacts(ts, tree, checker) {
       && (decl.parent.flags & ts.NodeFlags.Const) && decl.end <= expr.getStart(tree) ? decl : null;
   }
 
+  const primitive = shape => shape === 'string' || shape === 'scalar';
+
   // These values can be evaluated at collection without invoking user code. The evaluator only
   // needs their shapes: parameterized registration expands one task per finite, known row.
   function dataShape(node, parameters = new Map(), fuel = {left: EXPRESSION_BUDGET}, depth = EXPRESSION_DEPTH) {
@@ -139,18 +141,20 @@ export function testFacts(ts, tree, checker) {
     if (ts.isIdentifier(expr)) {
       if (parameters.has(symbol(expr))) return parameters.get(symbol(expr));
       const decl = constant(expr);
-      return decl ? shapeOf(decl.initializer) : null;
+      const shape = decl && shapeOf(decl.initializer);
+      // Only the direct table binding is checked for mutable aliases at every use.
+      return primitive(shape) ? shape : null;
     }
     if (ts.isPrefixUnaryExpression(expr)
       && [ts.SyntaxKind.PlusToken, ts.SyntaxKind.MinusToken].includes(expr.operator)
       && ts.isNumericLiteral(inner(expr.operand))) return 'scalar';
     if (ts.isTemplateExpression(expr)) {
-      return expr.templateSpans.every(span => ['string', 'scalar'].includes(shapeOf(span.expression)))
+      return expr.templateSpans.every(span => primitive(shapeOf(span.expression)))
         ? 'string' : null;
     }
     if (ts.isBinaryExpression(expr) && expr.operatorToken.kind === ts.SyntaxKind.PlusToken) {
       const left = shapeOf(expr.left), right = shapeOf(expr.right);
-      if (['string', 'scalar'].includes(left) && ['string', 'scalar'].includes(right)) {
+      if (primitive(left) && primitive(right)) {
         return left === 'string' || right === 'string' ? 'string' : 'scalar';
       }
     }
@@ -159,7 +163,10 @@ export function testFacts(ts, tree, checker) {
     }
     if (ts.isObjectLiteralExpression(expr)) {
       const entries = expr.properties.every(entry => {
-        if (ts.isSpreadAssignment(entry)) return shapeOf(entry.expression) !== null;
+        if (ts.isSpreadAssignment(entry)) {
+          const spread = inner(entry.expression);
+          return ts.isObjectLiteralExpression(spread) && shapeOf(spread) === 'object';
+        }
         return ts.isPropertyAssignment(entry)
           && (ts.isIdentifier(entry.name) || ts.isStringLiteral(entry.name) || ts.isNumericLiteral(entry.name))
           && entry.name.text !== '__proto__' && shapeOf(entry.initializer) !== null;
@@ -180,14 +187,14 @@ export function testFacts(ts, tree, checker) {
     return ts.isCallExpression(expr.parent) && expr.parent.expression === expr && !expr.parent.questionDotToken;
   }
 
-  function boundedMap(call, fuel = {left: EXPRESSION_BUDGET}) {
-    if (!ts.isCallExpression(call) || call.questionDotToken || call.arguments.length !== 1) return false;
+  function mapperShape(call, fuel = {left: EXPRESSION_BUDGET}) {
+    if (!ts.isCallExpression(call) || call.questionDotToken || call.arguments.length !== 1) return null;
     const callback = inner(call.arguments[0]);
     if (!ts.isArrowFunction(callback) || callback.modifiers?.length || ts.isBlock(callback.body)
       || ![1, 2].includes(callback.parameters.length)
-      || callback.parameters.some(param => !ts.isIdentifier(param.name) || param.initializer || param.dotDotDotToken)) return false;
+      || callback.parameters.some(param => !ts.isIdentifier(param.name) || param.initializer || param.dotDotDotToken)) return null;
     const symbols = callback.parameters.map(param => symbol(param.name));
-    return symbols.every(Boolean) && dataShape(callback.body, new Map(symbols.map(sym => [sym, 'parameter'])), fuel) !== null;
+    return symbols.every(Boolean) ? dataShape(callback.body, new Map(symbols.map(sym => [sym, 'parameter'])), fuel) : null;
   }
 
   let identifierUses;
@@ -233,13 +240,41 @@ export function testFacts(ts, tree, checker) {
     return writesTarget(expr);
   }
 
-  function literalIndexRead(member) {
+  function propertyValue(value, access) {
+    if (!value || access.questionDotToken) return null;
+    const key = ts.isPropertyAccessExpression(access) ? undefined : inner(access.argumentExpression);
+    if (ts.isArrayLiteralExpression(value) && key && ts.isNumericLiteral(key)) {
+      return inner(value.elements[Number(key.text)]);
+    }
+    const name = property(access);
+    if (name === null || !ts.isObjectLiteralExpression(value)) return null;
+    let selected = null;
+    for (const entry of value.properties) {
+      if (!ts.isPropertyAssignment(entry) || !(ts.isIdentifier(entry.name) || ts.isStringLiteral(entry.name))) return null;
+      if (entry.name.text === name) selected = inner(entry.initializer);
+    }
+    return selected;
+  }
+
+  function literalIndexRead(member, initial) {
     if (!ts.isElementAccessExpression(member) || member.questionDotToken
       || !ts.isNumericLiteral(inner(member.argumentExpression))) return false;
-    let expr = transparentUse(member);
-    while ((ts.isPropertyAccessExpression(expr.parent) || ts.isElementAccessExpression(expr.parent))
-      && expr.parent.expression === expr) expr = transparentUse(expr.parent);
-    return !writesBinding(expr) && !(ts.isCallExpression(expr.parent) && expr.parent.expression === expr);
+    let access = member;
+    let value = initial;
+    for (let depth = 0; depth < EXPRESSION_DEPTH; depth++) {
+      value = propertyValue(value, access);
+      if (!value) return false;
+      const expr = transparentUse(access);
+      const parent = expr.parent;
+      if ((ts.isPropertyAccessExpression(parent) || ts.isElementAccessExpression(parent))
+        && parent.expression === expr) {
+        access = parent;
+      } else {
+        return primitive(dataShape(value)) && !writesBinding(expr)
+          && !(ts.isCallExpression(parent) && parent.expression === expr);
+      }
+    }
+    return false;
   }
 
   function exportedBinding(id, declaration) {
@@ -268,39 +303,58 @@ export function testFacts(ts, tree, checker) {
 
   function retainedTable(id, declaration) {
     if (exportedBinding(id, declaration)) return false;
+    const initial = inner(declaration.initializer);
+    if (!initial || !ts.isArrayLiteralExpression(initial)) return false;
     return references(id, declaration).every(use => {
       const expr = transparentUse(use);
       const parent = expr.parent;
       if (ts.isCallExpression(parent)) return tableArgument(expr);
-      if (ts.isForOfStatement(parent) && parent.expression === expr) return !!loopBinding(parent);
+      if (ts.isForOfStatement(parent) && parent.expression === expr) {
+        return initial.elements.every(row => primitive(dataShape(row)));
+      }
       if ((ts.isPropertyAccessExpression(parent) || ts.isElementAccessExpression(parent)) && parent.expression === expr) {
         const member = transparentUse(parent);
         if (ts.isPropertyAccessExpression(parent) && !parent.questionDotToken
           && parent.name.text === 'map' && ts.isCallExpression(member.parent)
           && member.parent.expression === member) {
-          return boundedMap(member.parent) && tableArgument(member.parent);
+          return mapperShape(member.parent) !== null && tableArgument(member.parent);
         }
-        return literalIndexRead(parent);
+        return literalIndexRead(parent, initial);
       }
       return false;
     });
   }
 
-  function finiteRows(node, allowMap = true, fuel = {left: EXPRESSION_BUDGET}, depth = EXPRESSION_DEPTH) {
+  function finiteRows(node, allowMap = true, primitiveOnly = false,
+    fuel = {left: EXPRESSION_BUDGET}, depth = EXPRESSION_DEPTH) {
     const expr = inner(node);
     if (!expr || depth <= 0 || fuel.left-- <= 0) return false;
     if (ts.isArrayLiteralExpression(expr)) {
-      return expr.elements.length > 0 && expr.elements.every(row => dataShape(row, new Map(), fuel, depth - 1) !== null);
+      return expr.elements.length > 0 && expr.elements.every(row => {
+        const shape = dataShape(row, new Map(), fuel, depth - 1);
+        return primitiveOnly ? primitive(shape) : shape !== null;
+      });
     }
     if (ts.isIdentifier(expr)) {
       const decl = constant(expr);
-      return !!decl && retainedTable(expr, decl) && finiteRows(decl.initializer, false, fuel, depth - 1);
+      return !!decl && retainedTable(expr, decl) && finiteRows(decl.initializer, false, primitiveOnly, fuel, depth - 1);
     }
-    if (!allowMap || !ts.isCallExpression(expr) || !boundedMap(expr, fuel)) return false;
+    if (!allowMap || !ts.isCallExpression(expr)) return false;
+    const shape = mapperShape(expr, fuel);
+    if (!shape || primitiveOnly && !primitive(shape)) return false;
     const member = inner(expr.expression);
     return (ts.isPropertyAccessExpression(member) || ts.isElementAccessExpression(member))
       && !member.questionDotToken && property(member) === 'map'
-      && finiteRows(member.expression, false, fuel, depth - 1);
+      && finiteRows(member.expression, false, false, fuel, depth - 1);
+  }
+
+  function suiteReceivesRows(factory, name) {
+    if (name !== 'describe' && name !== 'suite') return false;
+    const use = transparentUse(factory);
+    const call = use.parent;
+    if (!ts.isCallExpression(call) || call.expression !== use || call.arguments.length !== 2) return true;
+    const callback = inner(call.arguments[1]);
+    return !ts.isArrowFunction(callback) || callback.parameters.length > 0;
   }
 
   function registration(expr, validateRows = true) {
@@ -324,7 +378,7 @@ export function testFacts(ts, tree, checker) {
     if (ts.isCallExpression(expr) || ts.isTaggedTemplateExpression(expr)) {
       const base = registration(ts.isCallExpression(expr) ? expr.expression : expr.tag, validateRows);
       if (validateRows && base && ts.isCallExpression(expr) && base.parameterizer && !expr.questionDotToken
-        && expr.arguments.length === 1 && finiteRows(expr.arguments[0])) {
+        && expr.arguments.length === 1 && finiteRows(expr.arguments[0], true, suiteReceivesRows(expr, base.name))) {
         return {...base, parameterizer: false, parameterized: true};
       }
       if (base) return {...base, parameterizer: false, reasons: [...base.reasons, 'dynamic-test-registration']};
@@ -371,25 +425,18 @@ export function testFacts(ts, tree, checker) {
     return ts.isIdentifier(binding.name) ? binding.name : null;
   }
 
-  function arrayRows(node, seen = new Set()) {
-    const expr = inner(node);
-    if (ts.isArrayLiteralExpression(expr)) return expr.elements;
-    if (!ts.isIdentifier(expr)) return null;
-    const declaration = constant(expr);
-    return declaration && !seen.has(declaration) ? arrayRows(declaration.initializer, new Set([...seen, declaration])) : null;
-  }
-
   function commonShape(shapes) {
     if (shapes.every(shape => shape === 'string')) return 'string';
-    if (shapes.every(shape => shape === 'string' || shape === 'scalar')) return 'scalar';
+    if (shapes.every(primitive)) return 'scalar';
     return 'parameter';
   }
 
   function loopParameters(loop) {
     const binding = loopBinding(loop);
-    if (!binding || !finiteRows(loop.expression, false)) return null;
-    const rows = arrayRows(loop.expression);
-    return rows && new Map([[symbol(binding), commonShape(rows.map(row => dataShape(row)))]]);
+    if (!binding || !finiteRows(loop.expression, false, true)) return null;
+    let array = inner(loop.expression);
+    if (ts.isIdentifier(array)) array = inner(constant(array).initializer);
+    return new Map([[symbol(binding), commonShape(array.elements.map(row => dataShape(row)))]]);
   }
 
   function helperBindings(fn) {

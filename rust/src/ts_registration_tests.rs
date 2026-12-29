@@ -20,7 +20,7 @@ fn facts(text: &str) -> SourceTestFacts {
 fn closed_registration_expands_finite_rows() {
     for source in [
         "describe.each(['one', 'two'])('group %s', () => test.for([[1], [2]])('row %s', () => {}));",
-        "const row = { name: 'one' }; const rows = [{ ...row }, {name: 'two'}];
+        "const rows = [{ ...{name: 'one'} }, {name: 'two'}];
          test.each(rows.map((entry, index) => [index, entry] as const))('row %s', () => {});",
         "const rows = ['one', 'two'] as const;
          for (const name of rows) {
@@ -31,6 +31,14 @@ fn closed_registration_expands_finite_rows() {
         "const register = (name: string) => { const title = 'case ' + name; test(title, () => {}); };
          describe('suite', () => register('one'));",
         "function check() {} function register() { test('case', check); } register();",
+        "const rows = [{ name: 'one', nested: ['two'] }];
+         consume(rows[0]!.name); consume(rows[0]!.nested[0]);
+         test.each(rows)('$name', () => {});",
+        "const rows = ['one']; consume(rows[0]); test.each(rows)('%s', () => {});",
+        "const rows = [{ name: 'one' }];
+         describe.each(rows)('row', () => test('case', () => {})); test.each(rows)('$name', () => {});",
+        "describe.each(['one'])('row', (_row) => test('case', () => {}));",
+        "describe.each(['one'].map(_row => 'two'))('row', (_row) => test('case', () => {}));",
     ] {
         assert_eq!(facts(source).native_reasons, Vec::<&str>::new(), "{source}");
     }
@@ -48,6 +56,22 @@ fn open_registration_retains_native_classification() {
         "const rows = ['one']; test.each(rows)('row %s', () => {}); export { rows };",
         "const rows = [{name: 'one'}]; consume({rows}); test.each(rows)('row %s', () => {});",
         "test.each([{__proto__: null, name: 'one'}])('row %s', () => {});",
+        "const row = { name: 'one' }; const rows = [row];
+         row.name = randomName(); test.each(rows)('$name', () => {});",
+        "const row = { name: 'one' }; test.each([{...row}])('$name', () => {});",
+        "const rows = [{ name: 'one' }]; consume(rows[0]); test.each(rows)('$name', () => {});",
+        "const rows = [{ nested: {name: 'one'} }]; consume(rows[0].nested);
+         test.each(rows)('row', () => {});",
+        "const rows = [{ name: 'one' }]; rows[0].name = randomName();
+         test.each(rows)('$name', () => {});",
+        "const rows = [{ name: 'one' }]; for (const row of rows) consume(row);
+         test.each(rows)('$name', () => {});",
+        "for (const row of [{name: 'one'}]) test('case', () => consume(row));",
+        "const rows = [{ name: 'one' }];
+         describe.each(rows)('row', row => { row.name = randomName(); test('case', () => {}); });
+         test.each(rows)('$name', () => {});",
+        "describe.each([{ name: 'one' }])('row', function () { test('case', () => {}); });",
+        "describe.each(['one'].map(row => [row]))('row', (_row) => test('case', () => {}));",
         "const rows = loadRows(); for (const row of rows) test('row', () => {});",
         "for (const row of ['one']) { if (Math.random()) continue; test(row, () => {}); }",
         "for (const row of ['one']) test(row, chooseCallback());",

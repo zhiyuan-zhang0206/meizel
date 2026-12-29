@@ -415,6 +415,8 @@ def test_runner_cli_bytes_match_the_native_engine(
         pytest.skip("comparison requires the Python engine and MEIZEL_RS_BIN")
     static_test = "apps/b/closed.test.ts"
     dynamic_test = "apps/b/random.test.ts"
+    mutable_test = "apps/b/mutable.test.ts"
+    shared_suite_test = "apps/b/shared-suite.test.ts"
     root = make_repo(
         FILES
         | {
@@ -437,6 +439,22 @@ def test_runner_cli_bytes_match_the_native_engine(
                 export function register() { test("external helper", () => {}); }
                 if (Math.random() < 0.5) test("random case", () => {});
             """,
+            mutable_test: """
+                import { test } from "vitest";
+                const row = { name: "known" };
+                const cases = [row];
+                row.name = String(Math.random());
+                test.each(cases)("$name", () => {});
+            """,
+            shared_suite_test: """
+                import { describe, test } from "vitest";
+                const cases = [{ name: "known" }];
+                describe.each(cases)("case", row => {
+                    row.name = String(Math.random());
+                    test("inside", () => {});
+                });
+                test.each(cases)("$name", () => {});
+            """,
         }
     )
     commit(root)
@@ -445,7 +463,7 @@ def test_runner_cli_bytes_match_the_native_engine(
         "vitest",
         "apps/b",
         None,
-        ["apps/b/value.test.ts", static_test, dynamic_test],
+        ["apps/b/value.test.ts", static_test, dynamic_test, mutable_test, shared_suite_test],
         ["apps/b/pnpm-lock.yaml"],
     )
     for args in (
@@ -482,6 +500,14 @@ def test_runner_cli_bytes_match_the_native_engine(
             text=True,
         )
         assert (rust.returncode, rust.stdout, rust.stderr) == (status, python.out, python.err)
+        if args == ("tests", "--lang", "typescript", "--json", "--lane", "native"):
+            reasons = json.loads(python.out)["reasons"]
+            assert static_test not in reasons
+            assert reasons[dynamic_test] == "dynamic-test-registration"
+            assert reasons[mutable_test] == "dynamic-test-registration"
+            assert reasons[shared_suite_test] == "dynamic-test-registration"
+        if "--inventory" in args:
+            assert set(json.loads(python.out)["keys"]) == {"apps/b/value.test.ts", static_test}
 
 
 def test_cross_language_plan_only_reads_related_scope_diagnostics(

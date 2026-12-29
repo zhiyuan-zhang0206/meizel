@@ -372,13 +372,14 @@ def test_finite_parameterized_registration_keeps_the_static_lane(tmp_path: Path)
         {
             "app/finite.test.ts": """
                 import { describe, test as check } from 'vitest';
-                const shared = { expected: true };
-                const rows = [{ label: 'first', ...shared }, { label: 'second', ...shared }] as const;
+                const expected = true;
+                const rows = [{ label: 'first', expected: expected }, { label: 'second', expected: true }] as const;
                 const group = 'bounded';
                 export const first = rows[0].label;
                 describe.each(['one', 'two'] as const)(`group ${group}`, () => {
                     (check.each(rows.map((row, index) => [index, row] as const)))('row %i', () => {});
                     check.for([['one'], ['two']])('row %s', () => {});
+                    check.each([{ ...{ expected: true } }])('spread', () => {});
                     check('case ' + group, () => {});
                 });
             """,
@@ -398,6 +399,11 @@ def test_finite_parameterized_registration_keeps_the_static_lane(tmp_path: Path)
         "const rows = [1]; rows[0] = 2; check.each(rows)('mutated', () => {});",
         "const rows = [1]; [rows[0]] = [2]; check.each(rows)('mutated', () => {});",
         "const rows = [1]; keep(rows); check.each(rows)('escaping', () => {});",
+        "const row = { label: 'a' }; const rows = [row]; row.label = value(); check.each(rows)('$label', () => {});",
+        "const row = { label: 'a' }; check.each([{ ...row }])('$label', () => {});",
+        "const rows = [{ label: 'a' }]; keep(rows[0]); check.each(rows)('$label', () => {});",
+        "const rows = [{ ...{ label: 'a' } }]; keep(rows[0].label); check.each(rows)('$label', () => {});",
+        "const rows = [{ label: 'a' }]; for (const row of rows) keep(row); check.each(rows)('$label', () => {});",
         "const rows = [1]; export { rows }; check.each(rows)('exported', () => {});",
         "export const rows = [1]; check.each(rows)('exported', () => {});",
         "const rows = [1]; export default rows; check.each(rows)('exported', () => {});",
@@ -495,6 +501,7 @@ def test_closed_for_of_and_local_helpers_register_static_tests(tmp_path: Path) -
         "for (const row of ['one']) { mutate(); check(row, () => {}); }",
         "for (const row of ['one']) { if (choose()) break; check(row, () => {}); }",
         "const rows = ['one']; pass(rows); for (const row of rows) check(row, () => {});",
+        "for (const row of [{ label: 'a' }]) check('case', () => {});",
         "function add(name) { check(name, () => {}); } add(Date.now());",
         "const add = () => check('one', () => {}); callLater(add);",
         "const add = () => check('one', () => {}); add(); export { add };",
@@ -514,6 +521,35 @@ def test_dynamic_loop_and_helper_inputs_stay_native(tmp_path: Path, registration
     )
     scan = scan_dependencies(universe, (path,), Policy(), include_tests=True)
     assert "dynamic-test-registration" in scan.runner_facts[path].native_reasons
+
+
+@pytest.mark.parametrize(
+    ("registration", "expected"),
+    [
+        ("const rows = [{ data: ['a'] }]; consume(rows[0].data[0]); test.each(rows)('case', () => {});", ()),
+        ("const rows = [{ label: 'a' }]; describe.each(rows)('suite', () => test('case', () => {}));", ()),
+        ("describe.each([1, 2].map(_ => 'row'))('suite', name => test('case', () => {}));", ()),
+        (
+            "const rows = [{ label: 'a' }]; "
+            "describe.each(rows)('suite', row => { row.label = value(); test('case', () => {}); }); "
+            "test.each(rows)('$label', () => {});",
+            ("dynamic-test-registration",),
+        ),
+        (
+            "describe.each([{ label: 'a' }])('suite', function () { test('case', () => {}); });",
+            ("dynamic-test-registration",),
+        ),
+    ],
+)
+def test_table_values_may_reach_collection_only_as_primitives(
+    tmp_path: Path, registration: str, expected: tuple[str, ...]
+) -> None:
+    path = "app/table.test.ts"
+    universe = _fixture(
+        tmp_path, {path: "import { describe, test } from 'vitest';\n" + registration}
+    )
+    scan = scan_dependencies(universe, (path,), Policy(), include_tests=True)
+    assert scan.runner_facts[path].native_reasons == expected
 
 
 @pytest.mark.parametrize("assignment", ["name = value()", "({ name } = values())"])

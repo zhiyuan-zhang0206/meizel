@@ -15,3 +15,7 @@ The result cache reuses a whole test file after evidence of a complete pass.
 Deterministic registration syntax can construct several cases without altering
 that unit of reuse. Skips, focused tests and registration driven by inputs the
 cache cannot account for remain ineligible.
+
+A constant binding can still hold mutable data. The registration proof needs
+closed table values and read-only projections because an escaped row can change
+the cases a later registration collects.
