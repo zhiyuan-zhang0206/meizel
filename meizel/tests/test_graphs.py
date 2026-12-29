@@ -284,7 +284,7 @@ def test_sqlite_cache_persists_lanes_and_invalidates_on_dirty_or_untracked_edits
     with sqlite3.connect(db_path) as conn:
         keys = [row[0] for row in conn.execute("SELECT k FROM scan_cache").fetchall()]
     assert any(key.startswith("pytest-lanes:v1:") for key in keys)
-    assert any(key.startswith("pytest-facts:v1:") for key in keys)
+    assert any(key.startswith("pytest-facts:v2:") for key in keys)
     assert repo.test_lanes() == first
 
     (root / "pkg/tests/test_unit.py").write_text(
