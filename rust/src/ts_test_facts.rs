@@ -8,6 +8,8 @@ use serde_json::{Value, json};
 
 #[path = "ts_runner_config_facts.rs"]
 mod config_facts;
+#[path = "ts_registration.rs"]
+mod registration;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -23,6 +25,8 @@ pub(crate) struct SourceTestFacts {
     pub runner: Option<RunnerName>,
     #[serde(deserialize_with = "read_reasons")]
     pub native_reasons: Vec<&'static str>,
+    #[serde(default)]
+    pub network_globals: Vec<String>,
     pub source_inputs: Vec<String>,
     pub cwd_inputs: Vec<String>,
     #[serde(deserialize_with = "read_reasons")]
@@ -86,6 +90,12 @@ fn module_reason(module: &str) -> Option<&'static str> {
     }
 }
 
+fn mark_network_import(module: &str, facts: &mut SourceTestFacts) {
+    if module_reason(module) == Some("network-input") {
+        facts.native_reasons.push("network-input");
+    }
+}
+
 fn runtime_import(module: &str, facts: &mut SourceTestFacts) {
     if playwright(module) {
         facts.runner = Some("playwright");
@@ -130,11 +140,6 @@ fn import_meta(value: &Expression<'_>, property: &str) -> bool {
         member(value),
         Some((Expression::MetaProperty(meta), Some(name))) if meta.meta.name == "import" && name == property
     )
-}
-
-struct Registration {
-    suite: bool,
-    reasons: BTreeSet<&'static str>,
 }
 
 struct Scanner<'a, 's> {
@@ -235,93 +240,6 @@ impl<'a> Scanner<'a, '_> {
         }
     }
 
-    fn registration(&self, expr: &Expression<'a>) -> Option<Registration> {
-        let expr = expr.get_inner_expression();
-        if let Some((module, name)) = self.binding(expr)
-            && module == "vitest"
-            && registration_name(name.as_ref())
-        {
-            return Some(Registration {
-                suite: matches!(name.as_ref(), "describe" | "suite"),
-                reasons: BTreeSet::new(),
-            });
-        }
-        if let Expression::Identifier(id) = expr
-            && self.symbol(id).is_none()
-            && registration_name(id.name.as_str())
-        {
-            return Some(Registration {
-                suite: matches!(id.name.as_str(), "describe" | "suite"),
-                reasons: BTreeSet::new(),
-            });
-        }
-        if let Some((object, name)) = member(expr) {
-            let mut found = self.registration(object)?;
-            found.reasons.extend(modifier(name));
-            return Some(found);
-        }
-        let base = match expr {
-            Expression::CallExpression(call) => &call.callee,
-            Expression::TaggedTemplateExpression(tag) => &tag.tag,
-            _ => return None,
-        };
-        let mut found = self.registration(base)?;
-        found.reasons.insert("dynamic-test-registration");
-        Some(found)
-    }
-
-    fn registration_context(&self, id: NodeId) -> bool {
-        use AstKind::{
-            ArrowFunctionExpression, CallExpression, ConditionalExpression, DoWhileStatement,
-            ForInStatement, ForOfStatement, ForStatement, Function, IfStatement, LogicalExpression,
-            SwitchStatement, TryStatement, WhileStatement,
-        };
-        for node in self.semantic.nodes().ancestors(id) {
-            match node.kind() {
-                IfStatement(_)
-                | ConditionalExpression(_)
-                | SwitchStatement(_)
-                | TryStatement(_)
-                | DoWhileStatement(_)
-                | ForInStatement(_)
-                | ForOfStatement(_)
-                | ForStatement(_)
-                | WhileStatement(_)
-                | LogicalExpression(_) => return false,
-                ArrowFunctionExpression(_) | Function(_) => {
-                    let parent = self.semantic.nodes().parent_kind(node.id());
-                    if !matches!(parent, CallExpression(call) if
-                        self.registration(&call.callee).is_some_and(|found| found.suite && found.reasons.is_empty())
-                        && call.arguments.iter().any(|arg| arg.span() == node.span()))
-                    {
-                        return false;
-                    }
-                }
-                _ => {}
-            }
-        }
-        true
-    }
-
-    fn registration_value(&self, id: NodeId, span: Span) -> bool {
-        let mut expression = span;
-        for node in self.semantic.nodes().ancestors(id) {
-            match node.kind() {
-                AstKind::StaticMemberExpression(member) if member.object.span() == expression => {}
-                AstKind::ComputedMemberExpression(member) if member.object.span() == expression => {
-                }
-                AstKind::ParenthesizedExpression(_)
-                | AstKind::TSAsExpression(_)
-                | AstKind::TSSatisfiesExpression(_)
-                | AstKind::TSNonNullExpression(_) => {}
-                AstKind::CallExpression(call) => return call.callee.span() != expression,
-                _ => return true,
-            }
-            expression = node.span();
-        }
-        true
-    }
-
     fn call_input(
         &self,
         callee: &Expression<'a>,
@@ -336,12 +254,16 @@ impl<'a> Scanner<'a, '_> {
                 "fetch" | "WebSocket" | "XMLHttpRequest" | "EventSource"
             )
         };
-        if matches!(callee, Expression::Identifier(id) if self.symbol(id).is_none() && network(id.name.as_str()))
-            || matches!(member(callee), Some((Expression::Identifier(id), Some(name))) if
-                self.symbol(id).is_none() && matches!(id.name.as_str(), "globalThis" | "window" | "self" | "global")
-                && network(name))
-        {
-            facts.native_reasons.push("network-input");
+        let global_name = match callee {
+            Expression::Identifier(id) if self.symbol(id).is_none() => Some(id.name.as_str()),
+            expr => member(expr).and_then(|(object, name)| {
+                matches!(object.get_inner_expression(), Expression::Identifier(id) if
+                    self.symbol(id).is_none() && matches!(id.name.as_str(), "globalThis" | "window" | "self" | "global"))
+                    .then_some(name).flatten()
+            }),
+        };
+        if let Some(name) = global_name.filter(|name| network(name)) {
+            facts.network_globals.push(name.to_owned());
         }
         if let Some((module, name)) = binding {
             facts.native_reasons.extend(module_reason(module));
@@ -412,10 +334,14 @@ pub(super) fn scan_test_facts<'a>(
         let Statement::ImportDeclaration(import) = stmt else {
             continue;
         };
-        if import.import_kind.is_type() {
+        if import.import_kind.is_type() || import.specifiers.as_ref().is_some_and(|specifiers| {
+            !specifiers.is_empty() && specifiers.iter().all(|specifier| matches!(specifier,
+                ImportDeclarationSpecifier::ImportSpecifier(specifier) if specifier.import_kind.is_type()))
+        }) {
             continue;
         }
         let module = import.source.value.as_str();
+        mark_network_import(module, &mut facts);
         if playwright(module) {
             facts.runner = Some("playwright");
         }
@@ -452,16 +378,22 @@ pub(super) fn scan_test_facts<'a>(
                     runtime_import(module, &mut facts);
                 }
                 if let Some(found) = scanner.registration(&call.callee) {
-                    if found.reasons.is_empty()
-                        && (first
-                            .and_then(|expr| literal(expr.get_inner_expression()))
-                            .is_none()
-                            || !scanner.registration_context(node.id())
-                            || call.optional)
-                    {
-                        facts.native_reasons.push("dynamic-test-registration");
+                    if found.factory {
+                        if !scanner.immediately_called(node.id(), node.span()) {
+                            facts.native_reasons.extend(found.reasons);
+                            facts.native_reasons.push("dynamic-test-registration");
+                        }
+                    } else {
+                        if found.reasons.is_empty()
+                            && (call.optional
+                                || first.is_none_or(|title| {
+                                    !scanner.static_registration(node.id(), title)
+                                }))
+                        {
+                            facts.native_reasons.push("dynamic-test-registration");
+                        }
+                        facts.native_reasons.extend(found.reasons);
                     }
-                    facts.native_reasons.extend(found.reasons);
                 }
             }
             AstKind::NewExpression(call) => scanner.call_input(
@@ -474,22 +406,39 @@ pub(super) fn scan_test_facts<'a>(
                     runtime_import(module, &mut facts);
                 }
             }
-            AstKind::ExportAllDeclaration(export)
-                if !export.export_kind.is_type() && export.source.value == "vitest" =>
-            {
-                facts.native_reasons.push("dynamic-test-registration")
+            AstKind::TSImportEqualsDeclaration(import) if !import.import_kind.is_type() => {
+                if let TSModuleReference::ExternalModuleReference(module) = &import.module_reference
+                {
+                    mark_network_import(module.expression.value.as_str(), &mut facts);
+                }
             }
-            AstKind::ExportNamedDeclaration(export)
-                if !export.export_kind.is_type()
-                    && export
-                        .source
-                        .as_ref()
-                        .is_some_and(|source| source.value == "vitest")
-                    && export.specifiers.iter().any(|spec| {
-                        !spec.export_kind.is_type() && registration_name(spec.local.name().as_str())
-                    }) =>
-            {
-                facts.native_reasons.push("dynamic-test-registration")
+            AstKind::ExportAllDeclaration(export) if !export.export_kind.is_type() => {
+                let module = export.source.value.as_str();
+                mark_network_import(module, &mut facts);
+                if module == "vitest" {
+                    facts.native_reasons.push("dynamic-test-registration");
+                }
+            }
+            AstKind::ExportNamedDeclaration(export) if !export.export_kind.is_type() => {
+                if let Some(source) = &export.source {
+                    let module = source.value.as_str();
+                    if export.specifiers.is_empty()
+                        || export
+                            .specifiers
+                            .iter()
+                            .any(|spec| !spec.export_kind.is_type())
+                    {
+                        mark_network_import(module, &mut facts);
+                    }
+                    if module == "vitest"
+                        && export.specifiers.iter().any(|spec| {
+                            !spec.export_kind.is_type()
+                                && registration_name(spec.local.name().as_str())
+                        })
+                    {
+                        facts.native_reasons.push("dynamic-test-registration");
+                    }
+                }
             }
             AstKind::IdentifierReference(id)
                 if scanner
@@ -532,6 +481,8 @@ pub(super) fn scan_test_facts<'a>(
     config_facts::extract(&scanner, program, &mut facts);
     facts.native_reasons.sort_unstable();
     facts.native_reasons.dedup();
+    facts.network_globals.sort_unstable();
+    facts.network_globals.dedup();
     facts.opaque_inputs.sort_unstable();
     facts.opaque_inputs.dedup();
     facts.source_inputs.sort_unstable();
@@ -540,3 +491,7 @@ pub(super) fn scan_test_facts<'a>(
     facts.cwd_inputs.dedup();
     facts
 }
+
+#[cfg(test)]
+#[path = "ts_registration_tests.rs"]
+mod tests;

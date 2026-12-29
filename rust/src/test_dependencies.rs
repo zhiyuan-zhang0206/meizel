@@ -8,7 +8,7 @@ use serde_json::Value;
 
 use crate::cmd_query::python_reverse_edges;
 use crate::model::parent_of;
-use crate::policy::{Policy, parse_policy_text};
+use crate::policy::{Policy, native_path, parse_policy_text};
 use crate::scan_cache::ScanCacheContext;
 use crate::ts_config::is_project;
 use crate::ts_dependency_cache::scan_dependencies_cached;
@@ -754,7 +754,7 @@ fn add_typescript(
     let paths = universe.files_ending(SOURCE_EXTENSIONS);
     let mut scan = scan_dependencies_cached(universe, &paths, policy, true, digests, use_cache);
     admit_workspace_assets(universe, &layout, &mut scan);
-    let profiles = ts_profiles(universe, graph, &layout, &scan, query);
+    let profiles = ts_profiles(universe, graph, &layout, &scan, query, policy);
     let owners: BTreeMap<_, _> = paths
         .iter()
         .map(|path| (path.as_str(), owner(path, &layout.roots)))
@@ -964,6 +964,7 @@ fn ts_profiles(
     layout: &TypeScriptLayout,
     scan: &TypeScriptDependencies,
     query: &GraphQuery<'_>,
+    policy: &Policy,
 ) -> Vec<RunnerProfile> {
     let explicit_configs = query
         .config
@@ -1001,6 +1002,16 @@ fn ts_profiles(
         return profiles;
     }
     graph.add_profiles(profiles.iter().cloned());
+    let native_paths = policy.names("test-graph", "native-paths");
+    for path in profiles.iter().flat_map(|profile| &profile.files) {
+        if native_path(path, &native_paths) {
+            graph
+                .native_reasons
+                .entry(path.clone())
+                .or_default()
+                .insert("native-path".to_owned());
+        }
+    }
     for (path, reasons) in catalog.native_reasons {
         graph
             .native_reasons
@@ -1008,6 +1019,7 @@ fn ts_profiles(
             .or_default()
             .extend(reasons.into_iter().map(str::to_owned));
     }
+    let guarded = policy.names("test-graph", "guarded-globals");
     for (path, facts) in &scan.runner_facts {
         graph.consumes_bytes(
             path,
@@ -1023,12 +1035,20 @@ fn ts_profiles(
                 .entry(path.clone())
                 .or_insert_with(|| (*reason).to_owned());
         }
-        graph.native_source.entry(path.clone()).or_default().extend(
+        let reasons = graph.native_source.entry(path.clone()).or_default();
+        reasons.extend(
             facts
                 .native_reasons
                 .iter()
                 .map(|reason| (*reason).to_owned()),
         );
+        if facts
+            .network_globals
+            .iter()
+            .any(|name| !guarded.contains(name))
+        {
+            reasons.insert("network-input".to_owned());
+        }
         graph
             .cwd_inputs
             .insert(path.clone(), facts.cwd_inputs.clone());

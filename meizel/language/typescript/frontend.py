@@ -107,8 +107,7 @@ def _protocol_name(_child: str) -> bool:
 
 def _reads_scope(policy: Policy) -> str:
     scopes = typescript_scopes(policy)
-    covered = ", ".join(scopes) if scopes else "none declared"
-    return f"the files inside [typescript].scopes ({covered})"
+    return f"the active TypeScript scopes ({', '.join(scopes)})" if scopes else "TypeScript"
 
 
 def _scope_advice(where: str) -> str | None:

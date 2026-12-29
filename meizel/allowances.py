@@ -80,6 +80,8 @@ RULES: dict[str, dict[str, str]] = {
             "native-fixtures",
             "native-markers",
             "native-modules",
+            "guarded-globals",
+            "native-paths",
             "pytester-native-tokens",
             "tree-scan-pins",
             "global-files",
@@ -392,7 +394,19 @@ def _names_section(rule: str, section: str, value: object, where: str, into: _Se
     ):
         into.named[(rule, section)] = (str(value),)
     else:
-        into.named[(rule, section)] = _names(value, where, into.problems)
+        names = _names(value, where, into.problems)
+        if (rule, section) == ("test-graph", "guarded-globals") and any(
+            name not in ("EventSource", "WebSocket", "XMLHttpRequest", "fetch") for name in names
+        ):
+            into.problems.append(
+                f"{where} only accepts EventSource, WebSocket, XMLHttpRequest, fetch"
+            )
+        elif (rule, section) == ("test-graph", "native-paths") and not all(
+            map(contract_path, names)
+        ):
+            into.problems.append(f"{where} requires repository-relative paths")
+        else:
+            into.named[(rule, section)] = names
 
 
 def contract_path(path: str) -> bool:

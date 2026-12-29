@@ -134,6 +134,8 @@ fn builtin_rule_sections(rule: &str) -> Option<BTreeMap<String, Shape>> {
                 "native-fixtures",
                 "native-markers",
                 "native-modules",
+                "guarded-globals",
+                "native-paths",
                 "pytester-native-tokens",
                 "tree-scan-pins",
                 "global-files",
@@ -613,7 +615,14 @@ pub(crate) fn parse_policy_full(text: &str, infer: bool) -> (PolicyFull, Vec<Str
                         named.insert((rule.clone(), section.clone()), vec![n.to_string()]);
                     } else {
                         let vals = parse_names(value, &where_, &mut problems);
-                        named.insert((rule.clone(), section.clone()), vals);
+                        if rule == "test-graph"
+                            && let Some(problem) =
+                                crate::policy::test_graph_names_problem(section, &vals)
+                        {
+                            problems.push(format!("{where_} {problem}"));
+                        } else {
+                            named.insert((rule.clone(), section.clone()), vals);
+                        }
                     }
                 }
                 None => {

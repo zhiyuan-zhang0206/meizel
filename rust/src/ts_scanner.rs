@@ -17,7 +17,7 @@ use crate::model::{
     Acquisition, AnyCollaboratorSite, Code, EnumSubsetUse, Fact, FactKind, FileScan, Language,
     Patch, Problem, PurityItem, Restricted, TypeCastSite, is_test_file,
 };
-use crate::ts_config::TsConfig;
+use crate::ts_config::{TsConfig, in_scope};
 use crate::ts_workspace::Workspace;
 use crate::universe::Universe;
 
@@ -543,11 +543,8 @@ fn scan_one_ts(
     let mut literal_type_aliases: FxHashSet<String> = FxHashSet::default();
 
     // Pass 1: collect imports (always), then full semantics & restricted only for files in scopes
-    let full = config.scopes.is_empty()
-        || config
-            .scopes
-            .iter()
-            .any(|prefix| crate::model::within(path, prefix));
+    let full =
+        config.scopes.is_empty() || config.scopes.iter().any(|prefix| in_scope(path, prefix));
 
     let mut ctx = TsCtx {
         path,
@@ -581,7 +578,7 @@ fn scan_one_ts(
             config
                 .scopes
                 .iter()
-                .any(|prefix| crate::model::within(&fact.dst, prefix))
+                .any(|prefix| in_scope(&fact.dst, prefix))
         });
     }
 

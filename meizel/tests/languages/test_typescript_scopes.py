@@ -94,6 +94,60 @@ def test_a_python_directory_is_judged_without_any_scope_declaration(
     assert "warning" not in capsys.readouterr().err
 
 
+def test_package_dir_supplies_check_scopes_and_import_sources(
+    make_repo: RepoFactory, capsys: pytest.CaptureFixture[str]
+) -> None:
+    package = '[typescript]\npackage-dir = ["app/"]\n'
+    root = make_repo(
+        {
+            "app/package.json": '{"name":"sample"}',
+            "app/meizel.toml": 'exports = ["lib"]\n',
+            "app/caller.ts": 'import { stamp } from "./lib/reading";\n'
+            "export const run = (): number => Date.now() + stamp();\n",
+            "app/lib/meizel.toml": 'exports = ["reading.ts"]\n',
+            "app/lib/reading.ts": READS_THE_CLOCK_TS,
+            "app/lib/types.d.mts": DECLARES_A_CONSTANT,
+            "app/.next/output.ts": READS_THE_CLOCK_TS,
+            "app/.builds/output.ts": READS_THE_CLOCK_TS,
+            "app/lib/dist/output.ts": READS_THE_CLOCK_TS,
+            "app/node_modules/dependency/output.ts": READS_THE_CLOCK_TS,
+            "outside/meizel.toml": 'exports = ["reading.ts"]\n' + ROOT_TABLE,
+            "outside/reading.ts": READS_THE_CLOCK_TS,
+            "meizel.toml": '[roles]\nfrontend = ["app", "outside"]\n',
+            "meizel.policy.toml": package,
+        }
+    )
+    assert run(root, "check") == 1
+    captured = capsys.readouterr()
+    automatic = captured.out
+    assert "app/caller.ts:2: [ambient-read]" in automatic
+    assert "app/caller.ts:1: [undeclared-edge]" in automatic
+    assert "outside/reading.ts" not in automatic
+    assert "2 TypeScript files" in automatic
+    assert "the active TypeScript scopes (app)" in captured.err
+
+    write(root, {"meizel.policy.toml": package + "scopes = []\n"})
+    assert run(root, "check") == 1
+    assert capsys.readouterr().out == automatic
+
+    explicit = package + 'scopes = ["app/lib"]\n'
+    write(root, {"meizel.policy.toml": explicit})
+    assert run(root, "check") == 1
+    assert "app/caller.ts" not in capsys.readouterr().out
+
+    write(root, {"meizel.policy.toml": explicit + 'import-sources = ["app/caller.ts"]\n'})
+    assert run(root, "check") == 1
+    imports_only = capsys.readouterr().out
+    assert "app/caller.ts:1: [undeclared-edge]" in imports_only
+    assert "app/caller.ts:2: [ambient-read]" not in imports_only
+
+    write(root, {"meizel.policy.toml": explicit + "import-sources = []\n"})
+    assert run(root, "check") == 1
+    scoped = capsys.readouterr().out
+    assert "app/caller.ts" not in scoped
+    assert "app/lib/reading.ts:1: [ambient-read]" in scoped
+
+
 def test_a_file_target_in_the_warned_directory_reports_it(
     make_repo: RepoFactory, capsys: pytest.CaptureFixture[str]
 ) -> None:

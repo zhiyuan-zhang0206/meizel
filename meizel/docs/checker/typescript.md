@@ -10,20 +10,18 @@ not launch Node. CLI checks and bootstrap reports identify source counts by back
 ## Source and project selection
 
 Tracked `.ts`, `.tsx`, `.mts` and `.cts` files are selected by default. Declaration
-files provide dependency targets but are not runtime rule subjects. The checked
+files provide dependency targets. Files under `node_modules`, `.next`, `dist`
+and `.builds` are excluded from source checks, including tracked files. The checked
 repository can narrow selection in its tracked `meizel.policy.toml`:
 
-- `[typescript].scopes` selects fully checked directories. With no scopes, all
-  TypeScript sources receive the applicable rules.
-- `import-sources` adds callers whose imports into those directories are included;
-  it does not assert that the callers' behavior has been checked. With explicit
-  scopes, only edges into those scopes are judged (the existing policy contract).
-  A `[roots]` table written in a directory outside the scopes exempts nothing —
-  the exemption is read when that file's own reads are judged, and no file there
-  is — so `check` reports each such table as a warning naming the scopes that
-  were selected instead of passing over it in silence. Its remedy deletes the
-  entries first: a `.d.ts` declaration it names is a dependency target, never a
-  rule subject, so no scope entry can make it readable.
+- `[typescript].scopes` selects the directories and files whose behavior is checked.
+  Omit it or leave it empty to check the packages listed in `package-dir`.
+  With no scope, package or import-source paths, the whole repository is in scope.
+- `import-sources` defaults to the active scopes. An empty list adds no callers.
+  Add paths here to check imports from additional callers into those scopes.
+  The callers' own behavior stays governed by `scopes`. A `[roots]` table
+  outside those scopes has no effect, so `check` reports it and names the
+  selected scopes.
 - `extensions` can narrow the supported extensions.
 
 ## Coverage today

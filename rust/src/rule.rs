@@ -802,7 +802,7 @@ pub fn inert_roots(
     manifests: &BTreeMap<String, Manifest>,
     scans: &BTreeMap<String, FileScan>,
     tracked: &FxHashSet<String>,
-    policy: &Policy,
+    ts_scopes: &[String],
     enabled: &[String],
 ) -> Vec<(String, String)> {
     let judged_dirs: FxHashSet<&str> = scans.keys().map(|p| crate::model::parent_of(p)).collect();
@@ -811,19 +811,15 @@ pub fn inert_roots(
         .filter(|p| crate::model::basename(p) != "meizel.toml")
         .map(|p| crate::model::parent_of(p))
         .collect();
-    let ts_scopes = policy.names("typescript", "scopes");
     let reads = enabled
         .iter()
         .map(|fe| {
             if fe == "python" {
                 "Python".to_string()
+            } else if ts_scopes.is_empty() {
+                "TypeScript".to_string()
             } else {
-                let covered = if ts_scopes.is_empty() {
-                    "none declared".to_string()
-                } else {
-                    ts_scopes.join(", ")
-                };
-                format!("the files inside [typescript].scopes ({covered})")
+                format!("the active TypeScript scopes ({})", ts_scopes.join(", "))
             }
         })
         .collect::<Vec<_>>()

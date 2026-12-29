@@ -67,6 +67,7 @@ def _runner_facts(raw: object, path: str, tracked: frozenset[str]) -> SourceTest
     return SourceTestFacts(
         runner=runner,
         native_reasons=_strings(facts.get("native_reasons")),
+        network_globals=_strings(facts.get("network_globals")),
         source_inputs=source_inputs,
         cwd_inputs=_strings(facts.get("cwd_inputs")),
         opaque_inputs=tuple(sorted(opaque)),

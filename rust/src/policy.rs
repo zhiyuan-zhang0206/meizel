@@ -69,6 +69,8 @@ fn builtin_rule_sections(rule: &str) -> Option<BTreeMap<String, Shape>> {
                 "native-fixtures",
                 "native-markers",
                 "native-modules",
+                "guarded-globals",
+                "native-paths",
                 "pytester-native-tokens",
                 "tree-scan-pins",
                 "global-files",
@@ -414,6 +416,31 @@ fn contract_path(path: &str) -> bool {
             .all(|part| !matches!(part, "" | "." | ".." | ".git"))
 }
 
+pub(crate) fn test_graph_names_problem(section: &str, names: &[String]) -> Option<&'static str> {
+    match section {
+        "guarded-globals"
+            if names.iter().any(|name| {
+                !matches!(
+                    name.as_str(),
+                    "EventSource" | "WebSocket" | "XMLHttpRequest" | "fetch"
+                )
+            }) =>
+        {
+            Some("only accepts EventSource, WebSocket, XMLHttpRequest, fetch")
+        }
+        "native-paths" if names.iter().any(|path| !contract_path(path)) => {
+            Some("requires repository-relative paths")
+        }
+        _ => None,
+    }
+}
+
+pub(crate) fn native_path(path: &str, prefixes: &[String]) -> bool {
+    prefixes
+        .iter()
+        .any(|prefix| crate::model::within(path, prefix.trim_end_matches('/')))
+}
+
 fn contract_paths(value: Option<&toml::Value>) -> Option<Vec<String>> {
     let paths = value?.as_array()?;
     if paths.is_empty() {
@@ -717,7 +744,13 @@ pub fn parse_policy_text(text: &str) -> (Policy, Vec<String>) {
                         );
                     } else {
                         let vals = parse_names(value, &where_, &mut problems);
-                        named.insert((rule.clone(), section.clone()), vals);
+                        if rule == "test-graph"
+                            && let Some(problem) = test_graph_names_problem(section, &vals)
+                        {
+                            problems.push(format!("{where_} {problem}"));
+                        } else {
+                            named.insert((rule.clone(), section.clone()), vals);
+                        }
                     }
                 }
                 None => {

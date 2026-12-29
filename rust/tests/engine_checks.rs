@@ -191,6 +191,72 @@ fn directory_budget_attention_is_reported() {
 }
 
 #[test]
+fn typescript_package_dir_supplies_check_scopes_and_import_sources() {
+    let policy = "[typescript]\npackage-dir = [\"app/\"]\n";
+    let clock = "export const stamp = (): number => Date.now();\n";
+    let repo = TempRepo::new(
+        "ts-package-scope",
+        &[
+            ("meizel.policy.toml", policy),
+            (
+                "meizel.toml",
+                "[roles]\nfrontend = [\"app\", \"outside\"]\n",
+            ),
+            ("app/package.json", "{\"name\":\"sample\"}"),
+            ("app/meizel.toml", "exports = [\"lib\"]\n"),
+            (
+                "app/caller.ts",
+                "import { stamp } from \"./lib/reading\";\nexport const run = (): number => Date.now() + stamp();\n",
+            ),
+            ("app/lib/meizel.toml", "exports = [\"reading.ts\"]\n"),
+            ("app/lib/reading.ts", clock),
+            (
+                "app/lib/types.d.mts",
+                "export declare const PORT: number;\n",
+            ),
+            ("app/.next/output.ts", clock),
+            ("app/.builds/output.ts", clock),
+            ("app/lib/dist/output.ts", clock),
+            ("app/node_modules/dependency/output.ts", clock),
+            ("outside/meizel.toml", "exports = [\"reading.ts\"]\n"),
+            ("outside/reading.ts", clock),
+        ],
+    );
+    let check = || {
+        let out = repo.run(&["--jobs", "2", "check"]);
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let automatic = check();
+    assert!(automatic.contains("app/caller.ts:2: [ambient-read]"));
+    assert!(automatic.contains("app/caller.ts:1: [undeclared-edge]"));
+    assert!(!automatic.contains("outside/reading.ts"));
+    assert!(automatic.contains("2 TypeScript files"));
+
+    let policy_path = repo.0.join("meizel.policy.toml");
+    fs::write(&policy_path, format!("{policy}scopes = []\n")).unwrap();
+    assert_eq!(check(), automatic);
+
+    let explicit = format!("{policy}scopes = [\"app/lib\"]\n");
+    fs::write(&policy_path, &explicit).unwrap();
+    assert!(!check().contains("app/caller.ts"));
+
+    fs::write(
+        &policy_path,
+        format!("{explicit}import-sources = [\"app/caller.ts\"]\n"),
+    )
+    .unwrap();
+    let imports_only = check();
+    assert!(imports_only.contains("app/caller.ts:1: [undeclared-edge]"));
+    assert!(!imports_only.contains("app/caller.ts:2: [ambient-read]"));
+
+    fs::write(&policy_path, format!("{explicit}import-sources = []\n")).unwrap();
+    let scoped = check();
+    assert!(!scoped.contains("app/caller.ts"));
+    assert!(scoped.contains("app/lib/reading.ts:1: [ambient-read]"));
+}
+
+#[test]
 fn manifest_cycle_and_typescript_rules() {
     let cycle = TempRepo::new(
         "cycle",
